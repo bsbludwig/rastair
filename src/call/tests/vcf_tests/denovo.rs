@@ -398,6 +398,27 @@ fn a_reference_cpg_split_across_the_chromosomes_has_no_beta() -> Result<()> {
     Ok(())
 }
 
+/// `CPGconfounded` says `M5mC` was corrected, so a het `C>T` that only OB
+/// reads cover, which has no `M5mC` at the `C`, is not flagged.
+#[test]
+fn a_confounded_side_without_reads_is_not_flagged() -> Result<()> {
+    let (segment, pileups) = pileups!(
+        [ C G ] Ref,
+        [ T G ] OB,
+        [ T G ] OB,
+        [ T G ] OB,
+        [ C G ] OB,
+        [ C G ] OB,
+        [ C G ] OB,
+    );
+    let mut records = test_call(segment, pileups, RecordFilters::all())?;
+    set_pass(&mut records[0], T);
+    let records = reprocess(records)?;
+    assert!(records[0].pos_metrics.methylated.is_empty(), "no OT read: no M5mC");
+    assert!(!records[0].confounded_cpg(), "no M5mC, so nothing was corrected");
+    Ok(())
+}
+
 /// A het `C>T` at a reference CpG beside a homozygous `G`: the `T`
 /// chromosome's reads have the `G` beside them and look methylated on OT, so
 /// β there takes half the reads as its. On OB each read shows which
@@ -433,6 +454,8 @@ fn a_het_c_to_t_confounds_the_c_and_leaves_the_g_alone() -> Result<()> {
     let mut records = test_call(segment, pileups, RecordFilters::all())?;
     set_pass(&mut records[0], T);
     let records = reprocess(records)?;
+    let confounded: Vec<bool> = records.iter().map(|r| r.confounded_cpg()).collect();
+    assert_eq!(confounded, [true, false], "`CPGconfounded` on the `C` only");
 
     let vcf_records = metrics_to_vcf(&records, RecordFilters::all())?;
     expected_vcf.matches(vcf_records)?;
