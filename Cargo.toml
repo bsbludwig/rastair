@@ -30,7 +30,7 @@ color-eyre = { version = "0.6.5", features = ["issue-url"] }
 serde = { version = "1.0.219", features = ["derive"] }
 cstr8 = "0.1.4"
 seqair-types = { version = "0.4.2", features = ["serde"] }
-seqair = "0.11.0"
+seqair = "0.11.1"
 rust-htslib = { version = "1.0.0", git = "https://github.com/Softleif/rust-htslib.git", default-features = false, features = [
     "libdeflate",
     "bzip2",
