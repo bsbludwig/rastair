@@ -114,11 +114,9 @@ pub fn convert(params: &ConvertParams) -> Result<()> {
                 None => copy,
             };
             // seqair names the record a failed copy stopped at.
-            let (_, index) = copy
-                .run(|| (), |(), (), _| Ok(Keep::Yes))
-                .wrap_err_with(|| {
-                    format!("Failed to copy `{}` to `{}`", params.input, params.output)
-                })?;
+            let (_, index) = copy.run(|| (), |(), (), _| Ok(Keep::Yes)).wrap_err_with(|| {
+                format!("Failed to copy `{}` to `{}`", params.input, params.output)
+            })?;
             vcf_writer::write_index(&output_path, index)?;
             target.commit()
         }
