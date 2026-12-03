@@ -14,6 +14,7 @@ This document contains the help content for the `rastair` command-line program.
 * [`rastair bam legacy`↴](#rastair-bam-legacy)
 * [`rastair convert`↴](#rastair-convert)
 * [`rastair mbias`↴](#rastair-mbias)
+* [`rastair qc`↴](#rastair-qc)
 * [`rastair license`↴](#rastair-license)
 
 ## `rastair`
@@ -30,7 +31,8 @@ See <https://docs.rastair.com/> for more information.
 * `per-read` — Call methylation per-read
 * `bam` — Add methylation information to BAM files
 * `convert` — Convert between different file formats
-* `mbias` — Calculate conversion per base position in read
+* `mbias` — Measure methylation by distance from the read ends (M-bias)
+* `qc` — Generate a QC report
 * `license` — Show license -- rastair is licensed under a non-commercial use licence
 
 ###### **Options:**
@@ -506,30 +508,92 @@ Convert between different file formats
 
 ## `rastair mbias`
 
-Calculate conversion per base position in read
+Measure methylation by distance from the read ends (M-bias)
 
-This will produce a `mbias.html` file with information about conversion counts relative to read position.
+Prints the `--nOT` and `--nOB` arguments for `rastair call` that mask the read ends where methylation is biased, measured from each read's own ends as `call` applies them. `--table` writes the measurements.
 
-Please note that this is currently implemented as an R script. Unless you're using the official Docker image, you need to install R and the necessary packages yourself.
+**Usage:** `rastair mbias [OPTIONS] --fasta-file <FASTA_FILE> <BAM_FILE>`
 
-**Usage:** `rastair mbias [OPTIONS] <--bed <BED_FILE>|--bam <BAM_FILE>>`
+###### **Arguments:**
+
+* `<BAM_FILE>` — Path to a BAM or CRAM file: sorted and indexed for `call` and `per-read`; `bam` takes any order, and SAM, and only `--region` there needs the index
 
 ###### **Filter Options:**
 
-* `--region <REGION>` — Genomic region
+* `-f`, `--include-flags <INCLUDE_FLAGS>` — Include reads that match all of these bit-flags
+
+  Default value: `3`
+* `-F`, `--exclude-flags <EXCLUDE_FLAGS>` — Exclude reads that match any of these bit-flags
+
+  Default value: `3852`
+* `-q`, `--min-mapq <MIN_MAPQ>` — Minimum mapping quality to consider a read
+
+  Default value: `1`
+* `-Q`, `--min-baseq <MIN_BASEQ>` — Minimum base quality to consider a base
+
+  Default value: `10`
+* `--unpaired` — Enable unpaired mode, as for `rastair call`
+
+   Unpaired reads are accepted and strand assignment uses only the read's alignment direction (forward=OT, reverse=OB).
+
+###### **Input Options:**
+
+* `-r`, `--fasta-file <FASTA_FILE>` — Path to sorted and indexed (via samtools faidx) FASTA file. Can be bgzip compressed, but requires both a gzi index and a fai index
+* `-l`, `--region <REGIONS>` — Restrict processing to specific genomic regions.
+
+   Accepts either space-separated region strings or a single BED file: - Region strings: `chr`, `chr:start`, `chr:start-end` (1-based inclusive) - Multiple regions separated by whitespace: `"chr1 chr2:100-200"` - BED files with `@` prefix: `@targets.bed`
+* `--calls <CALLS>` — BED file `rastair call` wrote, to count de-novo CpGs too
+
+###### **Output Options:**
+
+* `--table <TSV>` — Write methylation per strand, read and distance from each read end
+
+   A tab-separated table with the columns `strand`, `read` (`R1`/`R2` as in `--nOT`/`--nOB`), `end` (`5p`/`3p`), `distance` (0 is the last base of the read at that end), `methylated`, `unmethylated`, `beta`, `ci_low` and `ci_high` (99.9% Clopper–Pearson).
+
+###### **Processing Options:**
+
+* `--guess-read-orientation` — Guess OT/OB read orientation from mismatch motifs, as for `rastair call`
+* `--segment-max-length <SEGMENT_MAX_LENGTH>` — Maximum length of a segment in bases
+
+   Used for splitting work between threads. Between 1,000 and 1,000,000.
+
+  Default value: `100000`
+* `-@`, `--threads <THREADS>` — Number of threads to use. Will use all available threads when not specified
+
+  Default value: `14`
+
+
+
+## `rastair qc`
+
+Generate a QC report
+
+This will produce a `qc_report.html` file with M-bias, V-bias, GC/CpG bias and off-target conversion plots.
+
+Please note that this is currently implemented as an R script. Unless you're using the official Docker image, you need to install R and the necessary packages yourself.
+
+**Usage:** `rastair qc [OPTIONS] --reference <REFERENCE> <BAM_FILE>`
+
+###### **Arguments:**
+
+* `<BAM_FILE>` — Path to a sorted and indexed BAM or CRAM file
+
+###### **Filter Options:**
+
+* `-l`, `--region <REGION>` — Genomic region
 * `--include-flag <INCLUDE_FLAG>` — Include bitflag as integer
 
   Default value: `3`
 * `--exclude-flag <EXCLUDE_FLAG>` — Exclude bitflag as integer
 
   Default value: `3852`
-* `--read-length <READ_LENGTH>` — Read length as integer
+* `--read-length <READ_LENGTH>` — Read length as integer, for the GC/CpG bias windows
+
+   The longest read when not set.
 
 ###### **Input Options:**
 
-* `--bed <BED_FILE>` — Input per-read BED file (must be tabix indexed or indexable)
-* `--bam <BAM_FILE>` — Input BAM file
-* `--reference <REFERENCE>` — Reference FASTA file (required for V-bias, GC/CpG bias and off-target plots)
+* `-r`, `--reference <REFERENCE>` — Path to the indexed reference FASTA file
 
 ###### **Options:**
 
@@ -549,11 +613,6 @@ Please note that this is currently implemented as an R script. Unless you're usi
 * `--no-vbias` — Do not generate V-bias plots (faster)
 * `--no-gc` — Do not generate GC/CpG bias plots
 * `--no-off-target` — Do not estimate off-target conversion
-
-   The estimate needs `--bam` and `--reference`, and is skipped without them.
-* `--tabix-path <TABIX_PATH>` — Path to tabix executable
-
-  Default value: `tabix`
 * `--rastair-path <RASTAIR_PATH>` — Path to rastair executable
 
   Default value: `rastair`

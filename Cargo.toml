@@ -108,6 +108,7 @@ lzma-sys = { version = "0.1.20", features = ["static"] }
 jiff = "0.2.23"
 bgzf = "0.5.0"
 enumset = "1.1.14"
+statrs = { version = "0.19.1", default-features = false }
 
 [dev-dependencies]
 # Reads rastair's output in tests with an implementation that is not seqair's.
