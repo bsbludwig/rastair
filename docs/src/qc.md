@@ -58,29 +58,29 @@ The classic ["methylation bias"](https://genomebiology.biomedcentral.com/article
 > [!NOTE]
 > Unlike other tools, we consistently use 5'&rarr;3' orientation per read, not per reference!
 
-We distinguish between @OT and @OB fragments, and show average methylation for R1 and R2 reads separately. This is an example of an enzymatically fully methylated piece of DNA that we use as a control, so methylation is nearly 100% across most reads. However, you can see that the ends of R2 of OB fragments seem to have lost methylation information. This could be corrected with the [`--nOT` and `--nOB` arguments](./cli.md#filter-options) to `rastair call`.
+We distinguish between @OT and @OB fragments, and show average methylation for R1 and R2 reads separately. This is an example of an enzymatically fully methylated piece of DNA that we use as a control, so methylation is nearly 100% across most reads. However, you can see that methylation drops at one end of the fragment: where the fragment had an overhanging 5' end, end-repair creates unmethylated sequence, and that end of the fragment is read at the beginning of R2, on both strands. This could be corrected with the [`--nOT` and `--nOB` arguments](./cli.md#filter-options) to `rastair call`.
 
 Methylation is measured from both ends of each read: the left panels count bases from the read's 5' end, the right panels from its own 3' end, so reads of different lengths (trimmed adapters, say) line up at both ends.
 Bases are counted as `rastair call` masks them with `--nOT`/`--nOB`: soft-clipped bases included.
 
 The report suggests the `--nOT` and `--nOB` settings that mask the biased ends, marks them in the plot and writes them to `mbias_cutoffs.txt`.
 They are measured over all reads of the report (or its `--region`).
-For example:
+For the example above (the `bacteriophage_lambda_CpG` contig of the test data, `--region bacteriophage_lambda_CpG`):
 
 ```bash
 cat test_qc/mbias_cutoffs.txt
---nOT 0,0,0,2 --nOB 0,0,0,5
+--nOT 0,0,3,0 --nOB 0,0,2,0
 ```
 
-In other words, it suggested we remove the last 2 and 5 bases of R2 in OT and OB, respectively.
+In other words, it suggested we remove the first 3 and 2 bases of R2 in OT and OB, respectively: the end-repaired end of the fragment.
 
 #### Without the report
 
 `rastair mbias` makes the same measurement without R, and prints the suggested arguments:
 
 ```bash
-rastair mbias -r reference.fa.gz test.bam
---nOT 0,0,0,2 --nOB 0,0,0,5
+rastair mbias -r reference.fa.gz --region bacteriophage_lambda_CpG test.bam
+--nOT 0,0,3,0 --nOB 0,0,2,0
 ```
 
 It takes the read filters of `rastair call` (`-f`/`-F`, `-q`/`-Q`, `--unpaired`, `--guess-read-orientation`) and its `--region`; use the same ones as for `call`.

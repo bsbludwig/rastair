@@ -220,7 +220,7 @@ mbias_cutoffs[, strand := factor(strand, levels=c("OT", "OB"))]
 
 End-repair of single-stranded 5' overhangs can lead to a drop in methylation towards the ends of reads. To visualise this, we here show the average methylation across R1 and R2 reads for the original top (OT) and original bottom (OB) strand, often called an "M-Bias plot". As reads are frequently adapter- or quality-trimmed before alignment, we plot the averages when aligning to the 5' (left) and 3' (right) ends of the reads. Vertical dashed lines mark the suggested `--nOT` and `--nOB` cutoffs for use with `rastair call`:
 
-```{r mbias_arguments, echo=FALSE, comment=}
+```{r mbias_arguments, echo=FALSE, comment=""}
 cat(mbias_arguments, "\n")
 ```
 ```{r plot_mbias, echo=FALSE, fig.height=6, fig.width=9}
