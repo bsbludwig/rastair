@@ -111,7 +111,7 @@ const NOI_DEF: InfoFieldDef<Arr<f32>> =
 const M5MC_STRANDS_DEF: InfoFieldDef<Arr<i32>> = InfoFieldDef::with_number(
     "M5mC_Strands",
     Number::Count(4),
-    "Number of reads that are evidence for unmodified, modified (the reads M5mC counts), no SNP, SNP. Always reported; 0,0,0,0 where neither CPG nor CPGnovo is set.",
+    "Number of reads that are evidence for unmodified, modified, no SNP, SNP, as observed: modified includes the reads of a heterozygous variant that reads like a methylated base. Always reported; 0,0,0,0 where neither CPG nor CPGnovo is set.",
 );
 const CPG_DEF: InfoFieldDef<seqair::vcf::Flag> = InfoFieldDef::new("CPG", "Is this a CpG site?");
 const CPGNOVO_DEF: InfoFieldDef<seqair::vcf::Flag> = InfoFieldDef::new(
@@ -153,12 +153,12 @@ const M5MC_DEF: FormatFieldDef<OptArr<f32>> = FormatFieldDef::with_number(
 const DPM5MC_DEF: FormatFieldDef<Arr<i32>> = FormatFieldDef::with_number(
     "DPM5mC",
     Number::Unknown,
-    "Total read depth for 5-methylcytosine detection, one value per CpG context",
+    "Read depth for 5-methylcytosine detection on the alleles with the CpG, one value per CpG context: the reads M5mC describes, without those expected from a heterozygous variant that reads like a methylated base",
 );
 const ADM5MC_DEF: FormatFieldDef<Arr<i32>> = FormatFieldDef::with_number(
     "ADM5mC",
     Number::Unknown,
-    "Read depth supporting 5-methylcytosine modification, one value per CpG context",
+    "Read depth supporting 5-methylcytosine modification on the alleles with the CpG, one value per CpG context; ADM5mC/DPM5mC is within half a read of M5mC",
 );
 const ML_DEF: FormatFieldDef<Arr<f32>> = FormatFieldDef::with_number(
     "ML",

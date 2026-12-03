@@ -1,5 +1,8 @@
 use crate::{
-    bed::{rastair1::Rastair1BedFormat, writer::BedWriter},
+    bed::{
+        rastair1::{BedCounts, Rastair1BedFormat},
+        writer::BedWriter,
+    },
     call::{CallParams, RecordFilters},
     io::vcf_writer::SeqairVcfWriter,
     metrics::PileupMetrics,
@@ -17,6 +20,7 @@ pub struct SegmentWriter {
     outputs: Vec<PartialOutput>,
     vcf_writer: Option<SeqairVcfWriter>,
     bed_writer: Option<BedWriter<Rastair1BedFormat>>,
+    bed_counts: BedCounts,
     record_filter: RecordFilters,
     progress: ProgressTracker,
 }
@@ -51,6 +55,7 @@ impl SegmentWriter {
             outputs: vcf_output.into_iter().chain(bed_output).collect(),
             vcf_writer,
             bed_writer,
+            bed_counts: params.bed.bed_counts,
             record_filter: params.record_filters.clone(),
             progress: ProgressTracker::new(regions.len()),
         })
@@ -65,7 +70,7 @@ impl SegmentWriter {
             }
 
             if let Some(bed_writer) = self.bed_writer.as_mut()
-                && let Some(bed_record) = Rastair1BedFormat::from_metrics(&record)
+                && let Some(bed_record) = Rastair1BedFormat::from_metrics(&record, self.bed_counts)
                     .wrap_err("Failed to convert record to BED format")
                     .this_is_a_bug()?
             {

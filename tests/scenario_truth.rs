@@ -263,6 +263,7 @@ fn planted_methylation_is_recovered(tc: TestCase) {
     assert!(result.is_ok(), "{result:?}");
 }
 
+/// At a CpG both haplotypes carry, no variant allele's reads are left out:
 /// `DPM5mC` counts the reads `M5mC_Strands` counts as unmodified or modified.
 /// Smallest failure: a CpG where 4 of the 16 OT reads end on the `C`;
 /// `M5mC_Strands=16,0,16,0`, `DPM5mC=12`.

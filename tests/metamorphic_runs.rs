@@ -286,11 +286,14 @@ fn output_formats_hold_the_same_records(tc: TestCase) {
     assert!(result.is_ok(), "{result:?}");
 }
 
-/// `convert` of a call's VCF writes the BED `call --bed` writes.
+/// `convert` of a call's VCF writes the BED `call --bed` writes, with either
+/// kind of counts: the VCF holds both.
 #[hegel::test(test_cases = pinned::cases(4))]
 fn convert_writes_the_bed_of_call(tc: TestCase) {
     let plan = tc.draw(planted::plans(kinds(true)));
     let all = tc.draw(gs::booleans());
+    let counts =
+        tc.draw(gs::sampled_from(["--bed-counts=adjusted", "--bed-counts=raw"].as_slice()));
     let check = || -> Result<()> {
         let prepared = Prepared::new(&plan.scenario())?;
         let dir = prepared.dir.path();
@@ -306,6 +309,7 @@ fn convert_writes_the_bed_of_call(tc: TestCase) {
             .arg(&vcf)
             .arg("--bed")
             .arg(&called)
+            .arg(counts)
             .silent()
             .succeeds()?;
         rastair()
@@ -313,6 +317,7 @@ fn convert_writes_the_bed_of_call(tc: TestCase) {
             .arg(&vcf)
             .arg("--output")
             .arg(&converted)
+            .arg(counts)
             .silent()
             .succeeds()?;
         let (called, converted) =

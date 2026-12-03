@@ -1,7 +1,7 @@
 use crate::{
     bed::{
         BedFormat,
-        rastair1::{BedRecordsFilterParams, Rastair1BedFormat, VcfKeys, VcfRecord},
+        rastair1::{BedCounts, BedRecordsFilterParams, Rastair1BedFormat, VcfKeys, VcfRecord},
         writer::BedWriter,
     },
     io::{
@@ -55,6 +55,15 @@ pub struct ConvertParams {
     /// BED-specific parameters
     #[command(flatten)]
     pub bed_params: BedRecordsFilterParams,
+
+    /// Which reads the `unmod` and `mod` columns of a BED output count
+    ///
+    /// `adjusted` reads them from `DPM5mC` and `ADM5mC`, `raw` from
+    /// `M5mC_Strands`. A VCF written by Rastair 2.2 or earlier holds the raw
+    /// counts in all three, so its BED has raw counts either way.
+    #[arg(long, value_enum, default_value_t)]
+    #[arg(help_heading = cli::sections::OUTPUT)]
+    pub bed_counts: BedCounts,
 
     /// Total number of threads to use (e.g. for parallel compression)
     #[arg(short='@', long = "threads", env = "RASTAIR_THREADS", default_value_t = std::thread::available_parallelism().map(|n|n.get()).unwrap_or(2).max(1))]
@@ -225,8 +234,9 @@ fn vcf_to_bed(params: &ConvertParams, format: BedFormat) -> Result<()> {
             continue;
         }
 
-        let Some(row) = Rastair1BedFormat::from_vcf(&keys, record, &params.bed_params)
-            .wrap_err("Failed to convert record to BED format")?
+        let Some(row) =
+            Rastair1BedFormat::from_vcf(&keys, record, &params.bed_params, params.bed_counts)
+                .wrap_err("Failed to convert record to BED format")?
         else {
             continue;
         };

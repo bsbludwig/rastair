@@ -21,6 +21,25 @@ pub struct BedParams {
     #[arg(long, requires = "bed")]
     #[arg(help_heading = cli::sections::OUTPUT)]
     pub bed_format: Option<BedFormat>,
+
+    /// Which reads the `unmod` and `mod` columns of the BED file count
+    #[arg(long, requires = "bed", value_enum, default_value_t)]
+    #[arg(help_heading = cli::sections::OUTPUT)]
+    pub bed_counts: BedCounts,
+}
+
+/// The reads the `unmod` and `mod` columns count.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
+pub enum BedCounts {
+    /// Reads of the alleles that carry the CpG, the ones `beta_est` describes
+    ///
+    /// Where a heterozygous variant reads like a methylated base, the reads
+    /// expected from the variant allele are left out.
+    #[default]
+    Adjusted,
+    /// All reads as observed, including those of a variant that reads like a
+    /// methylated base (the counts of Rastair 2.2 and earlier)
+    Raw,
 }
 
 impl BedParams {

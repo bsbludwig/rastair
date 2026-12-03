@@ -195,6 +195,16 @@ Only variants that pass all filters are written by default. Use `--all` to get a
   - `bed`:
     Regular BED file, usually `.bed`
 
+* `--bed-counts <BED_COUNTS>` — Which reads the `unmod` and `mod` columns of the BED file count
+
+  Default value: `adjusted`
+
+  Possible values:
+  - `adjusted`:
+    Reads of the alleles that carry the CpG, the ones `beta_est` describes
+  - `raw`:
+    All reads as observed, including those of a variant that reads like a methylated base (the counts of Rastair 2.2 and earlier)
+
 
 ###### **Phasing Options:**
 
@@ -501,6 +511,18 @@ Convert between different file formats
     Regular BED file, usually `.bed`
   - `bed-gz`:
     BGZIP compressed file, usually `.bed.gz`
+
+* `--bed-counts <BED_COUNTS>` — Which reads the `unmod` and `mod` columns of a BED output count
+
+   `adjusted` reads them from `DPM5mC` and `ADM5mC`, `raw` from `M5mC_Strands`. A VCF written by Rastair 2.2 or earlier holds the raw counts in all three, so its BED has raw counts either way.
+
+  Default value: `adjusted`
+
+  Possible values:
+  - `adjusted`:
+    Reads of the alleles that carry the CpG, the ones `beta_est` describes
+  - `raw`:
+    All reads as observed, including those of a variant that reads like a methylated base (the counts of Rastair 2.2 and earlier)
 
 
 ###### **Processing Options:**

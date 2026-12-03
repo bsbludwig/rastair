@@ -9,12 +9,23 @@ pub enum CpgOrigin {
 }
 
 /// Methylation measured at one CpG of a position.
+///
+/// The counts are the reads of the alleles that carry the CpG
+/// (`metrics::methylation`). Where a variant allele's reads had to be
+/// estimated they are rounded to whole reads and `beta` is not, so
+/// `mod_count / total_count` is within half a read of `beta`, not equal.
 #[derive(Clone, Copy)]
 pub struct CpgBeta {
     pub beta: Probability,
     pub mod_count: u32,
     /// A CpG without reads has no measurement.
     pub total_count: NonZeroU32,
+}
+
+impl CpgBeta {
+    pub fn unmod_count(&self) -> u32 {
+        self.total_count.get().saturating_sub(self.mod_count)
+    }
 }
 
 #[cfg_attr(coverage_nightly, coverage(off))]

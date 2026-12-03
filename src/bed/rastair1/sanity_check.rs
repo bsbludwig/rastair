@@ -6,14 +6,19 @@ impl super::Rastair1BedFormat {
     pub fn sanity_check(&self) -> Option<Errors> {
         let mut errors = vec![];
 
-        if let Some(beta) = self.beta
-            && *beta > 0.
-            && self.r#mod == 0
-        {
-            errors.push(format!(
-                "Inconsistent beta and mod counts: beta={}, mod={}",
-                beta, self.r#mod
-            ));
+        // Adjusted counts are whole reads within half a read of β; raw counts
+        // also hold a variant's reads, which only adds to `mod`. `convert`
+        // reads β back as an `f32`, hence the tolerance.
+        if let Some(beta) = self.beta {
+            let (modified, total) = (f64::from(self.r#mod), f64::from(self.unmod + self.r#mod));
+            if total == 0. {
+                errors.push(format!("Beta without reads: beta={beta}"));
+            } else if *beta > (modified + 0.5) / total + 1e-6 {
+                errors.push(format!(
+                    "Beta above its counts: beta={}, mod={}, unmod={}",
+                    beta, self.r#mod, self.unmod
+                ));
+            }
         }
 
         if self.coverage < (self.unmod + self.r#mod + self.no_snp + self.snp) as usize {

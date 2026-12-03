@@ -25,8 +25,8 @@ The BED file for CpG sites contains the following columns:
 | `name`          | Always `.`                                                                  |
 | `beta_est`      | Estimated beta value for methylation (empty if no read shows the CpG, or if the sample has no CpG here) |
 | `strand`        | The strand `beta_est` is read on: `+` (OT) or `-` (OB), `.` if none        |
-| `unmod`         | Number of unmethylated reads, the ones `beta_est` counts ([except at a corrected position](#positions-with-a-variant)) |
-| `mod`           | Number of methylated reads, the ones `beta_est` counts (same exception)     |
+| `unmod`         | Number of unmethylated reads of the alleles that carry the CpG, the reads `beta_est` describes |
+| `mod`           | Number of methylated reads of the alleles that carry the CpG                |
 | `no_snp`        | Number of reads not counting as @SNP:pl                                     |
 | `snp`           | Number of reads counting as @SNP:pl                                         |
 | `coverage`      | Total coverage at the CpG site                                              |
@@ -42,8 +42,8 @@ Two kinds of rows need care when a variant overlaps a CpG.
 
 - **Corrected positions.**
   Where a heterozygous variant reads like a methylated base, `beta_est` is a [corrected estimate](../calling/methylation.md#beta-value-correction).
-  `unmod` and `mod` still count all reads, including those of the variant, so `mod / (unmod + mod)` overstates the methylation.
-  Do not recompute a beta value from the counts of such a row.
+  `mod` leaves out the reads expected from the variant allele, so `unmod` and `mod` are [estimated counts](../calling/methylation.md#read-counts) there.
+  They are whole reads, so `mod / (unmod + mod)` can differ from `beta_est` by up to half a read.
   The row of the CpG's other position is unaffected; use it when you need an accurate value for that CpG.
 - **Lost CpGs.**
   Where the sample's variants leave a reference CpG on neither allele, Rastair still writes both rows.
@@ -51,6 +51,13 @@ Two kinds of rows need care when a variant overlaps a CpG.
 
 The BED file has no column that marks a corrected position.
 Its genotype gives a good hint: a heterozygous genotype that contains `T` on a `+` row, or `A` on a `-` row.
+
+### Counts as observed
+
+`--bed-counts raw` (for `call` and `convert`) writes `unmod` and `mod` as the reads were observed,
+as Rastair 2.2 and earlier did.
+At a corrected position, `mod` then includes the reads of the variant allele, and `mod / (unmod + mod)` overstates the methylation.
+All other rows and columns are the same.
 
 ## Per-Read Methylation
 

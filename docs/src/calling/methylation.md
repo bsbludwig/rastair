@@ -35,7 +35,7 @@ Then **two beta values** will be reported in the `M5mC` field:
 - The first value represents the methylation level of the original CpG context
 - The second value represents the methylation level of the de-novo CpG context
 
-`DPM5mC` and `ADM5mC` follow the same order.
+`DPM5mC` and `ADM5mC`, the [read counts](#read-counts) behind each beta value, follow the same order.
 A CpG that no read shows has no beta value: its `M5mC` value is `.` (missing), not 0,
 so a site with two CpGs of which only the de-novo one has reads is written `M5mC=.,0.5`.
 
@@ -61,8 +61,7 @@ match the expected pattern.
 That means, that an @OT read showing `TA` is not considered methylation evidence,
 only `TG` is.
 This also applies to de-novo CpGs,
-and to the unmodified and modified counts in `M5mC_Strands`, `DPM5mC`, `ADM5mC` and the BED file,
-which are the reads the beta value is computed from.
+and to the unmodified and modified [read counts](#read-counts) in `M5mC_Strands`, `DPM5mC`, `ADM5mC` and the BED file.
 
 This method of "pairwise" counting shows different beta values
 compared to a trivial count looking at just one position.
@@ -115,10 +114,39 @@ Keep three things in mind at a corrected position:
 - **The estimate is noisy.**
   The reads rarely split exactly in half between the two alleles.
   At low depth, the corrected beta value can be well above the true one, most visibly at unmethylated CpGs.
-- **The counts are not corrected.**
-  `DPM5mC` and `ADM5mC` count all reads, including those of the variant.
-  Do not compute a beta value from them.
+- **The counts are estimated too.**
+  `DPM5mC` and `ADM5mC` leave out the reads expected from the variant allele, see [Read counts](#read-counts).
+  They say less about the methylation than the same number of reads at an ordinary CpG,
+  because how the reads split between the two alleles is itself a guess.
 - **The other position of the CpG is unaffected.**
   Its reads show the variant position as it is, so Rastair can tell the two alleles apart
   and counts only the reads of the allele with the CpG.
-  Use the `M5mC` of that position when you need an accurate value for a single CpG.
+  Use the `M5mC` and the counts of that position when you need an accurate value for a single CpG.
+
+## Read counts
+
+Tools for differential methylation usually start from read counts, not beta values.
+Rastair writes two kinds of counts:
+
+- **The reads of the CpG**: `DPM5mC` (all reads) and `ADM5mC` (methylated reads) in the VCF, `unmod` and `mod` in the BED file.
+  These count only the reads of the alleles that carry the CpG, the reads the beta value describes.
+  Use them as the input of a count-based tool.
+- **The reads as observed**: the unmodified and modified counts of `M5mC_Strands` in the VCF,
+  and `unmod` and `mod` in a BED file written with `--bed-counts raw`.
+
+The two differ only at a [corrected position](#beta-value-correction).
+There, Rastair cannot tell which of the reads that look methylated are the variant allele's,
+so it leaves out as many as it expects from that allele:
+half of all reads, or all that look methylated if there are fewer.
+
+$$
+M_{CpG} = M - \min \{ M, \frac{M + U}{2} \} \\
+   U_{CpG} = U
+$$
+
+Counts are whole reads.
+Where $M + U$ is odd, half of it is rounded to the nearest even number, so that the rounding goes up as often as down.
+The beta value is not rounded, so at such a position `ADM5mC / DPM5mC` can differ from `M5mC` by up to half a read:
+4 methylated and 1 unmethylated reads give `M5mC=0.6`, `DPM5mC=3` and `ADM5mC=2`.
+
+At every other position the two kinds of counts are equal, and `ADM5mC / DPM5mC` is `M5mC`.
