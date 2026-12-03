@@ -2,6 +2,7 @@ use crate::{
     call::RecordFilters,
     io::formats::FromFileExtension,
     metrics::PileupMetrics,
+    runtime::partial_output::{is_regular_file_target, with_suffix},
     sequence::ChunkRegion,
     utils::{cli, logging::ThisIsABug as _},
     vcf::{Contig, FieldConfig, Schema, emit_pileup, register},
@@ -11,7 +12,7 @@ use clap::builder::{PossibleValuesParser, TypedValueParser};
 use clio::ClioPath;
 use color_eyre::eyre::{ContextCompat, Result, WrapErr};
 use rustc_hash::FxHashSet;
-use seqair::vcf::{IndexKind, OutputFormat, Ready, Writer as SeqWriter};
+use seqair::vcf::{CoordinateIndex, OutputFormat, Ready, Writer as SeqWriter};
 use seqair_types::SmolStr;
 use std::{ffi::OsStr, io::Write, num::NonZeroUsize};
 use tracing::{debug, warn};
@@ -170,25 +171,26 @@ impl VcfParams {
             .write_header(&header)
             .wrap_err("Failed to write VCF header")?;
 
-        // Where to write the coordinate index, if `finish()` produces one. Only
-        // compressed formats are indexed (plain VCF yields `None` from finish),
-        // and stdout/pipes have nowhere to put a sidecar file.
-        let index_path = (!vcf_output.is_std()).then(|| {
-            std::path::PathBuf::from(format!(
-                "{}.{}",
-                vcf_output.path().display(),
-                IndexKind::Csi.suffix()
-            ))
-        });
-
         Ok(SeqairVcfWriter {
             writer: Some(writer),
             schema,
             config: self.field_config(),
             last_contig: None,
-            index_path,
+            output: vcf_output.clone(),
         })
     }
+}
+
+/// Write `index`, which `finish()` returns for compressed output only, to
+/// `<output>.<suffix>`; stdout, pipes and devices have nowhere to put a sidecar file.
+pub fn write_index(output: &ClioPath, index: Option<CoordinateIndex>) -> Result<()> {
+    let Some(index) = index.filter(|_| is_regular_file_target(output)) else { return Ok(()) };
+    let path = with_suffix(output.path(), index.suffix());
+    index
+        .write_to_path(&path)
+        .wrap_err_with(|| format!("Failed to write the coordinate index `{}`", path.display()))?;
+    debug!(path = %path.display(), "Wrote coordinate index");
+    Ok(())
 }
 
 /// A seqair-backed VCF/BCF writer plus the resolved schema and field selection.
@@ -197,8 +199,8 @@ pub struct SeqairVcfWriter {
     schema: Schema,
     config: FieldConfig,
     last_contig: Option<seqair::vcf::ContigId>,
-    /// Sidecar `.csi` path for compressed file output; `None` for stdout/pipes.
-    index_path: Option<std::path::PathBuf>,
+    /// The index of compressed output is written next to it.
+    output: ClioPath,
 }
 
 impl SeqairVcfWriter {
@@ -225,10 +227,7 @@ impl SeqairVcfWriter {
     pub fn finish(&mut self) -> Result<()> {
         if let Some(writer) = self.writer.take() {
             let (_, index) = writer.finish().wrap_err("Failed to finish VCF output")?;
-            if let (Some(index), Some(path)) = (index, &self.index_path) {
-                index.write_to_path(path).wrap_err("Failed to write coordinate index")?;
-                debug!(path = %path.display(), "Wrote coordinate index");
-            }
+            write_index(&self.output, index)?;
         }
         Ok(())
     }
