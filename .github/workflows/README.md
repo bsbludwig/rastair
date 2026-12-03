@@ -33,7 +33,7 @@ rather than as finished archives.
   Without `--features external-tool-tests`, the two test targets that shell
   out to third-party tools are not built here.
 * **external-tools** — the same runner (no Docker), running only
-  `tests/bam_external_tools.rs` and `tests/mbias_report.rs`, which cross-check
+  `tests/bam_external_tools.rs` and `tests/qc_report.rs`, which cross-check
   rastair against samtools, bismark, modkit, modbedtools and the R QC report.
   Kept separate so third-party CLI drift or a flaky download does not redden
   the main test signal; it runs in parallel with `test`.
@@ -44,7 +44,7 @@ rather than as finished archives.
   * `.github/scripts/install-external-tools.sh` (runnable locally) fetches
     bismark, modkit and uv; neither bismark nor modkit is packaged for
     Debian/Ubuntu. ~19 MB, ~4 s — not worth caching. R and its `r-cran-*`
-    packages come from apt (~59 s), which is what lets `mbias_report.rs`
+    packages come from apt (~59 s), which is what lets `qc_report.rs`
     render the report instead of self-skipping; drop them if that minute is
     not worth it.
   * The tool versions that matter are pinned in that script, with the reason
@@ -52,7 +52,7 @@ rather than as finished archives.
   * `Dockerfile.ci` runs these tests on macOS, which has no modkit or Bismark
     build, but **CI does not build it** — this job installs
     onto the runner instead so it can share the cargo cache. That image has no
-    R (so `mbias_report` self-skips there) and takes its tools from bioconda,
+    R (so `qc_report` self-skips there) and takes its tools from bioconda,
     so it is a fallback rather than a mirror; this job is the source of truth.
 
 ## Conventions
