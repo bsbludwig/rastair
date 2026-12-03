@@ -1,5 +1,5 @@
 use crate::{
-    bed::rastair1::{BedRecordsFilterParams, Rastair1BedFormat, format::GenotypeString},
+    bed::rastair1::{BedCounts, BedRecordsFilterParams, Rastair1BedFormat, format::GenotypeString},
     call::variant_calling::GenotypeTag,
     metrics::MethylationEvidenceStrandInfo,
     utils::logging::ThisIsABug,
@@ -9,8 +9,8 @@ use color_eyre::{
     eyre::{Context as _, ContextCompat as _, eyre},
 };
 use seqair::vcf::{
-    FilterStatus, FormatFloatOpts, FormatGt, FormatInt, Info, InfoFlag, InfoInt, InfoInts, Keys,
-    Locus, OnlySample, Site,
+    FilterStatus, FormatFloatOpts, FormatGt, FormatInt, FormatInts, Info, InfoFlag, InfoInt,
+    InfoInts, Keys, Locus, OnlySample, Site,
 };
 use seqair_types::{Base, SmallVec, SmolStr};
 use seqair_types::{Phred, Probability};
@@ -24,11 +24,14 @@ pub type VcfRecord = (Locus, Site, Info, OnlySample);
 pub struct VcfKeys {
     cpg: Option<InfoFlag>,
     cpg_novo: Option<InfoFlag>,
+    cpg_lost: Option<InfoFlag>,
     depth: Option<InfoInt>,
     strands: Option<InfoInts>,
     genotype: Option<FormatGt>,
     genotype_quality: Option<FormatInt>,
     beta: Option<FormatFloatOpts>,
+    cpg_depth: Option<FormatInts>,
+    cpg_modified: Option<FormatInts>,
 }
 
 impl VcfKeys {
@@ -36,11 +39,14 @@ impl VcfKeys {
         Ok(Self {
             cpg: keys.info_key_opt("CPG")?,
             cpg_novo: keys.info_key_opt("CPGnovo")?,
+            cpg_lost: keys.info_key_opt("CPGlost")?,
             depth: keys.info_key_opt("DP")?,
             strands: keys.info_key_opt("M5mC_Strands")?,
             genotype: keys.format_key_opt("GT")?,
             genotype_quality: keys.format_key_opt("GQ")?,
             beta: keys.format_key_opt("M5mC")?,
+            cpg_depth: keys.format_key_opt("DPM5mC")?,
+            cpg_modified: keys.format_key_opt("ADM5mC")?,
         })
     }
 }
@@ -51,6 +57,7 @@ impl Rastair1BedFormat {
         keys: &VcfKeys,
         (locus, site, info, sample): &VcfRecord,
         params: &BedRecordsFilterParams,
+        counts: BedCounts,
     ) -> Result<Option<Self>> {
         let flag = |key: &Option<InfoFlag>| -> Result<bool> {
             Ok(match key {
@@ -79,11 +86,15 @@ impl Rastair1BedFormat {
         let r#ref = alleles.first().wrap_err("Record has no reference allele")?.clone();
 
         // `call --bed`'s β: the reference CpG's, else the de-novo one's,
-        // whichever a read shows first.
-        let beta = match &keys.beta {
-            Some(key) => sample.get(key)?.and_then(|betas| betas.flatten().next()).map(f64::from),
+        // whichever a read shows first. Its slot is that CpG's in `DPM5mC`
+        // and `ADM5mC` too.
+        let shown = match &keys.beta {
+            Some(key) => sample.get(key)?.and_then(|betas| {
+                betas.enumerate().find_map(|(slot, beta)| Some((slot, f64::from(beta?))))
+            }),
             None => None,
         };
+        let beta = shown.map(|(_, beta)| beta);
 
         let read_depth = match &keys.depth {
             Some(key) => info.get(key).wrap_err("Could not fetch read depth from record")?,
@@ -96,8 +107,14 @@ impl Rastair1BedFormat {
             return Ok(None);
         }
 
-        let count = MethylationEvidenceStrandInfo::from_vcf(keys, info)
+        let observed = MethylationEvidenceStrandInfo::from_vcf(keys, info)
             .wrap_err("Failed to read methylation evidence strand info")?;
+        let (unmod, r#mod) = match (counts, shown) {
+            (BedCounts::Raw, _) => (observed.unmod, observed.modified),
+            (BedCounts::Adjusted, Some((slot, _))) => allele_counts(keys, sample, slot)
+                .wrap_err("Failed to read the CpG's read counts")?,
+            (BedCounts::Adjusted, None) => (0, 0),
+        };
 
         // Taken as written: a record never mixes '.' with real alleles.
         let genotype_tag = match &keys.genotype {
@@ -129,13 +146,22 @@ impl Rastair1BedFormat {
         }
         let genotype_confidence = super::format::gq_column(genotype_confidence);
 
-        // `M5mC` is the call's β: 0 where both alleles lose the CpG, the
-        // remaining allele's at a heterozygous SNV, missing where no read shows it.
+        // `M5mC` is the call's β: the remaining allele's at a heterozygous
+        // SNV, missing where no read shows the CpG or no allele has it.
         let beta = beta
             .map(|beta| Probability::new(beta).wrap_err("Beta value out of range").this_is_a_bug())
             .transpose()?;
 
-        let strand = if in_cpg {
+        // The row is one CpG's, as `call --bed` picks it: the one whose β is
+        // shown, else the reference's where an allele keeps it, else a
+        // de-novo one. At a reference CpG's position the first slot is the
+        // reference CpG's.
+        let measures_reference = in_cpg
+            && match shown {
+                Some((slot, _)) => slot == 0,
+                None => !flag(&keys.cpg_lost)?,
+            };
+        let strand = if measures_reference {
             if r#ref == "C" {
                 Some(seqair_types::Strand::OT)
             } else {
@@ -180,10 +206,10 @@ impl Rastair1BedFormat {
             r#ref,
             beta,
             strand,
-            unmod: count.unmod,
-            r#mod: count.modified,
-            no_snp: count.no_snp,
-            snp: count.snp,
+            unmod,
+            r#mod,
+            no_snp: observed.no_snp,
+            snp: observed.snp,
             coverage: read_depth as usize,
             genotype,
             genotype_likelihood: genotype_confidence,
@@ -203,6 +229,23 @@ impl Rastair1BedFormat {
 
         Ok(Some(bed))
     }
+}
+
+/// The `unmod` and `mod` reads of the alleles with the CpG in `slot`, from
+/// `DPM5mC` and `ADM5mC`.
+fn allele_counts(keys: &VcfKeys, sample: &OnlySample, slot: usize) -> Result<(u32, u32)> {
+    let read = |key: &Option<FormatInts>, id: &str| -> Result<u32> {
+        let key = key.as_ref().wrap_err_with(|| format!("the header does not declare `{id}`"))?;
+        let value = sample
+            .get(key)?
+            .and_then(|values| values.get(slot))
+            .wrap_err_with(|| format!("`{id}` has no value for the CpG that `M5mC` measures"))?;
+        u32::try_from(value).wrap_err_with(|| format!("negative read count in `{id}`"))
+    };
+    let total = read(&keys.cpg_depth, "DPM5mC")?;
+    let modified = read(&keys.cpg_modified, "ADM5mC")?;
+    let unmodified = total.checked_sub(modified).wrap_err("`ADM5mC` is above `DPM5mC`")?;
+    Ok((unmodified, modified))
 }
 
 impl MethylationEvidenceStrandInfo {

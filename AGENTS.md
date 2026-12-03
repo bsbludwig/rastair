@@ -31,7 +31,7 @@ Area-specific knowledge lives in module doc comments; read the one for the code 
 | indel records                                  | `src/call/variant_calling/indel_calling.rs`                     |
 | SNV engine cascade                             | `src/call/process/pileups.rs`                                   |
 | genotype rules, GQ                             | `src/call/variant_calling/genotype.rs`                          |
-| CpGs beside variants, β                        | `src/call/process/denovo.rs`, `src/metrics/methylation.rs`      |
+| CpGs beside variants, β, read counts           | `src/call/process/denovo.rs`, `src/metrics/methylation.rs`      |
 | phasing                                        | `src/call/phasing.rs`, its `problem` and `solver` modules       |
 | measuring accuracy, comparing binaries         | `docs/measuring-accuracy.md`                                    |
 | readers, strand assignment                     | `src/sequence/readers.rs`, `docs/src/calling/strand-guesser.md` |
@@ -50,6 +50,7 @@ User documentation is in `docs/src`; `docs/src/cli.md` is generated from the cla
 with `cargo run -- internal cli-docs docs/src/cli.md`, and `docs/src/formats/vcf-fields.md` from
 `src/vcf/schema.rs` with `cargo run -- internal vcf-docs docs/src/formats/vcf-fields.md`
 (`cargo xtask docs` runs both, then mdbook).
+`cli.md` records the generating machine's thread count as the default of each `--threads` option; keep the committed value.
 
 # Rust coding guidelines
 

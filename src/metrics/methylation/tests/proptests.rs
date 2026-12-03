@@ -419,12 +419,13 @@ fn beta_always_valid_probability(tc: TestCase) {
     }
 }
 
-/// `M5mC_Strands` and the BED's `unmod` and `mod` columns count the reads β
-/// is computed from, so β can be recomputed from what is written. Reads on
-/// the converting strand whose neighbour is not the CpG partner (`noise`'s
-/// `wrong_adj`) are not in β.
+/// `M5mC_Strands` counts the reads as observed, and a CpG's own counts
+/// (`DPM5mC`, `ADM5mC`, the BED's `unmod` and `mod`) are the same reads less
+/// a variant allele's: every unmethylated read, and the methylated ones only
+/// where a variant reads like one. Reads on the converting strand whose
+/// neighbour is not the CpG partner (`noise`'s `wrong_adj`) are in neither.
 #[hegel::test]
-fn written_counts_are_the_reads_of_beta(tc: TestCase) {
+fn cpg_counts_are_the_observed_reads_less_a_variants(tc: TestCase) {
     let scenario = tc.draw(scenarios(true));
     // A `1/1` leaves an Original CpG on no allele, so it has no counts.
     tc.assume(
@@ -432,12 +433,31 @@ fn written_counts_are_the_reads_of_beta(tc: TestCase) {
     );
     let metrics = scenario.build();
     let cpg = *call(&metrics).unwrap().get(scenario.origin).expect("evidence");
-    let written = crate::metrics::MethylationEvidenceStrandInfo::from_pileup(&metrics);
-    assert_eq!(
-        (written.modified, written.unmod + written.modified),
-        (cpg.mod_count, cpg.total_count.get()),
-        "{scenario:?}"
+    let observed = crate::metrics::MethylationEvidenceStrandInfo::from_pileup(&metrics);
+    assert_eq!(cpg.unmod_count(), observed.unmod, "{scenario:?}");
+    match scenario.effective_adjustment() {
+        GenotypeAdjustment::HetConfounded => {
+            assert!(cpg.mod_count <= observed.modified, "{scenario:?}");
+        }
+        GenotypeAdjustment::None => assert_eq!(cpg.mod_count, observed.modified, "{scenario:?}"),
+    }
+}
+
+/// The counts are whole reads and β is not rounded, so they agree to within
+/// half a read, and exactly where no variant allele had to be estimated.
+#[hegel::test(test_cases = crate::pinned::cases(2048))]
+fn counts_are_within_half_a_read_of_beta(tc: TestCase) {
+    let scenario = tc.draw(scenarios(true));
+    tc.assume(
+        !(scenario.genotype == GenotypeScenario::HomAlt && scenario.origin == CpgOrigin::Original),
     );
+    let cpg = *call(&scenario.build()).unwrap().get(scenario.origin).expect("evidence");
+    let from_beta = *cpg.beta * f64::from(cpg.total_count.get());
+    let off_by = (f64::from(cpg.mod_count) - from_beta).abs();
+    match scenario.effective_adjustment() {
+        GenotypeAdjustment::HetConfounded => assert!(off_by <= 0.5 + 1e-9, "{scenario:?} {cpg:?}"),
+        GenotypeAdjustment::None => assert!(off_by < 1e-9, "{scenario:?} {cpg:?}"),
+    }
 }
 
 /// C-side and G-side are symmetric: mirroring a scenario should produce
@@ -595,8 +615,9 @@ fn monotonic_in_mod_reads(tc: TestCase) {
     );
 }
 
-/// `mod_count` and `total_count` in the result should match the raw read counts
-/// (noise reads must NOT be included).
+/// `mod_count` and `total_count` are the scenario's reads, less a variant
+/// allele's share where a het reads like methylation (noise reads must NOT be
+/// included).
 #[hegel::test(test_cases = crate::pinned::cases(2048))]
 fn counts_match_reads(tc: TestCase) {
     let scenario = tc.draw(scenarios(true));
@@ -617,18 +638,15 @@ fn counts_match_reads(tc: TestCase) {
         scenario
     );
     let cpg = cpg.unwrap();
-    assert_eq!(
-        cpg.mod_count,
-        u32::from(scenario.mod_reads),
-        "mod_count mismatch for {:?}",
-        scenario
+    let expected = allele_counts(
+        CpgReads {
+            modified: u32::from(scenario.mod_reads),
+            unmodified: u32::from(scenario.unmod_reads),
+        },
+        scenario.effective_adjustment(),
     );
-    assert_eq!(
-        cpg.total_count.get(),
-        u32::from(scenario.mod_reads) + u32::from(scenario.unmod_reads),
-        "total_count mismatch for {:?}",
-        scenario
-    );
+    assert_eq!(cpg.mod_count, expected.modified, "mod_count mismatch for {:?}", scenario);
+    assert_eq!(cpg.total_count.get(), expected.total(), "total_count mismatch for {:?}", scenario);
 }
 
 /// Noise reads (wrong strand, wrong adjacent base) must not affect the
@@ -1029,5 +1047,80 @@ fn formula_het_confounded_never_exceeds_unadjusted() {
             let het = adjusted_beta(f64::from(m), f64::from(u), GenotypeAdjustment::HetConfounded);
             assert!(het <= plain + 1e-9, "het ({het}) > plain ({plain}) for m={m}, u={u}");
         }
+    }
+}
+
+/// `(mod, unmod)` reads in, `(mod, unmod)` reads of the CpG's allele out.
+fn het_confounded_counts(modified: u32, unmodified: u32) -> (u32, u32) {
+    let allele =
+        allele_counts(CpgReads { modified, unmodified }, GenotypeAdjustment::HetConfounded);
+    (allele.modified, allele.unmodified)
+}
+
+#[test]
+fn counts_without_adjustment_are_the_reads() {
+    let reads = CpgReads { modified: 7, unmodified: 3 };
+    assert_eq!(allele_counts(reads, GenotypeAdjustment::None), reads);
+}
+
+#[test]
+fn counts_het_confounded_known_values() {
+    // Even depth: the variant allele takes exactly half of the reads, all of
+    // them from the methylated-looking ones.
+    assert_eq!(het_confounded_counts(10, 0), (5, 0));
+    assert_eq!(het_confounded_counts(6, 4), (1, 4));
+    assert_eq!(het_confounded_counts(7, 3), (2, 3));
+    assert_eq!(het_confounded_counts(5, 5), (0, 5));
+
+    // Fewer methylated-looking reads than half: the variant explains them all.
+    assert_eq!(het_confounded_counts(3, 7), (0, 7));
+    assert_eq!(het_confounded_counts(0, 4), (0, 4));
+
+    // Odd depth: half rounds to the even neighbour, 2 of 5 and 4 of 7.
+    assert_eq!(het_confounded_counts(4, 1), (2, 1));
+    assert_eq!(het_confounded_counts(6, 1), (2, 1));
+    assert_eq!(het_confounded_counts(2, 1), (0, 1));
+}
+
+/// One methylated-looking read at a het has β 1 (half a read of half a
+/// read), so the CpG must keep it: a β never comes with a depth of 0.
+#[test]
+fn counts_het_confounded_keep_a_single_read() {
+    assert_eq!(het_confounded_counts(1, 0), (1, 0));
+}
+
+#[test]
+fn half_to_even_rounds_an_odd_half_to_the_even_neighbour() {
+    let halves: Vec<u32> = (0..=9).map(half_to_even).collect();
+    assert_eq!(halves, [0, 0, 1, 2, 2, 2, 3, 4, 4, 4]);
+}
+
+/// For any reads at a het that reads like methylation: no unmethylated read
+/// is lost, at least one read stays, and the whole reads are within half a
+/// read of the unrounded β.
+#[hegel::test]
+fn counts_het_confounded_stay_within_half_a_read_of_beta(tc: TestCase) {
+    let total = tc.draw(gs::integers::<u32>().min_value(1).max_value(200_000));
+    let modified = tc.draw(gs::integers::<u32>().max_value(total));
+    let unmodified = total - modified;
+
+    let (allele_mod, allele_unmod) = het_confounded_counts(modified, unmodified);
+    assert_eq!(allele_unmod, unmodified);
+    assert!(allele_mod <= modified);
+    assert!(allele_mod + allele_unmod > 0);
+
+    let beta = adjusted_beta(
+        f64::from(modified),
+        f64::from(unmodified),
+        GenotypeAdjustment::HetConfounded,
+    );
+    let from_beta = beta * f64::from(allele_mod + allele_unmod);
+    assert!(
+        (f64::from(allele_mod) - from_beta).abs() <= 0.5 + 1e-9,
+        "{allele_mod} of {} reads at beta {beta}",
+        allele_mod + allele_unmod
+    );
+    if total.is_multiple_of(2) {
+        assert!((f64::from(allele_mod) - from_beta).abs() < 1e-6);
     }
 }

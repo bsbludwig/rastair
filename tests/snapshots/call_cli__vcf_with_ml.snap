@@ -46,7 +46,7 @@ exit_code: 0
 ##INFO=<ID=ENT100,Number=1,Type=Float,Description="Shannon entropy of 100bp sequence context around variant position. Value range (0..2)">
 ##INFO=<ID=NAB,Number=R,Type=Float,Description="RMS of number of aligned bases">
 ##INFO=<ID=NOI,Number=R,Type=Float,Description="RMS of number of indels">
-##INFO=<ID=M5mC_Strands,Number=4,Type=Integer,Description="Number of reads that are evidence for unmodified, modified (the reads M5mC counts), no SNP, SNP. Always reported; 0,0,0,0 where neither CPG nor CPGnovo is set.">
+##INFO=<ID=M5mC_Strands,Number=4,Type=Integer,Description="Number of reads that are evidence for unmodified, modified, no SNP, SNP, as observed: modified includes the reads of a heterozygous variant that reads like a methylated base. Always reported; 0,0,0,0 where neither CPG nor CPGnovo is set.">
 ##INFO=<ID=CPG,Number=0,Type=Flag,Description="Is this a CpG site?">
 ##INFO=<ID=CPGnovo,Number=0,Type=Flag,Description="De-novo CPG candidate: Could the alt alleles create a new CpG site?">
 ##INFO=<ID=CPGlost,Number=0,Type=Flag,Description="Reference CpG not in this sample: the called variants leave no allele with both its C and G, so it has no M5mC.">
@@ -57,8 +57,8 @@ exit_code: 0
 ##FORMAT=<ID=PL,Number=G,Type=Integer,Description="Phred-scaled genotype likelihoods, the likeliest genotype 0, capped at 255">
 ##FORMAT=<ID=DP,Number=1,Type=Integer,Description="Read depth">
 ##FORMAT=<ID=M5mC,Number=.,Type=Float,Description="Methylation level at CpG sites, one value per CpG context (the reference CpG first), missing where no read shows it">
-##FORMAT=<ID=DPM5mC,Number=.,Type=Integer,Description="Total read depth for 5-methylcytosine detection, one value per CpG context">
-##FORMAT=<ID=ADM5mC,Number=.,Type=Integer,Description="Read depth supporting 5-methylcytosine modification, one value per CpG context">
+##FORMAT=<ID=DPM5mC,Number=.,Type=Integer,Description="Read depth for 5-methylcytosine detection on the alleles with the CpG, one value per CpG context: the reads M5mC describes, without those expected from a heterozygous variant that reads like a methylated base">
+##FORMAT=<ID=ADM5mC,Number=.,Type=Integer,Description="Read depth supporting 5-methylcytosine modification on the alleles with the CpG, one value per CpG context; ADM5mC/DPM5mC is within half a read of M5mC">
 ##FORMAT=<ID=ML,Number=A,Type=Float,Description="Prediction of methylation/variant likelihood by rastair's machine learning model">
 ##contig=<ID=chr19,length=61431566>
 #CHROM	POS	ID	REF	ALT	QUAL	FILTER	INFO	FORMAT	sample

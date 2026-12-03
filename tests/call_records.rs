@@ -108,6 +108,140 @@ fn methylation_fields_keep_a_slot_per_cpg() -> Result<()> {
     Ok(())
 }
 
+/// A reference CpG whose `C` is a het `C>T`: one haplotype reads `CG`,
+/// unmethylated, and the other `TG`, with `depth` reads of each on each
+/// strand.
+fn het_c_to_t_at_a_cpg(site: usize, depth: usize) -> Scenario {
+    let mut scenario = Scenario::new(1000).reference_at(site, b"CG").het(site, b'T', Hap::Two);
+    for hap in [Hap::One, Hap::Two] {
+        for strand in [Strand::Top, Strand::Bottom] {
+            scenario = scenario.pairs(hap, strand, site - 50, depth);
+        }
+    }
+    scenario
+}
+
+/// The `unmod` and `mod` columns of the BED row at `pos`.
+fn bed_counts_at(bed: &str, pos: usize) -> Result<(u32, u32)> {
+    let start = pos.to_string();
+    let row = bed
+        .lines()
+        .find(|row| row.split('\t').nth(1) == Some(&start))
+        .ok_or_else(|| eyre!("no BED row at {pos}:\n{bed}"))?;
+    let column = |n: usize| -> Result<u32> {
+        let value = row.split('\t').nth(n).ok_or_else(|| eyre!("no column {n}: {row}"))?;
+        value.parse().wrap_err_with(|| format!("column {n} of {row}"))
+    };
+    Ok((column(6)?, column(7)?))
+}
+
+/// At a het `C>T` on the `C` of an unmethylated CpG, the top-strand reads of
+/// the `T` haplotype look methylated. The CpG's counts (`DPM5mC`, `ADM5mC`,
+/// the BED's `unmod` and `mod`) leave them out, as β does, while
+/// `M5mC_Strands` and `--bed-counts raw` keep them. At the `G`, the reads
+/// show which haplotype they are from, so both kinds of counts agree.
+/// `convert` writes the same BED rows from the VCF.
+#[test]
+fn counts_at_a_het_c_to_t_leave_out_the_variant_allele() -> Result<()> {
+    const SITE: usize = 300;
+    const DEPTH: usize = 8;
+    let depth = u32::try_from(DEPTH)?;
+    let dir = TempDir::new()?;
+    let path = |name: &str| dir.path().join(name);
+    let arg = |path: &std::path::Path| path.to_str().map(str::to_owned).ok_or_eyre("a UTF-8 path");
+    let (adjusted, raw) = (path("adjusted.bed"), path("raw.bed"));
+    let scenario = het_c_to_t_at_a_cpg(SITE, DEPTH);
+
+    let vcf = call_scenario_in(dir.path(), &scenario, &["--bed", &arg(&adjusted)?])?;
+    call_scenario_in(dir.path(), &scenario, &["--bed", &arg(&raw)?, "--bed-counts", "raw"])?;
+
+    let line = record_at(&vcf, SITE).ok_or_else(|| eyre!("no record at {SITE}:\n{vcf}"))?;
+    let field = |key| format_field(line, key).ok_or_else(|| eyre!("no {key} in {line}"));
+    assert_eq!(field("GT")?, "0/1", "{line}");
+    assert_eq!(field("M5mC")?, "0", "{line}");
+    assert_eq!((field("DPM5mC")?, field("ADM5mC")?), (depth.to_string().as_str(), "0"), "{line}");
+    let strands = integers(info_field(line, "M5mC_Strands").ok_or_eyre("no M5mC_Strands")?)?;
+    assert_eq!(strands.get(..2), Some([depth, depth].as_slice()), "unmodified, modified: {line}");
+
+    let (adjusted_bed, raw_bed) =
+        (std::fs::read_to_string(&adjusted)?, std::fs::read_to_string(&raw)?);
+    assert_eq!(bed_counts_at(&adjusted_bed, SITE)?, (depth, 0), "the CpG haplotype's reads");
+    assert_eq!(bed_counts_at(&raw_bed, SITE)?, (depth, depth), "all reads");
+    for bed in [&adjusted_bed, &raw_bed] {
+        assert_eq!(bed_counts_at(bed, SITE + 1)?, (depth, 0), "the G needs no estimate");
+    }
+
+    for (counts, called) in [("adjusted", &adjusted_bed), ("raw", &raw_bed)] {
+        let converted = path("converted.bed");
+        rastair()
+            .args(["convert", "--input"])
+            .arg(path("out.vcf"))
+            .arg("--output")
+            .arg(&converted)
+            .args(["--bed-counts", counts])
+            .silent()
+            .succeeds()?;
+        assert_eq!(&std::fs::read_to_string(&converted)?, called, "convert --bed-counts {counts}");
+    }
+    Ok(())
+}
+
+/// The BED `call --bed` writes for `scenario`, and the one `convert` writes
+/// from the same run's VCF.
+fn called_and_converted_bed(scenario: &Scenario) -> Result<(String, String)> {
+    let dir = TempDir::new()?;
+    let (called, converted) = (dir.path().join("called.bed"), dir.path().join("converted.bed"));
+    let called_arg = called.to_str().ok_or_eyre("a UTF-8 path")?;
+    call_scenario_in(dir.path(), scenario, &["--bed", called_arg])?;
+    rastair()
+        .args(["convert", "--input"])
+        .arg(dir.path().join("out.vcf"))
+        .arg("--output")
+        .arg(&converted)
+        .silent()
+        .succeeds()?;
+    Ok((std::fs::read_to_string(called)?, std::fs::read_to_string(converted)?))
+}
+
+/// The `strand` column of the BED row at `pos`.
+fn bed_strand_at(bed: &str, pos: usize) -> Result<&str> {
+    let start = pos.to_string();
+    bed.lines()
+        .find(|row| row.split('\t').nth(1) == Some(&start))
+        .and_then(|row| row.split('\t').nth(5))
+        .ok_or_else(|| eyre!("no BED row at {pos}:\n{bed}"))
+}
+
+/// A homozygous `C>T` leaves a reference CpG on no allele: both of its rows
+/// have no strand (`docs/src/formats/bed.md`), from `convert` as from `call`.
+#[test]
+fn convert_writes_no_strand_for_a_lost_cpg() -> Result<()> {
+    const SITE: usize = 300;
+    let scenario = Scenario::new(1000).reference_at(SITE, b"CG").hom(SITE, b'T').balanced(
+        SITE - 50,
+        SITE + 50,
+        8,
+    );
+    let (called, converted) = called_and_converted_bed(&scenario)?;
+    for pos in [SITE, SITE + 1] {
+        assert_eq!(bed_strand_at(&called, pos)?, ".", "call at {pos}:\n{called}");
+    }
+    assert_eq!(converted, called);
+    Ok(())
+}
+
+/// Where the reference CpG of a position is lost and a called alt makes a
+/// de-novo one, the row is the de-novo CpG's: its β, on its strand. Here the
+/// `G` alt is that CpG's `G`, read on the bottom strand, at a reference `C`.
+#[test]
+fn convert_reads_the_strand_of_the_cpg_it_measures() -> Result<()> {
+    const SITE: usize = 300;
+    let (called, converted) = called_and_converted_bed(&reference_and_denovo_cpg_at(SITE))?;
+    assert_eq!(bed_strand_at(&called, SITE)?, "-", "{called}");
+    assert_eq!(converted, called);
+    Ok(())
+}
+
 /// A CpG no read shows has no β: `M5mC` is missing (`.`), not 0, and the
 /// BED's `beta_est` is empty (`docs/src/formats/bed.md`), so that averaging
 /// does not count it unmethylated. `--all` writes uncovered reference CpGs.

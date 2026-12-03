@@ -1,5 +1,5 @@
 use crate::{
-    bed::rastair1::{Rastair1BedFormat, format::GenotypeString},
+    bed::rastair1::{BedCounts, Rastair1BedFormat, format::GenotypeString},
     call::variant_calling::GenotypeTag,
     metrics::{MethylationEvidenceStrandInfo, PileupMetrics, methylation},
     utils::logging::ThisIsABug as _,
@@ -9,7 +9,7 @@ use tracing::{debug, instrument, trace, warn};
 
 impl Rastair1BedFormat {
     #[instrument(level = "trace", skip_all, fields(pos=%pileup.contig_pos()))]
-    pub fn from_metrics(pileup: &PileupMetrics) -> Result<Option<Self>> {
+    pub fn from_metrics(pileup: &PileupMetrics, counts: BedCounts) -> Result<Option<Self>> {
         if !pileup.cpg_record() {
             trace!("in neither ref CpG nor de-novo CpG, skipping");
             return Ok(None);
@@ -29,14 +29,17 @@ impl Rastair1BedFormat {
         };
         let quality = super::format::gq_column(quality);
 
-        let counts = MethylationEvidenceStrandInfo::from_pileup(pileup);
+        let observed = MethylationEvidenceStrandInfo::from_pileup(pileup);
 
         // β, strand and counts are all the evidence CpG's.
         let evidence = methylation::evidence(pileup);
-        let beta = evidence
-            .and_then(|(_, origin)| pileup.pos_metrics.methylated.get(origin))
-            .map(|cpg| cpg.beta);
+        let cpg = evidence.and_then(|(_, origin)| pileup.pos_metrics.methylated.get(origin));
+        let beta = cpg.map(|cpg| cpg.beta);
         let strand = evidence.map(|(side, _)| side.strand());
+        let (unmod, r#mod) = match counts {
+            BedCounts::Adjusted => cpg.map_or((0, 0), |cpg| (cpg.unmod_count(), cpg.mod_count)),
+            BedCounts::Raw => (observed.unmod, observed.modified),
+        };
 
         let alt_bases: Vec<_> = pileup.alts.iter().map(|a| a.base).collect();
 
@@ -46,10 +49,10 @@ impl Rastair1BedFormat {
             r#ref: ref_base.into(),
             beta,
             strand,
-            unmod: counts.unmod,
-            r#mod: counts.modified,
-            no_snp: counts.no_snp,
-            snp: counts.snp,
+            unmod,
+            r#mod,
+            no_snp: observed.no_snp,
+            snp: observed.snp,
             // Coverage is total read depth at this position, including all bases/alts
             coverage: pileup.pos_metrics.depth as usize,
             genotype: GenotypeString::from_genotype_tag(genotype, ref_base, &alt_bases),

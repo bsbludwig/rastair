@@ -221,8 +221,10 @@ fn call_command_lines(tc: &TestCase) -> (Vec<String>, Outputs) {
     let bed_names = ["out.bed", "out.bed.gz"];
     let bed = tc.draw(gs::booleans()).then(|| tc.draw(gs::sampled_from(bed_names.as_slice())));
     let bed_formats = ["bed", "bed-gz"];
+    let bed_counts = ["adjusted", "raw"];
     if bed.is_some() {
         flag(tc, format!("--bed-format={}", tc.draw(gs::sampled_from(bed_formats.as_slice()))));
+        flag(tc, format!("--bed-counts={}", tc.draw(gs::sampled_from(bed_counts.as_slice()))));
     }
     (args, Outputs { vcf, bed })
 }

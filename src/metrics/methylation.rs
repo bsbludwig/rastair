@@ -5,12 +5,22 @@
 //! alt's (`DeNovo`); a CpG whose C and G no allele has together is none
 //! (`process::mark_called_cpgs`). β counts the reads on the strand that
 //! converts the side whose neighbour in the read is the CpG partner
-//! (`read_counts`); `M5mC_Strands` and the BED `unmod` and `mod` columns count
-//! the same reads. A het genotype one of whose alleles is the methylated
-//! read's base, on the same allele as the partner beside it
-//! (`PileupMetrics::unconfounded`), adjusts β. The VCF writes one slot per
-//! CpG, `Original` first, and a CpG no read shows has no β ([`written`]); a
-//! reference CpG's position keeps its slot, empty, when it is none.
+//! (`read_counts`). That test already leaves out every read of an allele
+//! without the CpG, but for one case: a het genotype one of whose alleles is
+//! the methylated read's base, on the same allele as the partner beside it
+//! (`PileupMetrics::unconfounded`). There the variant allele's reads look
+//! methylated, half of all reads are taken to be its, and β is adjusted.
+//!
+//! Counts come in two kinds. `M5mC_Strands` and the BED under
+//! `--bed-counts raw` count the reads as observed. [`CpgBeta`]'s counts
+//! (`DPM5mC`, `ADM5mC`, the BED `unmod` and `mod` columns) are those of the
+//! alleles with the CpG (`allele_counts`): the same reads, less the variant
+//! allele's half in that one case. They are whole reads while β is not
+//! rounded, so there `mod / total` is within half a read of β, not equal.
+//!
+//! The VCF writes one slot per CpG, `Original` first, and a CpG no read shows
+//! has no β ([`written`]); a reference CpG's position keeps its slot, empty,
+//! when it is none.
 
 use crate::{
     call::variant_calling::GenotypeTag,
@@ -18,7 +28,10 @@ use crate::{
     utils::{IntoF64, logging::ThisIsABug},
     vcf::{CpgBeta, CpgOrigin, CpgSide, Methylated},
 };
-use color_eyre::{Result, eyre::Context};
+use color_eyre::{
+    Result,
+    eyre::{Context, ContextCompat as _},
+};
 use seqair_types::{Probability, SmallVec};
 use std::num::NonZeroU32;
 use tracing::instrument;
@@ -51,15 +64,25 @@ pub fn call(current: &PileupMetrics) -> Result<Methylated> {
 fn compute_beta(record: &PileupMetrics, side: CpgSide) -> Result<Option<(CpgOrigin, CpgBeta)>> {
     let Some(origin) = cpg_origin(record, side) else { return Ok(None) };
 
-    let CpgReads { modified: raw_mod, unmodified: raw_unmod } = read_counts(record, side);
-    let Some(total_count) = NonZeroU32::new(raw_mod + raw_unmod) else { return Ok(None) };
+    let reads = read_counts(record, side);
+    if reads.total() == 0 {
+        return Ok(None);
+    }
 
     let adjustment = genotype_adjustment(record, side);
-    let beta = adjusted_beta(raw_mod.f(), raw_unmod.f(), adjustment);
+    let beta = adjusted_beta(reads.modified.f(), reads.unmodified.f(), adjustment);
+    let allele = allele_counts(reads, adjustment);
+    let total_count = NonZeroU32::new(allele.total())
+        .wrap_err_with(|| format!("{reads:?} leave the CpG's alleles no read"))
+        .this_is_a_bug()?;
 
     Ok(Some((
         origin,
-        CpgBeta { beta: Probability::new(beta).this_is_a_bug()?, mod_count: raw_mod, total_count },
+        CpgBeta {
+            beta: Probability::new(beta).this_is_a_bug()?,
+            mod_count: allele.modified,
+            total_count,
+        },
     )))
 }
 
@@ -91,10 +114,7 @@ pub fn origins(record: &PileupMetrics) -> SmallVec<CpgOrigin, 2> {
 /// it takes: the reference base's (`Original`) over a de-novo one, unless
 /// only the de-novo side has reads.
 pub fn evidence(record: &PileupMetrics) -> Option<(CpgSide, CpgOrigin)> {
-    let has_reads = |side| {
-        let CpgReads { modified, unmodified } = read_counts(record, side);
-        modified + unmodified > 0
-    };
+    let has_reads = |side| read_counts(record, side).total() > 0;
     [CpgSide::C, CpgSide::G]
         .into_iter()
         .filter_map(|side| Some((side, cpg_origin(record, side)?)))
@@ -121,9 +141,16 @@ fn cpg_origin(record: &PileupMetrics, side: CpgSide) -> Option<CpgOrigin> {
 }
 
 /// A CpG side's reads that show it methylated and unmethylated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct CpgReads {
     pub(crate) modified: u32,
     pub(crate) unmodified: u32,
+}
+
+impl CpgReads {
+    pub(crate) fn total(self) -> u32 {
+        self.modified + self.unmodified
+    }
 }
 
 /// The reads β counts on `side`: on the converting strand, those whose
@@ -183,4 +210,27 @@ fn adjusted_beta(mod_count: f64, unmod_count: f64, adjustment: GenotypeAdjustmen
         }
         GenotypeAdjustment::None => mod_count / (mod_count + unmod_count),
     }
+}
+
+/// The reads of the alleles that carry the CpG, as whole reads: `reads` less
+/// the ones a variant allele explains. An unmethylated read is never the
+/// variant's, which reads as the methylated base.
+fn allele_counts(reads: CpgReads, adjustment: GenotypeAdjustment) -> CpgReads {
+    match adjustment {
+        GenotypeAdjustment::HetConfounded => {
+            let variant = half_to_even(reads.total()).min(reads.modified);
+            CpgReads { modified: reads.modified - variant, unmodified: reads.unmodified }
+        }
+        GenotypeAdjustment::None => reads,
+    }
+}
+
+/// Half of `total`, with an odd total's half rounded to the even neighbour.
+///
+/// Rounding always up or always down would shift the counts the same way at
+/// every odd depth. This also leaves a single read with the CpG's alleles, so
+/// that a CpG with a β never has a depth of 0.
+fn half_to_even(total: u32) -> u32 {
+    let half = total / 2;
+    half + (total % 2) * (half % 2)
 }

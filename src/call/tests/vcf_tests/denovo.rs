@@ -410,8 +410,8 @@ fn a_homozygous_snp_at_a_reference_cpg_leaves_no_cpg() -> Result<()> {
     );
 
     let expected_vcf = vcf_assert![
-        (C T) PASS GT="1/1" M5mC=None,
-        (G .) PASS M5mC=None,
+        (C T) PASS GT="1/1" M5mC=None DPM5mC=0.0 ADM5mC=0.0,
+        (G .) PASS M5mC=None DPM5mC=0.0 ADM5mC=0.0,
     ];
 
     let mut records = test_call(segment, pileups, RecordFilters::all())?;
@@ -427,7 +427,10 @@ fn a_homozygous_snp_at_a_reference_cpg_leaves_no_cpg() -> Result<()> {
 
 /// A het `C>T` at a reference CpG: the `T` allele has the `G` beside it, so
 /// β at the `C` is corrected (6 of 8 OT reads converted, 0.5), while the `G`
-/// counts only the reads with a `C` before it and needs no correction.
+/// counts only the reads with a `C` before it and needs no correction. The
+/// counts follow: at the `C`, 4 of the 8 reads are taken to be the `T`
+/// allele's and 2 of the other 4 are methylated; at the `G`, the 4 reads
+/// that show the `C` are the CpG allele's as they are.
 #[test]
 fn a_het_c_to_t_is_corrected_at_the_c_and_not_at_the_g() -> Result<()> {
     let (segment, pileups) = pileups!(
@@ -451,9 +454,46 @@ fn a_het_c_to_t_is_corrected_at_the_c_and_not_at_the_g() -> Result<()> {
     );
 
     let expected_vcf = vcf_assert![
-        (C T) PASS GT="0/1" M5mC=0.5,
-        (G .) PASS M5mC=0.5,
+        (C T) PASS GT="0/1" M5mC=0.5 DPM5mC=4.0 ADM5mC=2.0,
+        (G .) PASS M5mC=0.5 DPM5mC=4.0 ADM5mC=2.0,
         (G A) FAIL,
+    ];
+
+    let mut records = test_call(segment, pileups, RecordFilters::all())?;
+    set_pass(&mut records[0], T);
+    let records = reprocess(records)?;
+
+    let vcf_records = metrics_to_vcf(&records, RecordFilters::all())?;
+    expected_vcf.matches(vcf_records)?;
+
+    Ok(())
+}
+
+/// At an odd depth half of the reads is not a whole number: of 5 OT reads at
+/// a het `C>T`, 2 are taken to be the `T` allele's, leaving 2 methylated of
+/// 3, while β stays the unrounded 1.5 of 2.5.
+#[test]
+fn counts_at_a_corrected_cpg_are_whole_reads() -> Result<()> {
+    let (segment, pileups) = pileups!(
+        [ C G ] Ref,
+        [ T G ] OT,
+        [ T G ] OT,
+        [ T G ] OT,
+        [ T G ] OT,
+        [ C G ] OT,
+        [ T G ] OB,
+        [ T G ] OB,
+        [ T G ] OB,
+        [ T G ] OB,
+        [ C G ] OB,
+        [ C G ] OB,
+        [ C G ] OB,
+        [ C G ] OB,
+    );
+
+    let expected_vcf = vcf_assert![
+        (C T) PASS GT="0/1" M5mC=0.6 DPM5mC=3.0 ADM5mC=2.0,
+        (G .) PASS M5mC=0.0 DPM5mC=4.0 ADM5mC=0.0,
     ];
 
     let mut records = test_call(segment, pileups, RecordFilters::all())?;
