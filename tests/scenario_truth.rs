@@ -298,6 +298,35 @@ fn methylation_depth_is_the_strand_count(tc: TestCase) {
     assert!(result.is_ok(), "{result:?}");
 }
 
+/// The records of a reference CpG's two positions agree on whether the sample
+/// has the CpG: `CPGlost` is on both or on neither.
+fn check_cpgs_are_lost_at_both_positions(records: &[Record]) -> Result<()> {
+    let flag = |record: &Record, flag: &str| {
+        record.line.split('\t').nth(7).is_some_and(|info| info.split(';').any(|f| f == flag))
+    };
+    let cpg_at = |pos: usize, reference: &str| {
+        records.iter().find(|r| r.pos == pos && r.reference == reference && flag(r, "CPG"))
+    };
+    for c in records.iter().filter(|r| r.reference == "C" && flag(r, "CPG")) {
+        let g = cpg_at(c.pos + 1, "G").ok_or_else(|| eyre!("no record for the G of {}", c.line))?;
+        ensure!(
+            flag(c, "CPGlost") == flag(g, "CPGlost"),
+            "a CpG lost at one position only:\n{}\n{}",
+            c.line,
+            g.line
+        );
+    }
+    Ok(())
+}
+
+/// A reference CpG is lost at both of its positions or at neither.
+#[hegel::test(test_cases = pinned::cases(4))]
+fn a_cpg_is_lost_at_both_positions_or_neither(tc: TestCase) {
+    let plan = tc.draw(plans(true));
+    let result = call(&plan).and_then(|records| check_cpgs_are_lost_at_both_positions(&records));
+    assert!(result.is_ok(), "{result:?}");
+}
+
 /// An insertion of `C` before a reference `G`, on both haplotypes, makes a
 /// CpG, 50 % methylated on haplotype one and fully on two, with a het SNV
 /// 8 bp before it on haplotype one. The OB reads show `A` at the `G` (11 of

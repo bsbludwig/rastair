@@ -76,9 +76,12 @@ A variant at either position can remove a CpG, create one, or leave it on only o
 
 Rastair first works out what each of the two alleles reads at the two positions:
 
-- Where the pair-HMM scored both positions' called variants together, its called pair of haplotypes says which bases are in phase. The pair-HMM is TAPS-aware, so a methylated `C` that reads as `T` does not split a CpG.
-- Otherwise the genotypes decide: a homozygous position carries its base on both alleles, and two heterozygous positions in one phase block follow their phase.
+- The genotypes Rastair writes decide wherever they can: a homozygous position carries its base on both alleles, and a base that a position's genotype does not contain is on neither.
+- Two heterozygous positions need their phase. Where the pair-HMM scored both positions' called variants together, its called pair of haplotypes says which bases are in phase. The pair-HMM is TAPS-aware, so a methylated `C` that reads as `T` does not split a CpG.
+- Otherwise, two heterozygous positions in one phase block follow their phase.
 - Two heterozygous positions in no common phase block are taken to be on the same allele.
+
+Both positions of a CpG therefore always agree: a CpG is reported at both or at neither.
 
 It then reports methylation like this:
 
