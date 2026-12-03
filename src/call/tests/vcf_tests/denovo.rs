@@ -424,3 +424,122 @@ fn a_homozygous_snp_at_a_reference_cpg_leaves_no_cpg() -> Result<()> {
 
     Ok(())
 }
+
+/// A het `C>T` at a reference CpG: the `T` allele has the `G` beside it, so
+/// β at the `C` is corrected (6 of 8 OT reads converted, 0.5), while the `G`
+/// counts only the reads with a `C` before it and needs no correction.
+#[test]
+fn a_het_c_to_t_is_corrected_at_the_c_and_not_at_the_g() -> Result<()> {
+    let (segment, pileups) = pileups!(
+        [ C G ] Ref,
+        [ T G ] OT,
+        [ T G ] OT,
+        [ T G ] OT,
+        [ T G ] OT,
+        [ T G ] OT,
+        [ T G ] OT,
+        [ C G ] OT,
+        [ C G ] OT,
+        [ T G ] OB,
+        [ T G ] OB,
+        [ T G ] OB,
+        [ T G ] OB,
+        [ C A ] OB,
+        [ C A ] OB,
+        [ C G ] OB,
+        [ C G ] OB,
+    );
+
+    let expected_vcf = vcf_assert![
+        (C T) PASS GT="0/1" M5mC=0.5,
+        (G .) PASS M5mC=0.5,
+        (G A) FAIL,
+    ];
+
+    let mut records = test_call(segment, pileups, RecordFilters::all())?;
+    set_pass(&mut records[0], T);
+    let records = reprocess(records)?;
+
+    let vcf_records = metrics_to_vcf(&records, RecordFilters::all())?;
+    expected_vcf.matches(vcf_records)?;
+
+    Ok(())
+}
+
+/// A hom `T>C` before a het `A>G`: every allele has the `C`, so the `C`'s β
+/// needs no correction, while the `G`'s is corrected for the `A` allele's
+/// `CA` reads on OB.
+#[test]
+fn a_hom_c_before_a_het_g_is_corrected_at_the_g_alone() -> Result<()> {
+    let (segment, pileups) = pileups!(
+        [ T A ] Ref,
+        [ T G ] OT,
+        [ T G ] OT,
+        [ C G ] OT,
+        [ C G ] OT,
+        [ C A ] OT,
+        [ C A ] OT,
+        [ C A ] OT,
+        [ C A ] OT,
+        [ C A ] OB,
+        [ C A ] OB,
+        [ C G ] OB,
+        [ C G ] OB,
+        [ C A ] OB,
+        [ C A ] OB,
+        [ C A ] OB,
+        [ C A ] OB,
+    );
+
+    let expected_vcf = vcf_assert![
+        (T C) PASS GT="1/1" M5mC=0.5,
+        (A G) PASS GT="0/1" M5mC=0.5,
+    ];
+
+    let mut records = test_call(segment, pileups, RecordFilters::all())?;
+    set_pass(&mut records[0], C);
+    set_pass(&mut records[1], G);
+    let records = reprocess(records)?;
+
+    let vcf_records = metrics_to_vcf(&records, RecordFilters::variants())?;
+    expected_vcf.matches(vcf_records)?;
+
+    Ok(())
+}
+
+/// A het `C>T` and a het `G>A` on different alleles (`TG` / `CA`) leave no
+/// allele with the reference CpG: neither position has a β.
+#[test]
+fn a_reference_cpg_split_across_the_alleles_has_no_beta() -> Result<()> {
+    let (segment, pileups) = pileups!(
+        [ C G ] Ref,
+        [ T G ] OT,
+        [ T G ] OT,
+        [ T G ] OT,
+        [ C A ] OT,
+        [ C A ] OT,
+        [ C A ] OT,
+        [ T G ] OB,
+        [ T G ] OB,
+        [ T G ] OB,
+        [ C A ] OB,
+        [ C A ] OB,
+        [ C A ] OB,
+    );
+
+    let expected_vcf = vcf_assert![
+        (C T) PASS GT="0|1" M5mC=None,
+        (G A) PASS GT="1|0" M5mC=None,
+    ];
+
+    let mut records = test_call(segment, pileups, RecordFilters::all())?;
+    set_pass(&mut records[0], T);
+    set_pass(&mut records[1], A);
+    let records = reprocess(records)?;
+    assert!(!records[0].in_cpg() && !records[1].in_cpg());
+
+    let vcf_records = metrics_to_vcf(&records, RecordFilters::variants())?;
+    expected_vcf.matches(vcf_records)?;
+
+    Ok(())
+}
