@@ -3,11 +3,11 @@
 | Workflow | Trigger | What it does |
 | --- | --- | --- |
 | [`ci.yml`](workflows/ci.yml) | push to `main`, any pull request | `toolchain-pins`, `fmt`, `clippy`, `test`, `external-tools` (all parallel) |
-| [`release.yml`](workflows/release.yml) | push of a `v*` tag | runs CI, builds+signs Linux/macOS binaries, uploads to S3 + GitHub Releases, rebuilds and deploys the docs site |
+| [`release.yml`](workflows/release.yml) | push of a `v*` tag | runs CI, builds+signs Linux/macOS binaries, uploads to S3 + GitHub Releases, pushes the Docker image, rebuilds and deploys the docs site |
 
 `release.yml` can also be started manually from the Actions tab (**Run workflow**)
 with a tag name. In that mode it builds and notarizes everything but **skips**
-the whole `publish` job, which is the safe way to test changes to the release
+the whole `publish` job and builds the Docker image without pushing it, which is the safe way to test changes to the release
 pipeline. Since packaging lives in `publish` (see below), a dispatch run leaves
 the payload as a staged directory in the `dist-linux`/`dist-macos` artifacts
 rather than as finished archives.
@@ -88,13 +88,6 @@ bumping, resolve the new SHA with
 
 ## Not automated yet
 
-**Docker image publishing.** `docs/src/installation.md` tells users to
-`docker pull sbludwig/rastair:version-X.Y.Z`, but nothing in CI builds or pushes
-that image — it is still a manual `docker build -f Dockerfile . && docker push`.
-Adding it to `release.yml` needs `DOCKERHUB_USERNAME` + `DOCKERHUB_TOKEN`
-secrets and, ideally, `docker/build-push-action` with
-`platforms: linux/amd64,linux/arm64`.
-
 **Build provenance attestation.** `actions/attest-build-provenance` would make
 GitHub sign a statement — "this exact binary, identified by its SHA-256, was
 produced by this workflow file at this commit, on a GitHub-hosted runner" — and
@@ -105,6 +98,23 @@ It needs `id-token: write` + `attestations: write` and about five lines in the
 publish job. It is complementary to the Apple notarization, which only covers
 the macOS binaries and only proves the Developer ID signed them, not which
 pipeline built them.
+
+## Release gate
+
+`resolve-version` refuses (fails, so nothing is built or published) unless the
+tag is `v` + a full semver version, the tagged commit is an ancestor of
+`origin/main`, and the version matches `[package].version` in `Cargo.toml`. A
+tag push carries no branch, so ancestry is the only way to tell a release from
+`main` from a tag on a feature branch.
+
+## Docker image
+
+The `docker` job builds `Dockerfile` at the tag and pushes
+`sbludwig/rastair:version-X.Y.Z`, the tag `README.md` and
+`docs/src/installation.md` tell users to pull, plus `latest` for releases
+without a `-` (so not for `v2.2.0-rc.1`). It runs after `checks`, in parallel
+with the binary builds. Docker Hub's own Automated Builds must stay off for the
+repository, or they push images independently of this workflow.
 
 ## Required configuration
 
@@ -137,6 +147,10 @@ Settings → Environments → `release` → **Environment secrets**
 | `AWS_ACCESS_KEY_ID_DOC` | docs deploy | Key with write access to the docs bucket + CloudFront |
 | `AWS_SECRET_KEY_DOC` | docs deploy | Note the name: `..._SECRET_KEY_DOC`, not `..._SECRET_ACCESS_KEY_DOC` |
 | `CLOUDFRONT_DISTRIBUTION_ID` | docs deploy | Not actually sensitive, but it is stored as a secret, so the workflow reads it via `secrets.` |
+
+The `docker` job reads two **repository** secrets instead (Settings → Secrets
+and variables → Actions): `DOCKER_USERNAME` and `DOCKER_TOKEN`, a Docker Hub
+access token with write access to `sbludwig/rastair`.
 
 ### Environment variables
 

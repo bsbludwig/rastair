@@ -41,8 +41,14 @@ jobs:
     outputs:
       version: ${{ steps.v.outputs.version }}
       publish: ${{ steps.v.outputs.publish }}
+      prerelease: ${{ steps.v.outputs.prerelease }}
+      number: ${{ steps.v.outputs.number }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The full history of main and the tags are needed to check that
+          # the tag is on main.
+          fetch-depth: 0
 
       - id: v
         shell: bash
@@ -59,10 +65,19 @@ jobs:
             publish=true
           fi
 
-          case "$version" in
-            v*) ;;
-            *) echo "Version must start with 'v', got '$version'" >&2; exit 1 ;;
-          esac
+          semver='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$'
+          if ! [[ "$version" =~ $semver ]]; then
+            echo "Version must be 'v' + a semver version, got '$version'" >&2
+            exit 1
+          fi
+
+          # A tag push carries no branch, so "released from main" can only be
+          # checked by ancestry: a tag on a feature branch must not publish.
+          commit="$(git rev-parse --verify "refs/tags/${version}^{commit}")"
+          if ! git merge-base --is-ancestor "$commit" origin/main; then
+            echo "Tag '$version' ($commit) is not on main" >&2
+            exit 1
+          fi
 
           # Guard against tagging a commit whose Cargo.toml was never bumped.
           # See AGENTS.md "Release version bump checklist".
@@ -77,6 +92,9 @@ jobs:
 
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "publish=$publish" >> "$GITHUB_OUTPUT"
+          if [[ "$version" == *-* ]]; then prerelease=true; else prerelease=false; fi
+          echo "prerelease=$prerelease" >> "$GITHUB_OUTPUT"
+          echo "number=${version#v}" >> "$GITHUB_OUTPUT"
           echo "Building $version (publish=$publish)"
 
   build-linux:
@@ -316,6 +334,50 @@ jobs:
           path: dist
           if-no-files-found: error
           retention-days: 7
+
+  # Pushes only when publishing; a dispatch run builds the image to test it.
+  docker:
+    name: Docker image
+    needs: [checks, resolve-version]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      VERSION: ${{ needs.resolve-version.outputs.version }}
+      PUBLISH: ${{ needs.resolve-version.outputs.publish }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ env.VERSION }}
+
+      # `version-X.Y.Z` is the tag README.md and docs/src/installation.md tell
+      # users to pull; prereleases (v2.2.0-rc.1) never become `latest`.
+      - name: Generate Docker image tags
+        id: meta
+        uses: docker/metadata-action@c1e51972afc2121e065aed6d45c65596fe445f3f # v5.8.0
+        with:
+          images: sbludwig/rastair
+          flavor: latest=false
+          tags: |
+            type=raw,value=version-${{ needs.resolve-version.outputs.number }}
+            type=raw,value=latest,enable=${{ needs.resolve-version.outputs.prerelease == 'false' }}
+
+      - uses: docker/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c # v4.2.0
+
+      - name: Log in to Docker Hub
+        if: env.PUBLISH == 'true'
+        uses: docker/login-action@5e57cd118135c172c3672efd75eb46360885c0ef # v3.6.0
+        with:
+          username: ${{ secrets.DOCKER_USERNAME }}
+          password: ${{ secrets.DOCKER_TOKEN }}
+
+      - name: Build and push
+        uses: docker/build-push-action@ca052bb54ab0790a636c9b5f226502c73d547a25 # v5
+        with:
+          context: .
+          file: Dockerfile
+          push: ${{ env.PUBLISH == 'true' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
 
   publish:
     name: Publish release artifacts
