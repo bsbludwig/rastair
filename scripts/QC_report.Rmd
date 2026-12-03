@@ -139,7 +139,7 @@ region_args <- if (region_given) c("-l", shQuote(params$region)) else character(
 read_filter_args <- c("-f", params$include_flags, "-F", params$exclude_flags)
 
 command <- paste(c(
-  shQuote(params$rastair), "per-read --bed - -r", shQuote(params$reference), region_args,
+  shQuote(params$rastair), "per-read --no-license-notice --bed - -r", shQuote(params$reference), region_args,
   read_filter_args, "-@", params$threads, shQuote(params$input_bam)
 ), collapse=" ")
 data <- fread(cmd=command, header=TRUE, stringsAsFactors = FALSE)
@@ -186,7 +186,7 @@ if (!isTRUE(params$plot_vbias)) {
 # biased ends
 mbias_file <- tempfile(fileext=".tsv")
 mbias_command <- paste(c(
-  shQuote(params$rastair), "mbias -r", shQuote(params$reference), region_args, read_filter_args,
+  shQuote(params$rastair), "mbias --no-license-notice -r", shQuote(params$reference), region_args, read_filter_args,
   "-@", params$threads, "--table", shQuote(mbias_file), shQuote(params$input_bam)
 ), collapse=" ")
 mbias_arguments <- system(mbias_command, intern=TRUE)
@@ -735,7 +735,7 @@ if (offtarget_enabled) {
   # (`CPGnovo`). The VCF is sorted, so each contig is tallied as soon as the
   # next one starts.
   vcf <- pipe(paste(shQuote(c(
-    params$rastair, "call", "-@", params$threads, call_region, "--all",
+    params$rastair, "call", "--no-license-notice", "-@", params$threads, call_region, "--all",
     "--vcf-info-fields", "AS_SB,CPG,CPGnovo", "--vcf-format-fields", "GT", "--vcf", "-",
     "-r", params$reference, params$input_bam
   )), collapse = " "), open = "r")
