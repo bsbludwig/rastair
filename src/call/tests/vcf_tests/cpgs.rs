@@ -536,7 +536,7 @@ fn test_other_pos_in_cpg_passes_flag() -> Result<()> {
 }
 
 /// A het C/A at the C of a CpG: the `A` reads on either strand carry no CpG,
-/// so β at both sides is over the CpG chromosome's reads alone, the `T`s on
+/// so β at both sides is over the CpG allele's reads alone, the `T`s on
 /// OT and the `A`s on OB after a `C`: all of them methylated.
 #[test]
 fn a_non_conversion_het_leaves_beta_to_the_cpg_reads() -> Result<()> {

@@ -2,7 +2,7 @@
 //!
 //! These tests document complex scenarios where positions have dual roles in
 //! both original and denovo CpG contexts, or where het variants create different
-//! denovo CpGs on each chromosome.
+//! denovo CpGs on each allele.
 
 use crate::{call::tests::utils::*, pileups, vcf_assert};
 use seqair_types::Base::*;
@@ -199,7 +199,7 @@ fn cgg_middle_het_g_c_with_methylation() -> Result<()> {
 
 /// CGG with HomAlt(C/C) at middle position
 ///
-/// Tests `HomAlt` genotype where all chromosomes have the variant
+/// Tests `HomAlt` genotype where both alleles have the variant
 #[test]
 fn cgg_middle_homalt_c_with_methylation() -> Result<()> {
     let (segment, pileups) = pileups!(
@@ -243,7 +243,7 @@ fn cgg_middle_homalt_c_with_methylation() -> Result<()> {
 // - No original CpG (CA and AG are not CpGs)
 // - If position 1 has A→C variant: creates denovo CpG at 1-2 (C-side at 1, G-side at 2)
 // - If position 1 has A→G variant: creates denovo CpG at 0-1 (C-side at 0, G-side at 1)
-// - With Het(C/G): BOTH denovo CpGs exist, on different chromosomes!
+// - With Het(C/G): BOTH denovo CpGs exist, on different alleles!
 
 /// CAG with A→C variant at middle position
 ///
@@ -307,8 +307,8 @@ fn cag_middle_a_to_g_creates_denovo_at_0_1() -> Result<()> {
 
 /// CAG with Het(A/C) at middle position
 ///
-/// One chromosome: A (no denovo)
-/// Other chromosome: C (denovo CpG at 1-2)
+/// One allele: A (no denovo)
+/// Other allele: C (denovo CpG at 1-2)
 #[test]
 fn cag_middle_het_a_c() -> Result<()> {
     let (segment, pileups) = pileups!(
@@ -342,8 +342,8 @@ fn cag_middle_het_a_c() -> Result<()> {
 
 /// CAG with Het(A/G) at middle position
 ///
-/// One chromosome: A (no denovo)
-/// Other chromosome: G (denovo CpG at 0-1)
+/// One allele: A (no denovo)
+/// Other allele: G (denovo CpG at 0-1)
 ///
 /// NOTE: Methylation on G-side would show as A reads, but A is also the ref base,
 /// so this creates a confounding situation. This test shows the genotype call
@@ -382,8 +382,8 @@ fn cag_middle_het_a_g() -> Result<()> {
 
 /// CAG with Het(C/G) at middle position - THE EXTREMELY WEIRD CASE
 ///
-/// One chromosome: C (denovo CpG at 1-2)
-/// Other chromosome: G (denovo CpG at 0-1)
+/// One allele: C (denovo CpG at 1-2)
+/// Other allele: G (denovo CpG at 0-1)
 /// BOTH denovo CpGs exist simultaneously, but at DIFFERENT positions!
 #[test]
 fn cag_middle_het_c_g_dual_denovo() -> Result<()> {

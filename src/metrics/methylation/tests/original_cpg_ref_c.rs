@@ -106,7 +106,7 @@ fn no_alt_t() {
     assert_original(result, 0.0);
 }
 
-/// `1/2` of two alts: no chromosome keeps the reference `C`, so the
+/// `1/2` of two alts: no allele keeps the reference `C`, so the
 /// original CpG exists on neither, as under a homozygous alt.
 #[test]
 fn two_alts_leave_no_reference_cpg() {
@@ -131,5 +131,5 @@ fn two_alts_leave_no_reference_cpg() {
     let metrics = to_metrics(&ps[0], &seg, Some(gt));
     let result = call(&metrics).unwrap();
 
-    assert_original(result, 0.0);
+    assert!(result.is_empty(), "no allele keeps the CpG: {result:?}");
 }

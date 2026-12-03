@@ -86,8 +86,8 @@ fn het_with_non_confounding_alt_original_cpg_g_side() -> Result<()> {
 
 /// Edge case 2: `HomAlt` on original CpG
 ///
-/// ref=C, genotype=HomAlt(T). No C allele → beta=0.0.
-/// This is not tested in the unit tests, only implicitly in integration tests.
+/// ref=C, genotype=HomAlt(T): no allele keeps the CpG, so both of its
+/// positions are written without a β.
 #[test]
 fn homalt_on_original_cpg() -> Result<()> {
     let (segment, pileups) = pileups!(
@@ -104,11 +104,9 @@ fn homalt_on_original_cpg() -> Result<()> {
     set_pass(&mut records[0], T); // T is a real variant (passes ML)
     let records = reprocess(records)?;
 
-    // Genotype should be HomAlt(T/T)
-    // Beta should be 0.0 because there's no C allele to methylate
     let expected_vcf = vcf_assert![
-        (C T) PASS M5mC=0.0 GT="1/1",
-        (G .) PASS,
+        (C T) PASS M5mC=None GT="1/1",
+        (G .) PASS M5mC=None,
     ];
 
     let vcf_records = metrics_to_vcf(&records, RecordFilters::all())?;
@@ -119,7 +117,7 @@ fn homalt_on_original_cpg() -> Result<()> {
 
 /// Edge case 2b: Same but with G-side of CpG
 ///
-/// ref=G, genotype=HomAlt(A). No G allele → beta=0.0.
+/// ref=G, genotype=HomAlt(A), likewise.
 #[test]
 fn homalt_on_original_cpg_g_side() -> Result<()> {
     let (segment, pileups) = pileups!(
@@ -136,11 +134,9 @@ fn homalt_on_original_cpg_g_side() -> Result<()> {
     set_pass(&mut records[1], A); // A is a real variant (passes ML)
     let records = reprocess(records)?;
 
-    // Genotype should be HomAlt(A/A)
-    // Beta should be 0.0 because there's no G allele to methylate
     let expected_vcf = vcf_assert![
-        (C .) PASS,
-        (G A) PASS M5mC=0.0 GT="1/1",
+        (C .) PASS M5mC=None,
+        (G A) PASS M5mC=None GT="1/1",
     ];
 
     let vcf_records = metrics_to_vcf(&records, RecordFilters::all())?;
@@ -151,7 +147,7 @@ fn homalt_on_original_cpg_g_side() -> Result<()> {
 
 /// Edge case 3: `HomAlt` on denovo CpG
 ///
-/// ref=T, alt=G denovo, genotype=HomAlt(G). CpG on both chromosomes → normal beta.
+/// ref=T, alt=G denovo, genotype=HomAlt(G). CpG on both alleles → normal beta.
 /// This differs from edge case 2 because it's a denovo CpG, not an original one.
 /// The T→G creates a CpG with the previous C, so this is a G-side denovo CpG.
 #[test]
@@ -173,7 +169,7 @@ fn homalt_on_denovo_cpg() -> Result<()> {
 
     // Genotype should be HomAlt(G/G) at position 1
     // Beta should be 3 A / (3 A + 3 G) = 0.5 (NOT 0.0 like original CpG)
-    // Because the CpG exists on both chromosomes via the G alt
+    // Because the CpG exists on both alleles via the G alt
     let expected_vcf = vcf_assert![
         (C .) PASS,
         (T G) PASS M5mC=0.5 GT="1/1",
@@ -188,7 +184,7 @@ fn homalt_on_denovo_cpg() -> Result<()> {
 
 /// Edge case 3b: Same but with C-side denovo CpG
 ///
-/// ref=A, alt=C denovo, genotype=HomAlt(C). CpG on both chromosomes → normal beta.
+/// ref=A, alt=C denovo, genotype=HomAlt(C). CpG on both alleles → normal beta.
 /// The A→C creates a CpG with the next G, so this is a C-side denovo CpG.
 #[test]
 fn homalt_on_denovo_cpg_c_side() -> Result<()> {
@@ -209,7 +205,7 @@ fn homalt_on_denovo_cpg_c_side() -> Result<()> {
 
     // Genotype should be HomAlt(C/C) at position 0
     // Beta should be 3 T / (3 T + 3 C) = 0.5 (NOT 0.0 like original CpG)
-    // Because the CpG exists on both chromosomes via the C alt
+    // Because the CpG exists on both alleles via the C alt
     let expected_vcf = vcf_assert![
         (A C) PASS M5mC=0.5 GT="1/1",
         (A T) FAIL,

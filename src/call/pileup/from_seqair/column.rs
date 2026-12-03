@@ -84,7 +84,7 @@ pub(crate) struct ColumnDraft {
 /// What a column contributes to its neighbours' de-novo adjacency
 /// ([`CpgSide::beside`]): the CpG sides of its alts, and of the last base
 /// its reads insert after it, the next column's neighbour on their
-/// chromosome (it may keep a `C` before it needlessly).
+/// allele (it may keep a `C` before it needlessly).
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct DenovoNeighbour {
     pos: Pos0,
@@ -430,6 +430,8 @@ impl ColumnDraft {
             context,
             pos_metrics,
             beside_called_alts: EnumSet::empty(),
+            lost_to_called_alts: EnumSet::empty(),
+            unconfounded: EnumSet::empty(),
             ref_metrics,
             alts,
             before_counts,

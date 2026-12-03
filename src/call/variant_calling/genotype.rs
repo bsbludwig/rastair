@@ -18,8 +18,10 @@
 //! - **Two variants can form a CpG together** (`TA>CG`). The forests see
 //!   only the reference context, where neither alt forms one; once both are
 //!   called, `process::mark_called_cpgs` records each beside the other
-//!   (`PileupMetrics::cpg_side_of`), for methylation calling. It assumes the
-//!   two sit on one chromosome.
+//!   (`PileupMetrics::cpg_side_of`), for methylation calling, when the
+//!   pair-HMM puts the two on the same allele (`Verdict::has_haplotype`). A
+//!   reference partner whose own called alt sits on every allele carrying
+//!   the de-novo alt makes no CpG either.
 //!
 //! Methylation calling reads the genotype (`GenotypeAdjustment`), so a
 //! genotype flip moves that site's beta too. The `pileups!` fixtures in
@@ -420,7 +422,7 @@ mod tests {
 
     /// The SNV shares its cluster with a het deletion, and every read covering
     /// it carries the deletion as well: no read says whether the other
-    /// chromosome carries the SNV, so `(ref, del+SNV)` and `(SNV, del+SNV)`
+    /// allele carries the SNV, so `(ref, del+SNV)` and `(SNV, del+SNV)`
     /// tie, and the het and the homozygote are written at a `GQ` that admits
     /// the tie.
     #[test]

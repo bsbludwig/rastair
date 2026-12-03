@@ -272,7 +272,7 @@ fn phased_site(
 /// The CpG call a VCF record makes, if it is flagged as one.
 ///
 /// A de-novo CpG counts where its alt passed. A reference CpG neither
-/// chromosome keeps (no allele of the genotype is the reference base) is an
+/// allele keeps (the genotype has no reference allele) is an
 /// SNP, unless the alt that replaces it makes a de-novo CpG there.
 fn cpg_call(
     keys: &VcfKeys,
@@ -362,7 +362,7 @@ mod tests {
             &[
                 "chr1 10 . C . . PASS CPG GT:M5mC 0/0:0.9",
                 "chr1 20 . C T . PASS CPG GT:M5mC 0/1:0.2",
-                // Neither chromosome keeps the reference CpG.
+                // Neither allele keeps the reference CpG.
                 "chr1 30 . C T . PASS CPG GT:M5mC 1/1:0",
                 // The alt that removes the reference CpG makes a de-novo one
                 // (`CGG` to `CCG`): still a CpG position.

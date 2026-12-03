@@ -1,8 +1,8 @@
 //! Read-backed phasing.
 //!
 //! Two heterozygous sites carried by one DNA fragment are in known relative
-//! phase, so the read pairs spanning them say which alleles share a
-//! chromosome. Each read's say comes from the pair-HMM: the reads a column's
+//! phase, so the read pairs spanning them say which of their alleles are
+//! in phase. Each read's say comes from the pair-HMM: the reads a column's
 //! cluster scored vote between the haplotypes of its het, the scores its
 //! genotype was read from.
 //!

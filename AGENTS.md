@@ -8,6 +8,8 @@ De-novo CpG positions arise when X→C or X→G SNPs occur.
 C→T and G→A SNPs are confounded with methylation, which is what makes variant calling hard.
 Rastair combines machine learning with a TAPS-aware pair-HMM to decide which variants are real.
 
+Whether bases or variants sit on one physical copy is their **phase**: they are *on the same allele* (or *in phase*), never "on the same chromosome". "Chromosome" means a contig.
+
 Alignments, FASTA and VCF/BCF are read and written with seqair; noodles reads the calls BED and writes its tabix index.
 rust-htslib is a dev-dependency only: tests read rastair's output with it, as a reader that is not seqair's.
 
@@ -29,6 +31,7 @@ Area-specific knowledge lives in module doc comments; read the one for the code 
 | indel records                                  | `src/call/variant_calling/indel_calling.rs`                     |
 | SNV engine cascade                             | `src/call/process/pileups.rs`                                   |
 | genotype rules, GQ                             | `src/call/variant_calling/genotype.rs`                          |
+| CpGs beside variants, β                        | `src/call/process/denovo.rs`, `src/metrics/methylation.rs`      |
 | phasing                                        | `src/call/phasing.rs`, its `problem` and `solver` modules       |
 | measuring accuracy, comparing binaries         | `docs/measuring-accuracy.md`                                    |
 | readers, strand assignment                     | `src/sequence/readers.rs`, `docs/src/calling/strand-guesser.md` |

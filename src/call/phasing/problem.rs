@@ -2,7 +2,7 @@
 //!
 //! Two lists come out of a segment: the *sites*, heterozygous columns whose two
 //! alleles have to be split across haplotypes, and the *fragments*, templates
-//! whose alleles at several sites share a chromosome. A fragment carries one
+//! whose alleles at several sites are in phase. A fragment carries one
 //! bit per site saying which allele it saw, read off the pair-HMM's scores of
 //! the read.
 //!

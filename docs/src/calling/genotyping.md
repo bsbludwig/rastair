@@ -58,7 +58,7 @@ chr12  20028894  .  C  T  ...  GT:PS  1|0:20028875
 ```
 
 Both records carry `PS=20028875`, the position of the block's first heterozygous site (its next one, where another block already starts at that position), so they belong to one block.
-Within a block, the alleles written first all sit on the same chromosome copy: above, the reference `A` and the alternate `T` are on one copy, the alternate `G` and the reference `C` on the other.
+Within a block, the alleles written first are all in phase: above, the reference `A` and the alternate `T` are on one allele, the alternate `G` and the reference `C` on the other.
 Each block opens with `0|1`; nothing relates one block to another, and heterozygous sites no read pair links stay `0/1` without `PS`.
 
 Each read votes with the same pair-HMM that called the genotype:
