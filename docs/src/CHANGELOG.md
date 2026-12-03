@@ -84,6 +84,7 @@ Regions:
 
 Running:
 
+- The global `--no-license-notice` flag keeps the research-use license notice out of the log.
 - Progress is shown in the terminal tab/taskbar (OSC 9;4) in terminals that support it, e.g. Windows Terminal, Ghostty, WezTerm, iTerm2 and Konsole.
 - `call`, `per-read` and `bam` write their outputs (and indices) as `<name>.partial` and rename them only when the run succeeded, so a file under its final name is always complete.
 - A crash (panic) in any thread, or an error writing the output, stops the run instead of processing the remaining segments; output files are still closed properly, also when the writer itself crashed.

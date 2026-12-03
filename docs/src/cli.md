@@ -40,6 +40,7 @@ See <https://docs.rastair.com/> for more information.
    You can also use the `RASTAIR_LOG` environment variable to configure logging in a more precise way.
 
    Note that trace-level logging is disabled in production builds.
+* `--no-license-notice` — Do not log the research-use license notice at startup
 
 
 

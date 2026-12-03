@@ -24,6 +24,10 @@ struct Cli {
     /// Note that trace-level logging is disabled in production builds.
     #[arg(short, long, global = true)]
     verbose: bool,
+
+    /// Do not log the research-use license notice at startup
+    #[arg(long, global = true)]
+    no_license_notice: bool,
 }
 
 /// Rastair -- detect genetic variants and methylated positions from short-read
@@ -129,14 +133,16 @@ enum Generate {
 fn main() -> Result<()> {
     let args = Cli::parse();
     setup_logging(args.verbose);
-    info!(
+    if !args.no_license_notice {
+        info!(
         "Rastair is free for research use. For commercial use, please refer to {} or contact enquiries@innovation.ox.ac.uk",
         concat!(
             "https://github.com/bsbludwig/rastair/blob/v",
             env!("CARGO_PKG_VERSION"),
-            "/LICENSE.txt"
-        ),
-    );
+                "/LICENSE.txt"
+            ),
+        );
+    }
 
     #[cfg(unix)]
     // make sure we quit when the pipe closes

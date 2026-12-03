@@ -256,9 +256,9 @@ if ((is.na(params$input_bgz) || is.null(params$input_bgz) || nchar(params$input_
   }
 
   if (!is.na(params$region) && nchar(params$region) > 0) {
-    command=paste(params$rastair, "per-read --bed - -r", params$reference, "-l", params$region, "-f", params$include_flags, "-F", params$exclude_flags, "-@", params$threads, params$input_bam)
+    command=paste(params$rastair, "per-read --no-license-notice --bed - -r", params$reference, "-l", params$region, "-f", params$include_flags, "-F", params$exclude_flags, "-@", params$threads, params$input_bam)
   } else {
-    command=paste(params$rastair, "per-read --bed - -r", params$reference, "-f", params$include_flags, "-F", params$exclude_flags, "-@", params$threads, params$input_bam)
+    command=paste(params$rastair, "per-read --no-license-notice --bed - -r", params$reference, "-f", params$include_flags, "-F", params$exclude_flags, "-@", params$threads, params$input_bam)
   }
 } else if (!(is.na(params$input_bgz) || is.null(params$input_bgz) || nchar(params$input_bgz)==0 || !file.exists(params$input_bgz))) {
   if (!is.na(params$region) && nchar(params$region) > 0) {
@@ -878,7 +878,7 @@ if (offtarget_enabled) {
   # (`CPGnovo`). The VCF is sorted, so each contig is tallied as soon as the
   # next one starts.
   vcf <- pipe(paste(shQuote(c(
-    params$rastair, "call", "-@", params$threads, call_region, "--all",
+    params$rastair, "call", "--no-license-notice", "-@", params$threads, call_region, "--all",
     "--vcf-info-fields", "AS_SB,CPG,CPGnovo", "--vcf-format-fields", "GT", "--vcf", "-",
     "-r", params$reference, params$input_bam
   )), collapse = " "), open = "r")
