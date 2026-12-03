@@ -68,10 +68,14 @@ Output:
 - Removed the MessagePack output format and the `view` subcommand.
 - `call` writes a CSI index next to a `.vcf.gz` or `.bcf` output.
 - `bam` replaces existing `XM`, `XR` and `XG` tags instead of failing ([#15](https://github.com/bsbludwig/rastair/issues/15)).
+- `bam` takes the VCF or BCF that `call` writes as its calls, besides the BED file, and then also tags each read pair with its haplotype: `HP` (1 or 2) and `PS`, from the phased heterozygous variants the pair shows. A converted base at a CpG and a read ending inside an indel's repeat cast no vote.
 - `per-read` no longer writes duplicate rows ([#18](https://github.com/bsbludwig/rastair/issues/18)).
 - `bam` annotates a CpG whose BED β is 0. It took every such row for an SNP, so a fully unmethylated CpG had no `XM` (`z`), and a CpG whose few methylated reads round β to `0.00` lost their MM/ML entries. A BED row is now an SNP only where its genotype holds no copy of the CpG's base.
 - `per-read`'s `mod_denovos` and `unmod_denovos` go by each read's base, like `mod_cpgs`, `unmod_cpgs` and `bam`'s tags: `T` or `C` on an OT read, `A` or `G` on an OB read. They listed every read covering a de-novo CpG by the site's β (methylated above 0.5), whatever its base or strand.
 - `per-read`'s `num_cpg` counts the de-novo CpGs a read shows as well, and `num_mod` the methylated ones, so a read whose only CpGs are de-novo is written without `--all-reads`. Both counted reference CpGs only.
+- `bam` reads its input front to back with [seqair](https://github.com/Softleif/seqair) and writes every record, in input order: the unplaced unmapped reads at the end of a sorted BAM (`*` in `samtools idxstats`) were dropped. It needs no index, and reads unsorted input too, but slowly (sort by coordinate first); `--region` reads a BAM, SAM or CRAM through its index and writes a read overlapping two regions once. `--segment-max-length` is gone from `bam`.
+- `bam` tagged a read reaching past the end of a 10 kb segment only up to that end, so `XM` and `MM`/`ML` missed its CpGs beyond it.
+- A record that is not valid BAM stops `bam` with an error naming it; such a read was skipped with a warning.
 
 Regions:
 
@@ -82,12 +86,32 @@ Regions:
 
 Running:
 
+- The global `--no-license-notice` flag keeps the research-use license notice out of the log.
 - Progress is shown in the terminal tab/taskbar (OSC 9;4) in terminals that support it, e.g. Windows Terminal, Ghostty, WezTerm, iTerm2 and Konsole.
 - `call`, `per-read` and `bam` write their outputs (and indices) as `<name>.partial` and rename them only when the run succeeded, so a file under its final name is always complete.
 - A crash (panic) in any thread, or an error writing the output, stops the run instead of processing the remaining segments; output files are still closed properly, also when the writer itself crashed.
 - `call` and `per-read` skipped a segment that failed to process and exited successfully, leaving a gap in the output. They still process all other segments, but exit with an error that says how many segments failed.
 - `call`, `per-read` and `bam` no longer accumulate finished segments without limit behind a slow one (deep coverage, a repeat); at most four segments per thread wait to be written.
+- Rastair no longer links htslib: `per-read`, `convert`, `verify`, `ml train` and the calls VCF of `bam` are read with [seqair](https://github.com/Softleif/seqair) 0.11.1, like the pileups, and the tabix index of a BED output is written with noodles. Outputs are unchanged. Building needs Rust 1.100.1.
+- `per-read` and `bam` need the `.fai` index of the reference, as `call` does; htslib built a missing one on the fly. The error says how to make it.
+- `convert`, `verify` and `ml train` stop on a VCF record that cannot be read, instead of skipping it with a warning.
+- `convert` between VCF and BCF reads, copies and compresses on `--threads` threads in all (2.8M records, BCF to VCF.gz at `-@ 8`: 0.5 s instead of 4.2 s, output identical), and names the record it fails on, such as one whose INFO key the header does not declare, also from stdin.
+- `convert` between VCF and BCF writes a CSI index next to a `.vcf.gz` or `.bcf` output, and writes both under a `.partial` name until it has succeeded, as `call` does.
+- `convert` reads the genotype of a phased `GT` in a VCF older than 4.4 (`0|1`); it wrote the reference allele twice to the BED.
+- `bam -@ N` compresses its output on `N` threads instead of 3, which had capped it: chr12 at 26x takes 5.7 s instead of 6.9 s at `-@ 8`.
+- `bam --compression-level` sets the output's BGZF level, 0–12; it stays 1 by default.
+- `bam` and `per-read` stop with an error naming the line when the BED calls file has a line that is not Rastair BED (a VCF under a BED's name, say), instead of warning per line and writing output without methylation tags.
 - Crashes and internal errors end with a link to open a pre-filled GitHub issue, with the error, Rastair's version and the region being processed. With `--verbose`, only crashes and internal errors show a backtrace.
+
+M-bias and the QC report:
+
+- The suggested `--nOT`/`--nOB` now match how `call` applies them ([#37](https://github.com/bsbludwig/rastair/issues/37)): bases are counted from each read's own 5' and 3' end, soft clips included. The report counted from the first aligned base and measured the 3' end from the longest read, so with clipped or adapter-trimmed reads its cutoffs could be off by several bases.
+- **Breaking:** the QC report is now `rastair qc <BAM> -r <FASTA>` (it was `rastair mbias`). The BAM is its first argument and the reference is required; `--bed` and `--tabix-path` are gone.
+- `rastair mbias <BAM> -r <FASTA>` is a new command that measures M-bias without R and prints the suggested `--nOT`/`--nOB` for `call`. It takes `call`'s region and read filters, `--calls` to count de-novo CpGs, and `--table` to write the measurements.
+- The cutoffs are suggested once for the whole run (or `--region`), not per contig: the report writes them to `mbias_cutoffs.txt` instead of `{contig}_cutoffs.txt`, and plots M-bias from both read ends.
+- `per-read` without `--count-clipped` no longer subtracts hard clips from read positions; positions after a hard clip were too small, or the segment failed.
+- A new section estimates off-target conversion: per trinucleotide context, the rate of `C>T`, `C>A` and `C>G` mismatches at non-CpG positions without a called variant, on the converted strand and on the complementary strand as a control. Mismatches come from `call --all`, coverage from the read pairs in the BAM, over `--region` or the whole input. `--no-off-target` skips it.
+- The GC/CpG-bias heatmaps are replaced by a per-read plot: how much more or less often reads cover a given number of CpGs, or have a given GC content, than all read-long windows of the reference, as expected under random fragmentation; and the CpG effect that remains after accounting for GC content. A third panel does the same by the number of CpGs a read presumably holds methylated, from the CpGs' methylation levels. The plots of methylation against GC content and CpG density are gone, and the section no longer runs `call` or needs `bcftools`; the report no longer takes `--vcf` or `--bcftools-path`.
 
 ## Version 2.2.0 (2026-08-24)
 

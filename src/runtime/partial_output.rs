@@ -11,14 +11,14 @@
 
 use clio::ClioPath;
 use color_eyre::eyre::{Context as _, Result};
-use seqair::vcf::CoordinateIndex;
+use seqair::vcf::IndexKind;
 use std::path::{Path, PathBuf};
 use tracing::{info, warn};
 
 const PARTIAL_SUFFIX: &str = "partial";
 
 /// Indices that writers create next to their output, as `<output>.<suffix>`.
-const INDEX_SUFFIXES: [&str; 2] = [CoordinateIndex::SUFFIX, "tbi"];
+const INDEX_SUFFIXES: [&str; 2] = [IndexKind::Csi.suffix(), IndexKind::Tbi.suffix()];
 
 /// An output file written under a temporary name until [`Self::commit`].
 ///
@@ -105,7 +105,7 @@ impl Drop for PartialOutput {
 }
 
 /// Stdout, pipes and device files like `/dev/null` can't be renamed into.
-fn is_regular_file_target(target: &ClioPath) -> bool {
+pub(crate) fn is_regular_file_target(target: &ClioPath) -> bool {
     if target.is_std() || !target.is_local() {
         return false;
     }
@@ -119,7 +119,7 @@ fn is_regular_file_target(target: &ClioPath) -> bool {
     }
 }
 
-fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+pub(crate) fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
     let mut path = path.as_os_str().to_owned();
     path.push(".");
     path.push(suffix);

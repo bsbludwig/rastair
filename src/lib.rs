@@ -10,6 +10,8 @@ pub use convert::{ConvertParams, convert};
 mod mbias;
 pub use bam::{BamMode, BamRewriteArgs, BamSubcommand, rewrite as rewrite_bam};
 pub use mbias::{MBiasParams, mbias};
+mod qc;
+pub use qc::{QcParams, qc};
 
 // utils
 pub use utils::logging::setup_logging;

@@ -15,12 +15,27 @@ fn cli_help() -> Result<()> {
 }
 
 #[test]
+fn no_license_notice() -> Result<()> {
+    apply_common_filters!();
+
+    let notice = "Rastair is free for research use";
+    assert!(rastair().arg("license").output()?.stderr().contains(notice));
+    for args in [["--no-license-notice", "license"], ["license", "--no-license-notice"]] {
+        let stderr = rastair().args(args).output()?.stderr();
+        assert!(!stderr.contains(notice), "{args:?} logged the notice: {stderr}");
+    }
+
+    Ok(())
+}
+
+#[test]
 fn count_bed_lines() -> Result<()> {
     apply_common_filters!();
 
     let call = rastair().args(CALL_TEST_BAM).args([CHR19, "-c"]).output()?;
 
     assert_snapshot!(call.stderr(), @r#"
+    [TIME] INFO rastair: Rastair is free for research use. For commercial use, please refer to https://github.com/bsbludwig/rastair/blob/v2.3.0-rc1/LICENSE.txt or contact enquiries@innovation.ox.ac.uk
     [TIME] INFO rastair::runtime::partial_output: Wrote BED output file="-"
     [TIME] INFO rastair: Call finished [DURATION]
     "#);
@@ -49,6 +64,7 @@ fn count_vcf_lines() -> Result<()> {
     let call = rastair().args(CALL_TEST_BAM).args([CHR19, "-c", "--vcf"]).output()?;
 
     assert_snapshot!(call.stderr(), @r#"
+    [TIME] INFO rastair: Rastair is free for research use. For commercial use, please refer to https://github.com/bsbludwig/rastair/blob/v2.3.0-rc1/LICENSE.txt or contact enquiries@innovation.ox.ac.uk
     [TIME] INFO rastair::runtime::partial_output: Wrote VCF output file="-"
     [TIME] INFO rastair: Call finished [DURATION]
     "#);

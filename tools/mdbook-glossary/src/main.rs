@@ -1,9 +1,8 @@
 use anyhow::{Context, Result, ensure};
 use clap::Parser as _;
-use mdbook::{
-    BookItem,
-    book::{Book, Chapter},
-    preprocess::{CmdPreprocessor, Preprocessor, PreprocessorContext},
+use mdbook_preprocessor::{
+    Preprocessor, PreprocessorContext,
+    book::{Book, BookItem, Chapter},
 };
 use smol_str::{SmolStr, format_smolstr};
 use std::{
@@ -37,7 +36,7 @@ fn main() -> Result<()> {
             return Ok(()); // support all renderers
         }
         _ => {
-            let (ctx, book) = CmdPreprocessor::parse_input(BufReader::new(io::stdin()))?;
+            let (ctx, book) = mdbook_preprocessor::parse_input(BufReader::new(io::stdin()))?;
             let processed_book = pre.run(&ctx, book)?;
             serde_json::to_writer(BufWriter::new(io::stdout()), &processed_book)?;
         }
@@ -56,10 +55,11 @@ impl Preprocessor for GlossaryProcessor {
     fn run(&self, ctx: &PreprocessorContext, mut book: Book) -> Result<Book> {
         let path = ctx
             .config
-            .get("preprocessor.glossary.glossary")
-            .and_then(|path| path.as_str())
-            .unwrap_or("src/glossary.yaml");
+            .get::<String>("preprocessor.glossary.glossary")?
+            .unwrap_or_else(|| "src/glossary.yaml".into());
+        let path = path.as_str();
         let glossary_file = ctx.root.join(path);
+        let version = rastair_version(&ctx.root)?;
         ensure!(
             glossary_file.exists(),
             "Glossary file `{glossary_file:?}` not found in the book root."
@@ -71,7 +71,7 @@ impl Preprocessor for GlossaryProcessor {
         let glossary = serde_yaml::from_str::<Glossary>(&glossary)
             .with_context(|| format!("Failed to parse glossary file `{glossary_file:?}`"))?;
 
-        book.sections.push(BookItem::Chapter(Chapter {
+        book.items.push(BookItem::Chapter(Chapter {
             name: "Glossary".into(),
             content: render(glossary.by_group_sorted())
                 .context("failed to write glossary items to markdown")?,
@@ -116,7 +116,7 @@ impl Preprocessor for GlossaryProcessor {
                 return;
             };
             match replace_references(chapter, path, &replacements) {
-                Ok(content) => chapter.content = content,
+                Ok(content) => chapter.content = content.replace("{{VERSION}}", &version),
                 Err(error) => {
                     let error = format!("{error:#}");
                     warn!(error, chapter.name, "Failed to replace references in chapter")
@@ -127,9 +127,25 @@ impl Preprocessor for GlossaryProcessor {
         Ok(book)
     }
 
-    fn supports_renderer(&self, _renderer: &str) -> bool {
-        true
+    fn supports_renderer(&self, _renderer: &str) -> Result<bool> {
+        Ok(true)
     }
+}
+
+/// The `[package].version` of the rastair manifest next to the book, which is also the release tag
+/// without its `v`.
+fn rastair_version(book_root: &Path) -> Result<String> {
+    let manifest_path = book_root.join("../Cargo.toml");
+    let manifest = std::fs::read_to_string(&manifest_path)
+        .with_context(|| format!("Failed to read `{manifest_path:?}`"))?;
+    let manifest: toml::Table = toml::from_str(&manifest)
+        .with_context(|| format!("Failed to parse `{manifest_path:?}`"))?;
+    manifest
+        .get("package")
+        .and_then(|package| package.get("version"))
+        .and_then(|version| version.as_str())
+        .map(str::to_owned)
+        .with_context(|| format!("No `[package].version` in `{manifest_path:?}`"))
 }
 
 fn capitalize(s: &str) -> SmolStr {

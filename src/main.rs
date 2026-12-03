@@ -24,6 +24,10 @@ struct Cli {
     /// Note that trace-level logging is disabled in production builds.
     #[arg(short, long, global = true)]
     verbose: bool,
+
+    /// Do not log the research-use license notice at startup
+    #[arg(long, global = true)]
+    no_license_notice: bool,
 }
 
 /// Rastair -- detect genetic variants and methylated positions from short-read
@@ -67,15 +71,21 @@ enum Subcommand {
         #[command(subcommand)]
         command: MlSubcommand,
     },
-    /// Calculate conversion per base position in read
+    /// Measure methylation by distance from the read ends (M-bias)
     ///
-    /// This will produce a `mbias.html` file with information about conversion
-    /// counts relative to read position.
+    /// Prints the `--nOT` and `--nOB` arguments for `rastair call` that mask
+    /// the read ends where methylation is biased, measured from each read's
+    /// own ends as `call` applies them. `--table` writes the measurements.
+    Mbias(MBiasParams),
+    /// Generate a QC report
+    ///
+    /// This will produce a `qc_report.html` file with M-bias, V-bias, GC/CpG
+    /// bias and off-target conversion plots.
     ///
     /// Please note that this is currently implemented as an R script. Unless
     /// you're using the official Docker image, you need to install R and the
     /// necessary packages yourself.
-    Mbias(MBiasParams),
+    Qc(QcParams),
     /// Verify calling output against truth sets and competitors
     ///
     /// Compare Rastair VCF output against a GIAB-style truth set and/or a
@@ -129,6 +139,16 @@ enum Generate {
 fn main() -> Result<()> {
     let args = Cli::parse();
     setup_logging(args.verbose);
+    if !args.no_license_notice {
+        info!(
+            "Rastair is free for research use. For commercial use, please refer to {} or contact enquiries@innovation.ox.ac.uk",
+            concat!(
+                "https://github.com/bsbludwig/rastair/blob/v",
+                env!("CARGO_PKG_VERSION"),
+                "/LICENSE.txt"
+            ),
+        );
+    }
 
     #[cfg(unix)]
     // make sure we quit when the pipe closes
@@ -191,8 +211,15 @@ fn main() -> Result<()> {
             info!(?duration, "Convert finished");
         }
         Subcommand::Mbias(params) => {
+            let start = std::time::Instant::now();
             debug!(?params, "Running mbias command");
             rastair::mbias(&params)?;
+            let duration = start.elapsed();
+            info!(?duration, "M-bias finished");
+        }
+        Subcommand::Qc(params) => {
+            debug!(?params, "Running qc command");
+            rastair::qc(&params)?;
         }
         Subcommand::Internal { command } => match command {
             Generate::ShellCompletions { shell } => {

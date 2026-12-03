@@ -19,14 +19,8 @@ get_script_dir <- function(command_line_args) {
 parser <- arg_parser("Render RMarkdown document with genomic analysis parameters")
 
 # Add optional arguments
-parser <- add_argument(parser, "--bed",
-                       help = "Input per-read bed.gz file (must be tabix indexed)")
-
-parser <- add_argument(parser, "--vcf",
-                       help = "Input vcf file (for cpg/gc bias plots)")
-
 parser <- add_argument(parser, "--bam",
-                       help = "Input bam file (slower: will run rastair on the bam file to derive other data)")
+                       help = "Input BAM file, sorted and indexed")
 
 parser <- add_argument(parser, "--no-vbias",
                        help = "Do not generate vbias (faster)",
@@ -37,8 +31,7 @@ parser <- add_argument(parser, "--no-gc",
                        flag=TRUE)
 
 parser <- add_argument(parser, "--reference",
-                       help = "Reference fasta sequence, fai indexed (required for vbias and gc plots)",
-                       default = NULL)
+                       help = "Reference fasta sequence, fai indexed")
 
 parser <- add_argument(parser, "--region",
                        help = "Genomic region (optional)",
@@ -55,17 +48,9 @@ parser <- add_argument(parser, "--exclude-flag",
                        default = 3852)
 
 parser <- add_argument(parser, "--read-length",
-                       help = "Read length as integer (optional)",
+                       help = "Read length of the GC/CpG bias windows (optional, the longest read by default)",
                        type = "integer",
                        default = NULL)
-
-parser <- add_argument(parser, "--tabix-path",
-                       help = "Path to tabix executable (optional)",
-                       default = "tabix")
-
-parser <- add_argument(parser, "--bcftools-path",
-                       help = "Path to bedtools executable (optional)",
-                       default = "bcftools")
 
 parser <- add_argument(parser, "--rastair-path",
                        help = "Path to rastair executable (optional)",
@@ -76,23 +61,26 @@ parser <- add_argument(parser, "--output-prefix",
                        default = ".")
 
 parser <- add_argument(parser, "--threads",
-                       help = "Number of threads to use (only relevant when using bam input)",
+                       help = "Number of threads to use",
                        default = 1)
 
 parser <- add_argument(parser, "--wgbs",
                        help = "Treat the input as inverted, ie mod=unmod and unmod=mod",
                        flag = TRUE)
 
-parser <- add_argument(parser, "--plot-fp",
-                       help = "Plot frequency of potential off-target effects",
+parser <- add_argument(parser, "--no-off-target",
+                       help = "Do not estimate off-target conversion",
                        flag = TRUE)
 
 # Parse arguments
 args <- parse_args(parser)
 
-# Validate bed file exists
-if ((is.na(args$bed) || is.null(args$bed) || !file.exists(args$bed)) && (is.na(args$bam) || is.null(args$bam) || !file.exists(args$bam))) {
-  cat("Error: either bam or bed input required\n")
+if (is.na(args$bam) || !file.exists(args$bam)) {
+  cat("Error: a BAM file is required\n")
+  quit(status = 1)
+}
+if (is.na(args$reference) || !file.exists(args$reference)) {
+  cat("Error: a reference FASTA file is required\n")
   quit(status = 1)
 }
 
@@ -103,18 +91,14 @@ params_list <- list(
   output_dir = normalizePath(args$output_prefix),
   include_flags = args$include_flag,
   exclude_flags = args$exclude_flag,
-  read_len = is.na(args$read_length),
+  read_len = args$read_length,
   threads = args$threads,
-  tabix = args$tabix_path,
   rastair = args$rastair_path,
-  bcftools = args$bcftools_path,
-  reference = ifelse(is.na(args$reference)||is.null(args$reference), "", normalizePath(args$reference)),
+  reference = normalizePath(args$reference),
   plot_vbias = is.null(args$no_vbias)||args$no_vbias==FALSE,
   plot_gc = is.null(args$no_gc)||args$no_gc==FALSE,
-  input_bgz = ifelse(is.na(args$bed)||is.null(args$bed), "", normalizePath(args$bed)),
-  input_vcf = ifelse(is.na(args$vcf)||is.null(args$vcf), "", normalizePath(args$vcf)),
-  input_bam = ifelse(is.na(args$bam)||is.null(args$bam), "", normalizePath(args$bam)),
-  plot_fp = isTRUE(args$plot_fp)
+  input_bam = normalizePath(args$bam),
+  plot_offtarget = !isTRUE(args$no_off_target) && !isTRUE(args$wgbs)
 )
 
 script_dir = get_script_dir(commandArgs())

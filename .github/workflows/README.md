@@ -3,11 +3,11 @@
 | Workflow | Trigger | What it does |
 | --- | --- | --- |
 | [`ci.yml`](workflows/ci.yml) | push to `main`, any pull request | `toolchain-pins`, `fmt`, `clippy`, `test`, `external-tools` (all parallel) |
-| [`release.yml`](workflows/release.yml) | push of a `v*` tag | runs CI, builds+signs Linux/macOS binaries, uploads to S3 + GitHub Releases, rebuilds and deploys the docs site |
+| [`release.yml`](workflows/release.yml) | push of a `v*` tag | runs CI, builds+signs Linux/macOS binaries, uploads to S3 + GitHub Releases, pushes the Docker image, rebuilds and deploys the docs site |
 
 `release.yml` can also be started manually from the Actions tab (**Run workflow**)
 with a tag name. In that mode it builds and notarizes everything but **skips**
-the whole `publish` job, which is the safe way to test changes to the release
+the whole `publish` job and builds the Docker image without pushing it, which is the safe way to test changes to the release
 pipeline. Since packaging lives in `publish` (see below), a dispatch run leaves
 the payload as a staged directory in the `dist-linux`/`dist-macos` artifacts
 rather than as finished archives.
@@ -33,7 +33,7 @@ rather than as finished archives.
   Without `--features external-tool-tests`, the two test targets that shell
   out to third-party tools are not built here.
 * **external-tools** — the same runner (no Docker), running only
-  `tests/bam_external_tools.rs` and `tests/mbias_report.rs`, which cross-check
+  `tests/bam_external_tools.rs` and `tests/qc_report.rs`, which cross-check
   rastair against samtools, bismark, modkit, modbedtools and the R QC report.
   Kept separate so third-party CLI drift or a flaky download does not redden
   the main test signal; it runs in parallel with `test`.
@@ -44,7 +44,7 @@ rather than as finished archives.
   * `.github/scripts/install-external-tools.sh` (runnable locally) fetches
     bismark, modkit and uv; neither bismark nor modkit is packaged for
     Debian/Ubuntu. ~19 MB, ~4 s — not worth caching. R and its `r-cran-*`
-    packages come from apt (~59 s), which is what lets `mbias_report.rs`
+    packages come from apt (~59 s), which is what lets `qc_report.rs`
     render the report instead of self-skipping; drop them if that minute is
     not worth it.
   * The tool versions that matter are pinned in that script, with the reason
@@ -52,7 +52,7 @@ rather than as finished archives.
   * `Dockerfile.ci` runs these tests on macOS, which has no modkit or Bismark
     build, but **CI does not build it** — this job installs
     onto the runner instead so it can share the cargo cache. That image has no
-    R (so `mbias_report` self-skips there) and takes its tools from bioconda,
+    R (so `qc_report` self-skips there) and takes its tools from bioconda,
     so it is a fallback rather than a mirror; this job is the source of truth.
 
 ## Conventions
@@ -88,13 +88,6 @@ bumping, resolve the new SHA with
 
 ## Not automated yet
 
-**Docker image publishing.** `docs/src/installation.md` tells users to
-`docker pull sbludwig/rastair:version-X.Y.Z`, but nothing in CI builds or pushes
-that image — it is still a manual `docker build -f Dockerfile . && docker push`.
-Adding it to `release.yml` needs `DOCKERHUB_USERNAME` + `DOCKERHUB_TOKEN`
-secrets and, ideally, `docker/build-push-action` with
-`platforms: linux/amd64,linux/arm64`.
-
 **Build provenance attestation.** `actions/attest-build-provenance` would make
 GitHub sign a statement — "this exact binary, identified by its SHA-256, was
 produced by this workflow file at this commit, on a GitHub-hosted runner" — and
@@ -105,6 +98,23 @@ It needs `id-token: write` + `attestations: write` and about five lines in the
 publish job. It is complementary to the Apple notarization, which only covers
 the macOS binaries and only proves the Developer ID signed them, not which
 pipeline built them.
+
+## Release gate
+
+`resolve-version` refuses (fails, so nothing is built or published) unless the
+tag is `v` + a full semver version, the tagged commit is an ancestor of
+`origin/main`, and the version matches `[package].version` in `Cargo.toml`. A
+tag push carries no branch, so ancestry is the only way to tell a release from
+`main` from a tag on a feature branch.
+
+## Docker image
+
+The `docker` job builds `Dockerfile` at the tag and pushes
+`sbludwig/rastair:version-X.Y.Z`, the tag `README.md` and
+`docs/src/installation.md` tell users to pull, plus `latest` for releases
+without a `-` (so not for `v2.2.0-rc.1`). It runs after `checks`, in parallel
+with the binary builds. Docker Hub's own Automated Builds must stay off for the
+repository, or they push images independently of this workflow.
 
 ## Required configuration
 
@@ -138,6 +148,10 @@ Settings → Environments → `release` → **Environment secrets**
 | `AWS_SECRET_KEY_DOC` | docs deploy | Note the name: `..._SECRET_KEY_DOC`, not `..._SECRET_ACCESS_KEY_DOC` |
 | `CLOUDFRONT_DISTRIBUTION_ID` | docs deploy | Not actually sensitive, but it is stored as a secret, so the workflow reads it via `secrets.` |
 
+The `docker` job reads two **repository** secrets instead (Settings → Secrets
+and variables → Actions): `DOCKER_USERNAME` and `DOCKER_TOKEN`, a Docker Hub
+access token with write access to `sbludwig/rastair`.
+
 ### Environment variables
 
 Settings → Environments → `release` → **Environment variables**
@@ -146,12 +160,8 @@ Settings → Environments → `release` → **Environment variables**
 | --- | --- | --- |
 | `S3_BUCKET` | release upload | release artifact bucket |
 | `AWS_REGION` | release upload | e.g. `eu-west-2` |
-| `S3_BUCKET_REL` | docs | bucket the docs link to for downloads (usually same as `S3_BUCKET`) |
-| `AWS_REGION_REL` | docs | region for those download URLs |
 | `S3_BUCKET_DOC` | docs deploy | bucket serving the docs site |
 | `AWS_REGION_DOC` | docs deploy | region of that bucket |
-| `MSTDN_INSTANCE` | docs | Mastodon instance shown on the landing page |
-| `MSTDN_ACCOUNT` | docs | Mastodon account shown on the landing page |
 | `ALL_APPLE_CERTS` | macOS build | whitespace-separated URLs of extra Apple root/intermediate `.cer` files |
 
 **CRLF trap for multi-line values.** The web UI stores anything typed into a

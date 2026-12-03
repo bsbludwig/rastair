@@ -180,7 +180,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      # The r-cran-* packages are what let tests/mbias_report.rs actually render
+      # The r-cran-* packages are what let tests/qc_report.rs actually render
       # the QC report instead of self-skipping; perl is for bismark.
       - name: Install system dependencies
         run: |
@@ -219,7 +219,7 @@ jobs:
         run: |
           cargo-nextest nextest run --profile ci --locked \
             --features external-tool-tests \
-            --test bam_external_tools --test mbias_report
+            --test bam_external_tools --test qc_report
 
       - name: Remove problem matcher
         if: always()

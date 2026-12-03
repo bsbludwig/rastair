@@ -1,13 +1,14 @@
 use crate::{
     bed::{
         BedFormat,
-        rastair1::{BedRecordsFilterParams, Rastair1BedFormat},
+        rastair1::{BedRecordsFilterParams, Rastair1BedFormat, VcfKeys, VcfRecord},
         writer::BedWriter,
     },
     io::{
         formats::{FromFileExtension, OutputFormat},
         vcf_writer,
     },
+    runtime::partial_output::PartialOutput,
     utils::cli,
 };
 use clio::ClioPath;
@@ -15,8 +16,10 @@ use color_eyre::{
     Section as _,
     eyre::{Result, WrapErr, eyre},
 };
-use rust_htslib::bcf::{self, Read as _};
-use tracing::{debug, info, warn};
+use rayon::ThreadPool;
+use seqair::vcf::{Fields, Keep, Raw, Reader, VcfFile, VcfStream, Writer};
+use std::{num::NonZeroUsize, sync::Arc};
+use tracing::{info, warn};
 
 /// Convert between different file formats that rastair supports
 ///
@@ -84,46 +87,38 @@ pub fn convert(params: &ConvertParams) -> Result<()> {
             info!("Copied input to output without conversion");
             Ok(())
         }
-        // converting from vcf to bcf or vice versa using htslib directly
+        // converting from vcf to bcf or vice versa
         (input, OutputFormat::VcfLike(output)) => {
-            use vcf_writer::*;
-
-            // htslib allows setting the number of background compression
-            // threads, so we take the total (without the main thread) and give
-            // 1/3 to the reader and 2/3 to the writer, with a minimum of 1
-            // thread for each.
-            let background_threads = params.total_threads.saturating_sub(1);
-            let reader_threads = background_threads.div_ceil(3).max(1);
-            let writer_threads = background_threads.saturating_sub(reader_threads).max(1);
-
-            let mut reader = bcf::Reader::from_path(params.input.path())
-                .wrap_err_with(|| format!("Failed to open VCF file `{}`", params.input))?;
-
-            reader.set_threads(reader_threads).wrap_err("Failed to set VCF reader threads")?;
-
-            let header = bcf::Header::from_template(reader.header());
-
-            let (format, uncompressed) = match output {
-                VcfFormat::Bcf => (bcf::Format::Bcf, false),
-                VcfFormat::Vcf => (bcf::Format::Vcf, true),
-                VcfFormat::VcfCompressed => (bcf::Format::Vcf, false),
+            info!(from = ?input, to = ?output, "Converting");
+            let pool = params.pool()?;
+            let records = params.reader::<Raw>(pool.as_ref())?;
+            let target = PartialOutput::new("converted output", &params.output);
+            let output_path = target.write_path()?;
+            let sink = output_path
+                .clone()
+                .create()
+                .wrap_err_with(|| format!("Failed to create output `{}`", params.output))?;
+            let writer = Writer::new(sink, output.into());
+            let writer = match &pool {
+                Some(pool) => writer.compression_threads_in(threads(pool).get(), Arc::clone(pool)),
+                None => writer,
             };
-
-            info!(from=?input, to=?output, "Converting using htslib");
-
-            let mut writer =
-                bcf::Writer::from_path(params.output.path(), &header, uncompressed, format)
-                    .wrap_err_with(|| {
-                        format!("Failed to create VCF writer for output file `{}`", params.output)
-                    })?;
-            writer.set_threads(writer_threads).wrap_err("Failed to set VCF writer threads")?;
-
-            for result in reader.records() {
-                let record = result.wrap_err("Failed to read record from VCF file")?;
-                writer.write(&record).wrap_err("Failed to write record to output file")?;
-            }
-
-            Ok(())
+            let copy = writer
+                .write_header(records.header())
+                .wrap_err_with(|| {
+                    format!("Failed to create VCF writer for output file `{}`", params.output)
+                })?
+                .copy_all(records);
+            let copy = match &pool {
+                Some(pool) => copy.threads_in(threads(pool), Arc::clone(pool)),
+                None => copy,
+            };
+            // seqair names the record a failed copy stopped at.
+            let (_, index) = copy.run(|| (), |(), (), _| Ok(Keep::Yes)).wrap_err_with(|| {
+                format!("Failed to copy `{}` to `{}`", params.input, params.output)
+            })?;
+            vcf_writer::write_index(&output_path, index)?;
+            target.commit()
         }
         (_, OutputFormat::Bed(format)) => {
             vcf_to_bed(params, format).wrap_err("Failed to convert VCF to BED")
@@ -163,37 +158,74 @@ impl ConvertParams {
     }
 }
 
+impl ConvertParams {
+    /// The threads beside the calling one, which reads and writes: `None`
+    /// for `--threads 1`.
+    fn pool(&self) -> Result<Option<Arc<ThreadPool>>> {
+        let background = self.total_threads.saturating_sub(1);
+        if background == 0 {
+            return Ok(None);
+        }
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(background)
+            .thread_name(|i| format!("rastair-convert-{i}"))
+            .build()
+            .wrap_err("Failed to start the conversion threads")?;
+        Ok(Some(Arc::new(pool)))
+    }
+
+    /// A reader of the input, a file or stdin, decoding on `pool`.
+    fn reader<F: Fields>(&self, pool: Option<&Arc<ThreadPool>>) -> Result<Reader<F>> {
+        if self.input.is_std() {
+            let reader = VcfStream::stdin().reader::<F>();
+            match pool {
+                Some(pool) => reader.threads_in(threads(pool), Arc::clone(pool)),
+                None => reader,
+            }
+            .open()
+            .wrap_err("Failed to open stdin to read VCF file")
+        } else if self.input.is_file() {
+            let file = VcfFile::open(self.input.path())
+                .wrap_err_with(|| format!("Failed to open VCF file `{}`", self.input))?;
+            let reader = file.reader::<F>();
+            match pool {
+                Some(pool) => reader.threads_in(threads(pool), Arc::clone(pool)),
+                None => reader,
+            }
+            .open()
+            .wrap_err_with(|| format!("Failed to open VCF file `{}`", self.input))
+        } else {
+            Err(eyre!("VCF input can only be file or stdin").note("If you need to convert from other source, please open an issue in the rastair2 repository"))
+        }
+    }
+}
+
+/// The `n` a reader, copy or compressor on `pool` is given: the pool's thread
+/// count, of which each keeps a small multiple of batches in flight.
+fn threads(pool: &ThreadPool) -> NonZeroUsize {
+    NonZeroUsize::new(pool.current_num_threads()).unwrap_or(NonZeroUsize::MIN)
+}
+
 fn vcf_to_bed(params: &ConvertParams, format: BedFormat) -> Result<()> {
-    let mut reader = if params.input.is_std() {
-        bcf::Reader::from_stdin().wrap_err("Failed to open stdin to read VCF file")?
-    } else if params.input.is_file() {
-        bcf::Reader::from_path(params.input.path())
-            .wrap_err_with(|| format!("Failed to open VCF file `{}`", params.input))?
-    } else {
-        return Err(eyre!("VCF input can only be file or stdin").note("If you need to convert from other source, please open an issue in the rastair2 repository"));
-    };
-    reader.set_threads(2).wrap_err("Failed to set VCF reader threads")?;
+    let mut reader = params.reader::<VcfRecord>(params.pool()?.as_ref())?;
+    let keys = VcfKeys::of(&reader.keys()).wrap_err("Failed to read the VCF header")?;
 
     let mut writer = BedWriter::new(&params.output, format).wrap_err_with(|| {
         format!("Failed to create BED writer for output file `{}`", params.output)
     })?;
 
-    let mut record = reader.empty_record();
     // `call` writes a position's main record first, then under `--all` its
     // rejected alts and its indels at the same position; the BED has one row
     // per position, as `call --bed` writes it.
     let mut last_row = None;
-    while let Some(res) = reader.read(&mut record) {
-        if let Err(error) = res {
-            debug!(%error, "Skipping invalid record in VCF file");
-            continue;
-        };
-        let at = (record.rid(), record.pos());
+    while let Some(record) = reader.next_record().wrap_err("Failed to read record from VCF file")? {
+        let locus = &record.0;
+        let at = (locus.contig().index(), locus.start());
         if last_row == Some(at) {
             continue;
         }
 
-        let Some(row) = Rastair1BedFormat::from_vcf(&record, &params.bed_params)
+        let Some(row) = Rastair1BedFormat::from_vcf(&keys, record, &params.bed_params)
             .wrap_err("Failed to convert record to BED format")?
         else {
             continue;
