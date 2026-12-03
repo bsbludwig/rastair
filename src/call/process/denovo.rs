@@ -24,10 +24,11 @@ use tracing::instrument;
 /// before a called `G` alt forms a CpG of two variants (`TA>CG`), which the reference context
 /// cannot see: both alts form it ([`PileupMetrics::cpg_side_of`]), so that genotyping and
 /// methylation weigh their reads as at any de-novo CpG. Every CpG, the reference's too, needs its
-/// `C` and `G` on the same allele ([`Verdict::has_haplotype`]): not two alts the pair-HMM puts
-/// apart, an alt and a reference partner whose own called alt sits on every allele carrying
-/// the alt, or a reference CpG whose called alts leave no allele with both bases. A side whose methylated-read base no allele reads beside the
-/// partner is [`PileupMetrics::unconfounded`].
+/// `C` and `G` on the same allele, by the written genotypes and, for two hets, their phase
+/// ([`Verdict::has_haplotype`]): not two alts the pair-HMM puts apart, an alt and a reference
+/// partner whose own called alt sits on every allele carrying the alt, or a reference CpG whose
+/// called alts leave no allele with both bases. A side whose methylated-read base no allele
+/// reads beside the partner is [`PileupMetrics::unconfounded`].
 ///
 /// Recomputed from the calls, so a test's re-run of the calls can clear it.
 // shortcut: a deletion joining a `C` and a `G` across its gap makes no CpG here, as the base
@@ -83,11 +84,18 @@ fn on_one_allele(c: &PileupMetrics, g: &PileupMetrics) -> bool {
 }
 
 /// Whether one allele reads `first_base` at `first` and `next_base` at the next column `next`.
-/// A column without a called alt reads its reference on every allele; otherwise the pair-HMM
-/// decides, in a cluster of either column holding both columns' called alts: by the event of an
-/// alt, by none of the column's events for the reference base, the two columns' events present
-/// where their alts are called and the cluster's others where the pair-HMM calls them. Without
-/// such a cluster the calls decide ([`from_calls`]), and one allele does when they cannot.
+///
+/// The genotypes the two records write decide wherever they can ([`from_genotypes`]), so that
+/// both columns of a CpG agree with them and with each other. The pair-HMM is not asked for
+/// zygosity, as its answer here can differ from a written genotype: a record's genotype holds
+/// the events of other columns where the pair-HMM calls them, and here the two columns' events
+/// are held where their alts are called.
+///
+/// Two hets that both carry their base are a question of phase, which the pair-HMM answers in
+/// a cluster of either column holding both columns' called alts: by the event of an alt, by
+/// none of the column's events for the reference base, the two columns' events present where
+/// their alts are called and the cluster's others where the pair-HMM calls them. Without such a
+/// cluster their phase block decides ([`from_phase`]), and one allele does when nothing can.
 // shortcut: two hets in no common phase block are taken to be on the same allele; score the pair
 // in a cluster of its own if such pairs turn out to matter.
 fn one_allele_reads(
@@ -96,11 +104,10 @@ fn one_allele_reads(
     next: &PileupMetrics,
     next_base: Base,
 ) -> bool {
-    let varies = |column: &PileupMetrics| column.alts.iter().any(Alt::called);
-    let columns = [(first, first_base), (next, next_base)];
-    if columns.iter().any(|&(column, base)| !varies(column) && column.reference_base != base) {
-        return false;
+    if let Some(decided) = from_genotypes(first, first_base, next, next_base) {
+        return decided;
     }
+    let columns = [(first, first_base), (next, next_base)];
     let holds = |scores: &HaplotypeScores, column: &PileupMetrics| {
         let called = column.alts.iter().filter(|alt| alt.called());
         called.into_iter().all(|alt| scores.base_event_at(column.pos, alt.base).is_some())
@@ -110,7 +117,7 @@ fn one_allele_reads(
         .into_iter()
         .find(|scores| columns.iter().all(|&(column, _)| holds(scores, column)))
     else {
-        return from_calls(first, first_base, next, next_base).unwrap_or(true);
+        return from_phase(first, first_base, next, next_base).unwrap_or(true);
     };
     let allele = |column: &PileupMetrics, base: Base| {
         if column.reference_base == base {
@@ -142,13 +149,32 @@ fn one_allele_reads(
     let both = |hap: HapIdx| reads(hap, first.pos, at_first) && reads(hap, next.pos, at_next);
     verdict
         .has_haplotype(held, both)
-        .or_else(|| from_calls(first, first_base, next, next_base))
+        .or_else(|| from_phase(first, first_base, next, next_base))
         .unwrap_or(true)
 }
 
-/// [`one_allele_reads`] from the two columns' genotypes, where one is homozygous, and from their
-/// phase where both are hets in one phase block; `None` otherwise.
-fn from_calls(
+/// [`one_allele_reads`] where the two columns' genotypes settle it: no allele does when a
+/// genotype lacks its base, and one does when both carry theirs and one is homozygous. `None`
+/// for two hets carrying their bases, whose phase decides, and where a genotype is unknown.
+fn from_genotypes(
+    first: &PileupMetrics,
+    first_base: Base,
+    next: &PileupMetrics,
+    next_base: Base,
+) -> Option<bool> {
+    let (a, b) = (allele_bases(first), allele_bases(next));
+    let lacks = |alleles: &Option<([Base; 2], Option<PhaseSet>)>, base: Base| {
+        alleles.as_ref().is_some_and(|(bases, _)| !bases.contains(&base))
+    };
+    if lacks(&a, first_base) || lacks(&b, next_base) {
+        return Some(false);
+    }
+    let (([a_one, a_two], _), ([b_one, b_two], _)) = (a?, b?);
+    (a_one == a_two || b_one == b_two).then_some(true)
+}
+
+/// [`one_allele_reads`] from the phase of two hets in one phase block; `None` otherwise.
+fn from_phase(
     first: &PileupMetrics,
     first_base: Base,
     next: &PileupMetrics,
@@ -156,9 +182,6 @@ fn from_calls(
 ) -> Option<bool> {
     let (a, a_set) = allele_bases(first)?;
     let (b, b_set) = allele_bases(next)?;
-    if a[0] == a[1] || b[0] == b[1] {
-        return Some(a.contains(&first_base) && b.contains(&next_base));
-    }
     if a_set.is_none() || a_set != b_set {
         return None;
     }
@@ -281,6 +304,37 @@ mod tests {
         // `1/1 C` beside a het `G`: the `G`'s allele has the `C` too.
         let both = called(1000, T, C, true, None);
         assert!(one_allele_reads(&both, C, &called(1001, A, G, false, None), G));
+    }
+
+    /// A reference CpG whose `C` has a called `T`, written `1/1`, while the
+    /// pair-HMM's reads make it a het with a haplotype that keeps the `C`.
+    fn hom_alt_the_pair_hmm_reads_as_het() -> (PileupMetrics, PileupMetrics) {
+        let hom_alt = GenotypeTag::HomAlt(std::num::NonZeroU8::MIN);
+        let mut c = column(1000, C, &[(T, true)], Some(hom_alt), &confirming([0, 1]));
+        c.context.after_1 = Some(G);
+        let mut g = column(1001, G, &[], None, &[]);
+        g.context.before_1 = Some(C);
+        (c, g)
+    }
+
+    /// The genotype a record writes says which bases its alleles read; the
+    /// pair-HMM's own zygosity, which can differ from it, does not.
+    #[test]
+    fn a_homozygous_genotype_decides_over_the_pair_hmm() {
+        let (c, g) = hom_alt_the_pair_hmm_reads_as_het();
+        assert!(!one_allele_reads(&c, C, &g, G));
+        assert!(one_allele_reads(&c, T, &g, G));
+    }
+
+    /// Both positions of a reference CpG lose it together: the `G` beside a
+    /// `1/1` `C>T` is in no CpG, whatever its reads show.
+    #[test]
+    fn a_cpg_lost_at_one_position_is_lost_at_the_other() {
+        let (mut c, mut g) = hom_alt_the_pair_hmm_reads_as_het();
+        mark_called_cpgs(None, &mut c, Some(&g));
+        mark_called_cpgs(Some(&c), &mut g, None);
+        assert!(c.lost_reference_cpg());
+        assert!(g.lost_reference_cpg());
     }
 
     #[test]
