@@ -141,10 +141,10 @@ fn main() -> Result<()> {
     setup_logging(args.verbose);
     if !args.no_license_notice {
         info!(
-        "Rastair is free for research use. For commercial use, please refer to {} or contact enquiries@innovation.ox.ac.uk",
-        concat!(
-            "https://github.com/bsbludwig/rastair/blob/v",
-            env!("CARGO_PKG_VERSION"),
+            "Rastair is free for research use. For commercial use, please refer to {} or contact enquiries@innovation.ox.ac.uk",
+            concat!(
+                "https://github.com/bsbludwig/rastair/blob/v",
+                env!("CARGO_PKG_VERSION"),
                 "/LICENSE.txt"
             ),
         );
