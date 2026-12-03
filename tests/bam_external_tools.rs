@@ -1,6 +1,6 @@
 //! Cross-checks of rastair's output against samtools, Bismark, modkit and
 //! modbedtools. Behind `--features external-tool-tests`; each test skips
-//! itself when its tool is missing. CI runs these (and `mbias_report.rs`) in
+//! itself when its tool is missing. CI runs these (and `qc_report.rs`) in
 //! the `external-tools` job, apart from `test` so third-party drift does not
 //! redden the main signal. On Linux:
 //!

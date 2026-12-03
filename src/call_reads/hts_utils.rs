@@ -137,11 +137,21 @@ pub(crate) mod tests {
         start: i64,
         sequence: &[u8],
     ) -> RawBamRecord {
+        test_record_with_cigar(qname, flags, start, &format!("{}M", sequence.len()), sequence)
+    }
+
+    /// [`test_record`] with its CIGAR given; base qualities are all 40.
+    pub(crate) fn test_record_with_cigar(
+        qname: &[u8],
+        flags: u16,
+        start: i64,
+        cigar: &str,
+        sequence: &[u8],
+    ) -> RawBamRecord {
         let sam = format!(
-            "@HD\tVN:1.6\n@SQ\tSN:chrTest\tLN:100000\n{}\t{flags}\tchrTest\t{}\t60\t{}M\t=\t1\t0\t{}\t{}\n",
+            "@HD\tVN:1.6\n@SQ\tSN:chrTest\tLN:100000\n{}\t{flags}\tchrTest\t{}\t60\t{cigar}\t=\t1\t0\t{}\t{}\n",
             String::from_utf8_lossy(qname),
             start + 1,
-            sequence.len(),
             String::from_utf8_lossy(sequence),
             "I".repeat(sequence.len()),
         );

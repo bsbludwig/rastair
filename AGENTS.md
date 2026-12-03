@@ -38,7 +38,8 @@ Area-specific knowledge lives in module doc comments; read the one for the code 
 | training a model                               | `src/train.rs`                                                  |
 | VCF version and field cardinality              | `src/vcf/schema.rs`                                             |
 | FILTER codes                                   | `src/vcf/filter.rs`                                             |
-| QC report                                      | `src/mbias.rs`                                                  |
+| M-bias, `--nOT`/`--nOB` suggestions            | `src/mbias.rs`                                                  |
+| QC report                                      | `src/qc.rs`                                                     |
 | VCF tests and `pileups!`                       | `src/call/tests/vcf_tests.rs`, `src/call/tests/pileup.rs` (`Pileup::metrics`) |
 | CI and release secrets                         | `.github/workflows/README.md`                                   |
 

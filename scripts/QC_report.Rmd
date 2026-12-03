@@ -7,12 +7,10 @@ output:
     theme: united
 params:
   threads: 1
-  input_bgz: NULL
   input_bam: NULL
   reference: NULL
   output_dir: "."
   region: NULL # By default there's no region
-  tabix: "tabix" # Assume tabix is available in PATH
   rastair: "rastair" # Assume rastair is available in PATH
   include_flags: 3
   exclude_flags: 3852
@@ -30,70 +28,6 @@ suppressPackageStartupMessages({
   library(data.table)
   library(ggplot2)
 })
-
-parse_position_counts <- function(data, columns) {
-  encoded <- unlist(
-    lapply(columns, function(column) data[[column]]),
-    use.names=FALSE
-  )
-  encoded <- encoded[!is.na(encoded) & nzchar(encoded)]
-  if (length(encoded) == 0L) {
-    return(integer())
-  }
-
-  positions <- scan(
-    text=encoded,
-    what=integer(),
-    sep=",",
-    quiet=TRUE
-  )
-  tabulate(positions + 1L)
-}
-
-position_counts <- function(data, chunk_size=250000L) {
-  mod_columns <- c("mod_cpgs", "mod_denovos")
-  unmod_columns <- c("unmod_cpgs", "unmod_denovos")
-  position_columns <- c(mod_columns, unmod_columns)
-  chunk_starts <- seq.int(1L, nrow(data), by=chunk_size)
-
-  chunks <- lapply(chunk_starts, function(first) {
-    last <- min(first + chunk_size - 1L, nrow(data))
-    chunk <- data[first:last, c("chr", "flag", position_columns), with=FALSE]
-    chunk[, `:=`(
-      read_pair=factor(
-        fifelse(bitwAnd(flag, 64) > 0, "First", "Second"),
-        levels=c("First", "Second")
-      ),
-      strand=factor(
-        fifelse(
-          bitwAnd(flag, 96) == 96 | bitwAnd(flag, 144) == 144,
-          "OT",
-          "OB"
-        ),
-        levels=c("OB", "OT")
-      )
-    )]
-
-    chunk[, {
-      mod <- parse_position_counts(.SD, mod_columns)
-      unmod <- parse_position_counts(.SD, unmod_columns)
-      num_positions <- max(length(mod), length(unmod))
-      mod <- c(mod, integer(num_positions - length(mod)))
-      unmod <- c(unmod, integer(num_positions - length(unmod)))
-      observed <- which(mod > 0L | unmod > 0L)
-      .(
-        pos=observed - 1L,
-        mod=as.double(mod[observed]),
-        unmod=as.double(unmod[observed])
-      )
-    }, by=.(chr, read_pair, strand), .SDcols=position_columns]
-  })
-
-  rbindlist(chunks)[
-    , .(mod=sum(mod), unmod=sum(unmod)),
-    by=.(chr, read_pair, strand, pos)
-  ]
-}
 
 expand_positions <- function(data) {
   position_types <- c(
@@ -192,84 +126,22 @@ collapse_fragment_cpgs <- function(data) {
 }
 
 
-# For a subset of observations of read orientation on one strand,
-# calculate the suggested cutoff points
-calculate_cutoff <- function(mbias_table) {
-  # Ensure we process things in orders
-  mbias_table <- mbias_table[order(mbias_table$pos),]
-  # get the mean beta of the middle 60% of the data
-  n_obs <- nrow(mbias_table)
-  if (n_obs < 3) {
-    # Too few points for a meaningful cutoff; report no trimming rather than
-    # aborting the whole render. Callers skip sparse contigs before reaching
-    # here, so this is a defensive fallback.
-    return(data.frame(left=as.double(0), right=as.double(0)))
-  }
-  upper_lim <- min(ceiling(n_obs * 0.8), n_obs-1)
-  lower_lim <- max(floor(n_obs * 0.2), 2)
-  mean_middle <- mean(mbias_table[lower_lim:upper_lim,]$beta)
-  upper_ci_max <- max(mbias_table[lower_lim:upper_lim,]$upper_ci)
-  lower_ci_min <- min(mbias_table[lower_lim:upper_lim,]$lower_ci)
-
-  # Search from the inside out for the first point left/right that is
-  # either outside the 95% CI bounds of the middle, or the mean of the
-  # middle is outside the CI of the point, or it's more than 0.05 away
-  # from the mean of the middle
-  check_match <- function(row, mean_middle, lower_ci_min, upper_ci_max) {
-    if (is.na(mean_middle) || is.null(mean_middle) || is.na(row$beta) || is.null(row$beta) || is.na(lower_ci_min) || is.null(lower_ci_min) || is.na(upper_ci_max) || is.null(upper_ci_max)) {
-      return(FALSE)
-    }
-
-    if (!row$beta %between% c(lower_ci_min, upper_ci_max)
-        && abs(row$beta - mean_middle) > 0.05
-        && !mean_middle %between% c(row$lower_ci, row$upper_ci)) {
-      return(TRUE)
-    }
-
-    return(FALSE)
-  }
-
-  left_cutoff = 0
-  right_cutoff = 0
-
-  middle = ceiling(n_obs/2)
-  for (pos in middle:1) {
-    if (check_match(mbias_table[pos,], mean_middle, lower_ci_min, upper_ci_max)) {
-      left_cutoff = pos
-      break
-    }
-  }
-  for (pos in 1:(n_obs-middle)) {
-    if (check_match(mbias_table[middle+pos,], mean_middle, lower_ci_min, upper_ci_max)) {
-      right_cutoff = n_obs - (middle+pos) + 1
-      break
-    }
-  }
-  return(data.frame(left=as.double(left_cutoff), right=as.double(right_cutoff)))
-}
 ```
 ```{r transform_data, include=FALSE}
-# if no bgz given, but a bam file is provided, generate bed file on the fly
-if ((is.na(params$input_bgz) || is.null(params$input_bgz) || nchar(params$input_bgz)==0 || !file.exists(params$input_bgz)) && !is.na(params$input_bam) && !is.null(params$input_bam) && nchar(params$input_bam)>0 && file.exists(params$input_bam)) {
-  if (is.na(params$reference) || is.null(params$reference) || nchar(params$reference)==0 || !file.exists(params$reference)) {
-    stop("Cannot run from bam file without a reference")
-  }
-
-  if (!is.na(params$region) && nchar(params$region) > 0) {
-    command=paste(params$rastair, "per-read --bed - -r", params$reference, "-l", params$region, "-f", params$include_flags, "-F", params$exclude_flags, "-@", params$threads, params$input_bam)
-  } else {
-    command=paste(params$rastair, "per-read --bed - -r", params$reference, "-f", params$include_flags, "-F", params$exclude_flags, "-@", params$threads, params$input_bam)
-  }
-} else if (!(is.na(params$input_bgz) || is.null(params$input_bgz) || nchar(params$input_bgz)==0 || !file.exists(params$input_bgz))) {
-  if (!is.na(params$region) && nchar(params$region) > 0) {
-    command=paste(params$tabix, "-h", params$input_bgz, params$region)
-  } else {
-    command=paste("bgzip -cd", params$input_bgz)
-  }
-}  else {
-  stop("Neither per-read bgz nor bam file given, cannot proceed")
+if (is.null(params$input_bam) || is.na(params$input_bam) || !file.exists(params$input_bam)) {
+  stop("The QC report needs a BAM file")
 }
+if (is.null(params$reference) || is.na(params$reference) || !file.exists(params$reference)) {
+  stop("The QC report needs a reference FASTA file")
+}
+region_given <- !is.null(params$region) && !is.na(params$region) && nchar(params$region) > 0
+region_args <- if (region_given) c("-l", shQuote(params$region)) else character(0)
+read_filter_args <- c("-f", params$include_flags, "-F", params$exclude_flags)
 
+command <- paste(c(
+  shQuote(params$rastair), "per-read --bed - -r", shQuote(params$reference), region_args,
+  read_filter_args, "-@", params$threads, shQuote(params$input_bam)
+), collapse=" ")
 data <- fread(cmd=command, header=TRUE, stringsAsFactors = FALSE)
 setnames(data, 1, "chr")
 data[, chr := as.factor(chr)]
@@ -300,14 +172,6 @@ data <- unique(data, by=dedup_columns)
 data[, c("mapq", "read_length", "num_cpg", "num_mod") := NULL]
 invisible(gc())
 
-mbias_table <- position_counts(data)
-
-# Flip the OB reads so that mbias is always reported 5' -> 3'
-mbias_table[(strand=="OT" & read_pair == "Second") | (strand=="OB" & read_pair == "First"), pos := read_len-pos]
-mbias_table <- mbias_table[, .(beta=mod/(mod+unmod), lower_ci=ifelse(mod+unmod>0, binom.test(mod, mod+unmod, conf.level = 0.999)$conf.int[1], 0.0), upper_ci=ifelse(mod+unmod>0, binom.test(mod, mod+unmod, conf.level = 0.999)$conf.int[2], 0.0)), by=.(chr, pos, read_pair, strand)]
-mbias_table <- mbias_table[!is.na(beta)]
-setkey(mbias_table, chr, pos)
-
 if (isTRUE(params$plot_gc)) {
   read_info <- data[, .(chr, start, mod_cpgs, unmod_cpgs)]
 }
@@ -316,67 +180,60 @@ if (!isTRUE(params$plot_vbias)) {
   invisible(gc())
 }
 ```
+```{r mbias, include=FALSE}
+# `rastair mbias` measures methylation by distance from each read's own ends,
+# as `call` applies --nOT/--nOB, and prints the arguments that mask the
+# biased ends
+mbias_file <- tempfile(fileext=".tsv")
+mbias_command <- paste(c(
+  shQuote(params$rastair), "mbias -r", shQuote(params$reference), region_args, read_filter_args,
+  "-@", params$threads, "--table", shQuote(mbias_file), shQuote(params$input_bam)
+), collapse=" ")
+mbias_arguments <- system(mbias_command, intern=TRUE)
+if (!is.null(attr(mbias_arguments, "status"))) {
+  stop("rastair mbias failed: ", mbias_command)
+}
+mbias_arguments <- tail(mbias_arguments, 1)
+mbias_table <- fread(mbias_file, colClasses=list(character=c("strand", "read", "end")))
+unlink(mbias_file)
+writeLines(mbias_arguments, file.path(params$output_dir, "mbias_cutoffs.txt"))
 
-
-
+if (isTRUE(params$is_WGBS)) {
+  mbias_table[, `:=`(beta=1 - beta, ci_low=1 - ci_high, ci_high=1 - ci_low)]
+}
+cutoff_values <- function(argument) {
+  value <- sub(paste0(".*--", argument, " ([0-9,]+).*"), "\\1", mbias_arguments)
+  as.integer(strsplit(value, ",", fixed=TRUE)[[1]])
+}
+# --nOT/--nOB list R1 5', R1 3', R2 5', R2 3'
+mbias_cutoffs <- rbindlist(lapply(c(OT="nOT", OB="nOB"), function(argument) {
+  data.table(read=c("R1", "R1", "R2", "R2"), end=c("5p", "3p", "5p", "3p"),
+             cutoff=cutoff_values(argument))
+}), idcol="strand")
+END_LABELS <- c("5p"="Distance from 5' end", "3p"="Distance from 3' end")
+mbias_table[, end := factor(end, levels=names(END_LABELS), labels=END_LABELS)]
+mbias_cutoffs[, end := factor(end, levels=names(END_LABELS), labels=END_LABELS)]
+mbias_table[, strand := factor(strand, levels=c("OT", "OB"))]
+mbias_cutoffs[, strand := factor(strand, levels=c("OT", "OB"))]
+```
 ## M-bias plots
 
-```{r plot_mbias, echo=FALSE, fig.height=5, fig.width=7}
-# A cutoff needs at least this many covered read positions in a
-# read_pair/strand group to be meaningful. Tiny alt/decoy contigs in
-# full-genome BAMs often fall short in at least one group.
-MIN_MBIAS_OBS <- 3
-# When the run is explicitly scoped to a region/chromosome, a sparse contig is
-# an error: the user asked for exactly this data and we can't honour it. For a
-# genome-wide run we skip sparse contigs (e.g. tiny alt/decoy contigs) and warn,
-# so they don't abort the whole report.
-region_given <- !is.na(params$region) && nchar(params$region) > 0
-skipped_contigs <- character(0)
-for (chrom in unique(mbias_table$chr)) {
-  group_sizes <- mbias_table[chr==chrom, .N, by=.(read_pair, strand)]
-  if (any(group_sizes$N < MIN_MBIAS_OBS)) {
-    if (region_given) {
-      stop(sprintf("Not enough data points to calculate cutoffs for %s: a read_pair/strand group has <%d covered read positions", chrom, MIN_MBIAS_OBS))
-    }
-    skipped_contigs <- c(skipped_contigs, as.character(chrom))
-    next
-  }
-  cutoffs <- mbias_table[chr==chrom, calculate_cutoff(as.data.frame(.SD)), by=.(chr, read_pair, strand)]
-  print(cutoffs)
-  #write cutoffs to file if requested
-  if (!is.na(params$output_dir) && !is.null(params$output_dir)) {
-    out_table <- cutoffs[, .(l_ot = .SD[read_pair=="First", left],
-                             r_ot = .SD[read_pair=="First", right],
-                             l_ob = .SD[read_pair=="Second", left],
-                             r_ob = .SD[read_pair=="Second", right]),
-                         by=strand]
-    setDF(out_table)
-    write.table(out_table[order(out_table[,1], decreasing=TRUE),2:5], file.path(params$output_dir, paste0(chrom, "_cutoffs.txt")), row.names = FALSE, col.names = FALSE, quote=FALSE, sep=",")
-  }
+End-repair of single-stranded 5' overhangs can lead to a drop in methylation towards the ends of reads. To visualise this, we here show the average methylation across R1 and R2 reads for the original top (OT) and original bottom (OB) strand, often called an "M-Bias plot". As reads are frequently adapter- or quality-trimmed before alignment, we plot the averages when aligning to the 5' (left) and 3' (right) ends of the reads. Vertical dashed lines mark the suggested `--nOT` and `--nOB` cutoffs for use with `rastair call`:
 
-  g <- ggplot(mbias_table[chr==chrom], aes(x=pos, y=beta, color=read_pair)) +
-        geom_line() +
-        geom_ribbon(aes(ymin=lower_ci, ymax=upper_ci, fill=read_pair), alpha=0.2) +
-        labs(color = "Read") +
-        xlab("Position in read (5'->3')") +
-        scale_color_discrete(labels=c('First in pair', 'Second in pair')) +
-        scale_fill_discrete(guide="none") +
-        theme_light()
-  if(!is.null(cutoffs)) {
-    g = g + geom_vline(aes(xintercept=left, color=read_pair), data=cutoffs)
-    g = g + geom_vline(aes(xintercept=read_len-right, color=read_pair), data=cutoffs)
-  }
-  g = g + facet_wrap(vars(strand), nrow = 2, as.table = FALSE)
-  g = g + ggtitle(chrom)
-
-  print(g)
-}
-if (length(skipped_contigs) > 0) {
-  warning(sprintf(
-    "Skipped M-bias plots/cutoffs for %d contig(s) with <%d covered read positions in a read_pair/strand group: %s",
-    length(skipped_contigs), MIN_MBIAS_OBS, paste(skipped_contigs, collapse=", ")))
-}
+```{r mbias_arguments, echo=FALSE, comment=""}
+cat(mbias_arguments, "\n")
 ```
+```{r plot_mbias, echo=FALSE, fig.height=6, fig.width=9}
+ggplot(mbias_table, aes(x=distance, y=beta, color=read)) +
+  geom_ribbon(aes(ymin=ci_low, ymax=ci_high, fill=read), color=NA, alpha=0.2) +
+  geom_line() +
+  geom_vline(aes(xintercept=cutoff - 0.5, color=read), data=mbias_cutoffs[cutoff > 0], linetype="dashed") +
+  facet_grid(rows=vars(strand), cols=vars(end)) +
+  labs(x="Bases from the read end", y="Methylation", color="Read") +
+  scale_fill_discrete(guide="none") +
+  theme_light()
+```
+
 
 ## V-bias plots
 

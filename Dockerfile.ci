@@ -12,7 +12,7 @@
 # run; if this image fails, compare against it. Nothing builds this image
 # automatically, so it can rot.
 #
-# It is not equivalent to CI: there is no R here, so tests/mbias_report.rs
+# It is not equivalent to CI: there is no R here, so tests/qc_report.rs
 # self-skips, while CI installs r-base-core + r-cran-* and renders the QC
 # report. Bismark and modkit come from bioconda at the versions pinned in
 # install-external-tools.sh, so a packaging difference can still show up in one

@@ -52,9 +52,59 @@ impl ReadDirection {
     }
 }
 
+/// Which read of a pair a mask value is for: `R1` is the read aligned forward
+/// on OT and reverse on OB, `R2` the other one.
+///
+/// This is decided from the strand and direction, not the first/second flag,
+/// so it holds for reads whose strand was guessed from motifs too.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Mate {
+    R1,
+    R2,
+}
+
+impl Mate {
+    #[must_use]
+    pub const fn of(strand: Strand, direction: ReadDirection) -> Self {
+        match (strand, direction) {
+            (Strand::OT, ReadDirection::Forward) | (Strand::OB, ReadDirection::Reverse) => Self::R1,
+            (Strand::OT, ReadDirection::Reverse) | (Strand::OB, ReadDirection::Forward) => Self::R2,
+        }
+    }
+}
+
+/// How far a base lies from the 5' and the 3' end of its read, counted in the
+/// read's stored bases (soft clips included): the distances the masks remove.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReadEnds {
+    pub from_5p: u32,
+    pub from_3p: u32,
+}
+
+impl ReadEnds {
+    /// The ends of the base at `qpos`, an index into the read as the BAM
+    /// stores it (reference-oriented); `None` past the read's end.
+    #[must_use]
+    pub fn of(direction: ReadDirection, qpos: u32, len: u32) -> Option<Self> {
+        let to_stored_end = len.checked_sub(qpos)?.checked_sub(1)?;
+        Some(match direction {
+            ReadDirection::Forward => Self { from_5p: qpos, from_3p: to_stored_end },
+            ReadDirection::Reverse => Self { from_5p: to_stored_end, from_3p: qpos },
+        })
+    }
+}
+
 impl ReadMaskParams {
     pub fn new(n_ot: ReadMaskSetting, n_ob: ReadMaskSetting) -> Self {
         Self { n_ot, n_ob }
+    }
+
+    #[must_use]
+    pub const fn setting(&self, strand: Strand) -> ReadMaskSetting {
+        match strand {
+            Strand::OT => self.n_ot,
+            Strand::OB => self.n_ob,
+        }
     }
 
     #[cfg(test)]
@@ -89,17 +139,11 @@ impl ReadMaskParams {
         direction: ReadDirection,
         len: u32,
     ) -> Option<Range<u32>> {
+        let mask = self.setting(strand).mate(Mate::of(strand, direction));
+
         // The mask is expressed in read 5'->3' coordinates while `pos` counts
         // in reference direction, so a reverse-aligned mate has its two ends
-        // swapped. R1/R2 selection differs between OT and OB for the same
-        // reason.
-        let mask = match (strand, direction) {
-            (Strand::OT, ReadDirection::Reverse) => self.n_ot.r2,
-            (Strand::OT, ReadDirection::Forward) => self.n_ot.r1,
-            (Strand::OB, ReadDirection::Reverse) => self.n_ob.r1,
-            (Strand::OB, ReadDirection::Forward) => self.n_ob.r2,
-        };
-
+        // swapped.
         let (from_start, from_end) = match direction {
             ReadDirection::Reverse => (mask.from_end, mask.from_start),
             ReadDirection::Forward => (mask.from_start, mask.from_end),
@@ -122,6 +166,14 @@ pub struct ReadMask {
     pub from_end: u32,
 }
 
+impl ReadMask {
+    /// Whether the mask keeps a base at these distances from the read's ends.
+    #[must_use]
+    pub const fn keeps(self, ends: ReadEnds) -> bool {
+        ends.from_5p >= self.from_start && ends.from_3p >= self.from_end
+    }
+}
+
 /// Mask settings for both mates of a pair
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ReadMaskSetting {
@@ -129,6 +181,24 @@ pub struct ReadMaskSetting {
     pub r1: ReadMask,
     /// Mask for read 2: the mate aligned reverse on OT, forward on OB
     pub r2: ReadMask,
+}
+
+impl ReadMaskSetting {
+    #[must_use]
+    pub const fn mate(self, mate: Mate) -> ReadMask {
+        match mate {
+            Mate::R1 => self.r1,
+            Mate::R2 => self.r2,
+        }
+    }
+}
+
+/// The `r1_start,r1_end,r2_start,r2_end` form `--nOT`/`--nOB` take.
+impl std::fmt::Display for ReadMaskSetting {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self { r1, r2 } = self;
+        write!(f, "{},{},{},{}", r1.from_start, r1.from_end, r2.from_start, r2.from_end)
+    }
 }
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
@@ -255,6 +325,37 @@ mod tests {
                 "pos {pos} of {len} ({strand:?}, {direction:?})"
             );
         }
+    }
+
+    /// `mbias` measures read ends with `ReadEnds` and `Mate`: a base is kept
+    /// by `keep_range` exactly when its mate's mask keeps its ends, so the
+    /// cutoffs `mbias` suggests mask what it measured.
+    #[hegel::test]
+    fn read_ends_decide_what_keep_range_keeps(tc: TestCase) {
+        let ot = tc.draw(mask_lengths());
+        let ob = tc.draw(mask_lengths());
+        let len = tc.draw(gs::integers::<u32>().max_value(79));
+        let direction =
+            tc.draw(gs::sampled_from([ReadDirection::Forward, ReadDirection::Reverse].as_slice()));
+        let strand = tc.draw(gs::sampled_from([Strand::OT, Strand::OB].as_slice()));
+        let p = params(ot, ob);
+        let mask = p.setting(strand).mate(Mate::of(strand, direction));
+        for qpos in 0..len {
+            let ends = ReadEnds::of(direction, qpos, len).expect("qpos lies in the read");
+            assert_eq!(ends.from_5p + ends.from_3p + 1, len);
+            assert_eq!(
+                p.filter_fields(strand, direction, qpos, len),
+                mask.keeps(ends),
+                "qpos {qpos} of {len} ({strand:?}, {direction:?})"
+            );
+        }
+        assert_eq!(ReadEnds::of(direction, len, len), None);
+    }
+
+    #[test]
+    fn a_setting_prints_as_it_parses() {
+        let setting = ReadMaskSetting::from_str("5,3,0,12").unwrap();
+        assert_eq!(setting.to_string(), "5,3,0,12");
     }
 
     #[hegel::test]

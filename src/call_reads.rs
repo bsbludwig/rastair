@@ -24,8 +24,8 @@ use seqair_types::Strand;
 use seqair_types::{Base, Pos0, SmallVec};
 use std::thread::available_parallelism;
 
-mod hts_utils;
-use hts_utils::infer_strand_from_mismatch_motifs;
+pub(crate) mod hts_utils;
+pub(crate) use hts_utils::infer_strand_from_mismatch_motifs;
 use tracing::{debug, instrument, trace, warn};
 
 #[derive(Debug, Clone, clap::Args)]
@@ -175,7 +175,7 @@ pub fn call_reads(params: &PerReadParams) -> Result<()> {
         &pool,
         None,
         &regions,
-        || WorkerReaders::open(params),
+        || WorkerReaders::open(&params.segments, params.calls.as_ref()),
         |WorkerReaders { bam, calls }, region| {
             Ok(process_region_wrapper(bam, calls.as_mut(), region, params, failed_segments))
         },
@@ -200,15 +200,15 @@ pub fn call_reads(params: &PerReadParams) -> Result<()> {
 
 /// What each worker reads from, opened once on its own thread. Failing to
 /// open the BAM fails the run; the calls file is optional.
-struct WorkerReaders {
-    bam: Readers,
-    calls: Option<RastairBedReader>,
+pub(crate) struct WorkerReaders {
+    pub bam: Readers,
+    pub calls: Option<RastairBedReader>,
 }
 
 impl WorkerReaders {
-    fn open(params: &PerReadParams) -> Result<Self> {
-        let bam = params.segments.readers().wrap_err("Failed to open readers in worker thread")?;
-        let calls = params.calls.as_ref().and_then(|bed_path| {
+    pub fn open(segments: &ReaderParams, calls: Option<&ClioPath>) -> Result<Self> {
+        let bam = segments.readers().wrap_err("Failed to open readers in worker thread")?;
+        let calls = calls.and_then(|bed_path| {
             RastairBedReader::new(bed_path)
                 .wrap_err("Failed to open calls BED file")
                 .inspect_err(|error| warn!(error = format!("{error:#}"), "Failed to read calls"))
@@ -242,9 +242,62 @@ fn process_region(
     region: &ChunkRegion,
     params: &PerReadParams,
 ) -> Result<Vec<PerRead>> {
-    // To avoid missing a CpG at the start, we want to fetch one base before the start of the region.
+    let mut res = Vec::new();
+    for_each_owned_record(
+        readers,
+        calls_reader,
+        region,
+        params.segment_overlap,
+        |record, segment, calls| {
+            if !params
+                .read_flags
+                .filter_flags(record.flags().raw(), Pairing::from_unpaired_flag(params.unpaired))
+            {
+                return Ok(());
+            }
+            if !record.mapq().at_least(MappingQuality::from_byte(params.min_mapq)) {
+                return Ok(());
+            }
+            if record.seq_len() > params.max_read_length as usize {
+                return Ok(());
+            }
+
+            let row = record_to_row(
+                record,
+                segment,
+                calls,
+                params.exclude_ambiguous,
+                params.unpaired,
+                params.count_clipped,
+                params.guess_read_orientation,
+            )
+            .wrap_err("Failed to read record")?;
+
+            if params.all_reads || row.cpg_count > 0 {
+                res.push(row);
+            }
+            Ok(())
+        },
+    )?;
+
+    debug!(records = res.len(), "Processed region with {} records", res.len());
+
+    Ok(res)
+}
+
+/// Calls `visit` with every record a segment owns, the ones starting in it,
+/// so that a read is seen once across segments. The segment's reference
+/// reaches one base before it, for a CpG at its start, and `segment_overlap`
+/// bases past it, for reads running over its end; `calls` holds the call
+/// BED's records over that span, keyed by position.
+pub(crate) fn for_each_owned_record(
+    readers: &mut Readers,
+    calls_reader: Option<&mut RastairBedReader>,
+    region: &ChunkRegion,
+    segment_overlap: u64,
+    mut visit: impl FnMut(&RawBamRecord, &Segment, &FxHashMap<usize, RastairCall>) -> Result<()>,
+) -> Result<()> {
     let fetch_before = 1;
-    // but also make sure we don't go before the actual start of the region
     let start = region.region.start;
     let end = region.region.end;
     let region = &{
@@ -254,7 +307,7 @@ fn process_region(
     };
 
     let segment = readers
-        .segment(region, params.segment_overlap)
+        .segment(region, segment_overlap)
         .wrap_err("Could not fetch segment from BAM file")?;
 
     let calls = if let Some(calls_reader) = calls_reader {
@@ -272,16 +325,6 @@ fn process_region(
         FxHashMap::default()
     };
 
-    let size = usize::try_from(segment.range.len())
-        .wrap_err("Failed to convert segment range length to usize")?;
-    let capacity_est = if params.all_reads {
-        size
-    } else {
-        // Estimate capacity based on CpG count, assuming 1/10 reads have a CpG
-        size / 10
-    };
-    let mut res = Vec::with_capacity(capacity_est);
-
     let fetch_error = || format!("Could not fetch region `{}` from BAM file", region.region);
     let pos = |at: u64| u32::try_from(at).ok().and_then(Pos0::new);
     let tid = readers
@@ -293,49 +336,83 @@ fn process_region(
     let (Some(first), Some(last)) =
         (pos(segment.region.start), segment.region.end.checked_sub(1).and_then(pos))
     else {
-        return Ok(res);
+        return Ok(());
     };
     let mut query = readers.bam.query_raw(tid, (first..=last).into()).wrap_err_with(fetch_error)?;
 
     let mut record = RawBamRecord::default();
     while query.read_record(&mut record).wrap_err("Failed to read BAM record")? {
-        // Ignore reads that another segment owns
         let Some(record_start) = record.pos().map(|pos| pos.as_u64()) else { continue };
         if record_start < start || record_start >= end {
             continue;
         }
-        if !params
-            .read_flags
-            .filter_flags(record.flags().raw(), Pairing::from_unpaired_flag(params.unpaired))
+        visit(&record, &segment, &calls)?;
+    }
+    Ok(())
+}
+
+/// A read's base at a CpG of the strand it is converted on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CpgObservation {
+    /// Index into the read as the BAM stores it, soft clips included.
+    pub qpos: usize,
+    pub site: CpgSite,
+    /// `None` for a base that is neither the converted nor the unconverted
+    /// one, at a reference CpG; a de-novo CpG is only observed where it is
+    /// one of the two, since another base carries the allele without the CpG.
+    pub methylated: Option<bool>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CpgSite {
+    Reference,
+    DeNovo,
+}
+
+/// Calls `observe` for each aligned base of `record` at a CpG on `side`:
+/// the reference's, and the de-novo CpGs among `calls`.
+pub(crate) fn for_each_cpg(
+    record: &RawBamRecord,
+    segment: &Segment,
+    calls: &FxHashMap<usize, RastairCall>,
+    side: CpgSide,
+    mut observe: impl FnMut(CpgObservation) -> Result<()>,
+) -> Result<()> {
+    let segment_start_pos =
+        usize::try_from(segment.range.start).wrap_err("segment range exceeded usize")?;
+    let ref_seq = &segment.sequence;
+    let mut read_seq = Vec::with_capacity(record.seq_len());
+    record.decode_seq_into(&mut read_seq);
+
+    for MatchPosition { qpos, rpos, .. } in crate::bam::aligned_bases(record) {
+        let qpos = qpos.as_usize();
+        let pos_in_ref = rpos.as_usize();
+        let idx = pos_in_ref
+            .checked_sub(segment_start_pos)
+            .wrap_err("Failed to calculate index for position")?;
+        let read_base = read_seq.get(qpos).map(Base::from).wrap_err("reading base from read")?;
+        let ref_base =
+            ref_seq.get(idx).map(Base::from).wrap_err("reading ref base from sequence")?;
+
+        let partner = match side {
+            CpgSide::C => ref_seq.get(idx + 1),
+            CpgSide::G => idx.checked_sub(1).and_then(|i| ref_seq.get(i)),
+        };
+        let in_reference_cpg =
+            ref_base == side.unmod_base() && partner.map(Base::from) == Some(side.adjacent_base());
+        if in_reference_cpg {
+            observe(CpgObservation {
+                qpos,
+                site: CpgSite::Reference,
+                methylated: side.read_methylated(read_base),
+            })?;
+        } else if let Some(RastairCall::DeNovoCpg { .. }) = calls.get(&pos_in_ref)
+            && let Some(methylated) = side.read_methylated(read_base)
         {
-            continue;
-        }
-        if !record.mapq().at_least(MappingQuality::from_byte(params.min_mapq)) {
-            continue;
-        }
-        if record.seq_len() > params.max_read_length as usize {
-            continue;
-        }
-
-        let row = record_to_row(
-            &record,
-            &segment,
-            &calls,
-            params.exclude_ambiguous,
-            params.unpaired,
-            params.count_clipped,
-            params.guess_read_orientation,
-        )
-        .wrap_err("Failed to read record")?;
-
-        if params.all_reads || row.cpg_count > 0 {
-            res.push(row);
+            observe(CpgObservation { qpos, site: CpgSite::DeNovo, methylated: Some(methylated) })?;
         }
     }
-
-    debug!(records = res.len(), "Processed region with {} records", res.len());
-
-    Ok(res)
+    Ok(())
 }
 
 fn record_to_row(
@@ -347,15 +424,13 @@ fn record_to_row(
     count_clipped: bool,
     guess_read_orientation: bool,
 ) -> Result<PerRead> {
-    let segment_start_pos =
-        usize::try_from(segment.range.start).wrap_err("segment range exceeded usize")?;
-    let ref_seq = &segment.sequence;
-    let mut read_seq = Vec::with_capacity(record.seq_len());
-    record.decode_seq_into(&mut read_seq);
+    // Hard clips are not in the stored read, so only soft clips shift its
+    // positions.
     let clipping_length: u32 = record
         .cigar()
         .iter()
         .take_while(|op| matches!(op.op_type(), CigarOpType::SoftClip | CigarOpType::HardClip))
+        .filter(|op| op.op_type() == CigarOpType::SoftClip)
         .map(|op| op.len())
         .sum();
     let clipping_length =
@@ -367,7 +442,6 @@ fn record_to_row(
         orientation(record, exclude_ambiguous, unpaired)
     };
 
-    let side = strand.map(CpgSide::converted_on);
     let mut cpg_count = 0;
     let mut mod_cpgs = SmallVec::new();
     let mut unmod_cpgs = SmallVec::new();
@@ -375,47 +449,26 @@ fn record_to_row(
     let mut mod_denovos = SmallVec::new();
     let mut unmod_denovos = SmallVec::new();
 
-    for MatchPosition { qpos, rpos, .. } in crate::bam::aligned_bases(record) {
-        let pos_in_read = qpos.as_usize();
-        let pos_in_ref = rpos.as_usize();
-        let idx = pos_in_ref
-            .checked_sub(segment_start_pos)
-            .wrap_err("Failed to calculate index for position")?;
-        let read_base =
-            read_seq.get(pos_in_read).map(Base::from).wrap_err("reading base from read")?;
-        let ref_base =
-            ref_seq.get(idx).map(Base::from).wrap_err("reading ref base from sequence")?;
-        let pos_rel = if count_clipped {
-            pos_in_read
-        } else {
-            // subtract leading clippings to get position relative to the first base aligned
-            pos_in_read
-                .checked_sub(clipping_length)
-                .wrap_err("Can't determine position in read")
-                .note("When subtracting leading clippings, the position would be negative")?
-        };
-
-        let Some(side) = side else { continue };
-        let partner = match side {
-            CpgSide::C => ref_seq.get(idx + 1),
-            CpgSide::G => idx.checked_sub(1).and_then(|i| ref_seq.get(i)),
-        };
-        let in_reference_cpg =
-            ref_base == side.unmod_base() && partner.map(Base::from) == Some(side.adjacent_base());
-        if in_reference_cpg {
+    if let Some(side) = strand.map(CpgSide::converted_on) {
+        for_each_cpg(record, segment, calls, side, |CpgObservation { qpos, site, methylated }| {
+            let pos_rel = if count_clipped {
+                qpos
+            } else {
+                qpos.checked_sub(clipping_length)
+                    .wrap_err("Can't determine position in read")
+                    .note("When subtracting leading clippings, the position would be negative")?
+            };
             cpg_count += 1;
-            match side.read_methylated(read_base) {
-                Some(true) => mod_cpgs.push(pos_rel),
-                Some(false) => unmod_cpgs.push(pos_rel),
-                None => snp_cpgs.push(pos_rel),
+            match (site, methylated) {
+                (CpgSite::Reference, Some(true)) => mod_cpgs.push(pos_rel),
+                (CpgSite::Reference, Some(false)) => unmod_cpgs.push(pos_rel),
+                (CpgSite::Reference, None) => snp_cpgs.push(pos_rel),
+                (CpgSite::DeNovo, Some(true)) => mod_denovos.push(pos_rel),
+                (CpgSite::DeNovo, Some(false)) => unmod_denovos.push(pos_rel),
+                (CpgSite::DeNovo, None) => {}
             }
-        } else if let Some(RastairCall::DeNovoCpg { .. }) = calls.get(&pos_in_ref)
-            // A read showing another base carries the allele without the CpG.
-            && let Some(methylated) = side.read_methylated(read_base)
-        {
-            cpg_count += 1;
-            if methylated { mod_denovos.push(pos_rel) } else { unmod_denovos.push(pos_rel) }
-        }
+            Ok(())
+        })?;
     }
 
     let start = record.pos().wrap_err("record has no position")?;
@@ -524,6 +577,31 @@ mod tests {
         assert_eq!(row.mod_count, 2);
         assert_eq!(row.mod_cpgs.as_ref(), &[1, 4]);
         assert!(row.unmod_cpgs.is_empty());
+    }
+
+    /// Hard-clipped bases are not in the stored read, so only the soft clip
+    /// shifts the positions.
+    #[test]
+    fn positions_skip_soft_clips_but_not_hard_clips() -> Result<()> {
+        let segment = test_segment(b"ACGACG");
+        let record = crate::call_reads::hts_utils::tests::test_record_with_cigar(
+            b"clipped",
+            FLAGS_F1R2_FIRST,
+            100,
+            "5H2S6M",
+            b"GGATGACG",
+        );
+
+        let aligned =
+            record_to_row(&record, &segment, &FxHashMap::default(), false, false, false, false)?;
+        let stored =
+            record_to_row(&record, &segment, &FxHashMap::default(), false, false, true, false)?;
+
+        assert_eq!(aligned.mod_cpgs.as_ref(), &[1]);
+        assert_eq!(aligned.unmod_cpgs.as_ref(), &[4]);
+        assert_eq!(stored.mod_cpgs.as_ref(), &[3]);
+        assert_eq!(stored.unmod_cpgs.as_ref(), &[6]);
+        Ok(())
     }
 
     #[test]

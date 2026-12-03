@@ -100,10 +100,15 @@ Running:
 - `bam` and `per-read` stop with an error naming the line when the BED calls file has a line that is not Rastair BED (a VCF under a BED's name, say), instead of warning per line and writing output without methylation tags.
 - Crashes and internal errors end with a link to open a pre-filled GitHub issue, with the error, Rastair's version and the region being processed. With `--verbose`, only crashes and internal errors show a backtrace.
 
-QC report (`mbias`):
+M-bias and the QC report:
 
-- A new section estimates off-target conversion: per trinucleotide context, the rate of `C>T`, `C>A` and `C>G` mismatches at non-CpG positions without a called variant, on the converted strand and on the complementary strand as a control. Mismatches come from `call --all`, coverage from the read pairs in the BAM, over `--region` or the whole input. It needs `--bam` and `--reference`; `--no-off-target` skips it.
-- The GC/CpG-bias heatmaps are replaced by a per-read plot: how much more or less often reads cover a given number of CpGs, or have a given GC content, than all read-long windows of the reference, as expected under random fragmentation; and the CpG effect that remains after accounting for GC content. A third panel does the same by the number of CpGs a read presumably holds methylated, from the CpGs' methylation levels. The plots of methylation against GC content and CpG density are gone, and the section no longer runs `call` or needs `bcftools`; `mbias` no longer takes `--vcf` or `--bcftools-path`.
+- The suggested `--nOT`/`--nOB` now match how `call` applies them ([#37](https://github.com/bsbludwig/rastair/issues/37)): bases are counted from each read's own 5' and 3' end, soft clips included. The report counted from the first aligned base and measured the 3' end from the longest read, so with clipped or adapter-trimmed reads its cutoffs could be off by several bases.
+- **Breaking:** the QC report is now `rastair qc <BAM> -r <FASTA>` (it was `rastair mbias`). The BAM is its first argument and the reference is required; `--bed` and `--tabix-path` are gone.
+- `rastair mbias <BAM> -r <FASTA>` is a new command that measures M-bias without R and prints the suggested `--nOT`/`--nOB` for `call`. It takes `call`'s region and read filters, `--calls` to count de-novo CpGs, and `--table` to write the measurements.
+- The cutoffs are suggested once for the whole run (or `--region`), not per contig: the report writes them to `mbias_cutoffs.txt` instead of `{contig}_cutoffs.txt`, and plots M-bias from both read ends.
+- `per-read` without `--count-clipped` no longer subtracts hard clips from read positions; positions after a hard clip were too small, or the segment failed.
+- A new section estimates off-target conversion: per trinucleotide context, the rate of `C>T`, `C>A` and `C>G` mismatches at non-CpG positions without a called variant, on the converted strand and on the complementary strand as a control. Mismatches come from `call --all`, coverage from the read pairs in the BAM, over `--region` or the whole input. `--no-off-target` skips it.
+- The GC/CpG-bias heatmaps are replaced by a per-read plot: how much more or less often reads cover a given number of CpGs, or have a given GC content, than all read-long windows of the reference, as expected under random fragmentation; and the CpG effect that remains after accounting for GC content. A third panel does the same by the number of CpGs a read presumably holds methylated, from the CpGs' methylation levels. The plots of methylation against GC content and CpG density are gone, and the section no longer runs `call` or needs `bcftools`; the report no longer takes `--vcf` or `--bcftools-path`.
 
 ## Version 2.2.0 (2026-08-24)
 

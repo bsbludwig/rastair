@@ -24,11 +24,11 @@ Rastair comes with a helper script, written in [R](https://cran.r-project.org), 
 > It also requires [pandoc](https://pandoc.org) for rendering.
 
 ## Generating QC reports
-The qc report can be generated directly from a bam file, or from pre-generated per-read and per-position bed files:
+The QC report is generated from a sorted and indexed BAM file and its reference:
 
 ```bash
 mkdir -p test_qc
-rastair mbias --output-prefix test_qc --bam test.bam
+rastair qc --output-prefix test_qc -r reference.fa.gz test.bam
 ```
 
 This will produce a file called `qc_report.html` in the `test_qc` directory.
@@ -37,7 +37,7 @@ You can selectively disable the V-bias and GC/CpG bias plots to speed up process
 
 ```bash
 mkdir -p test_qc
-rastair mbias --output-prefix test_qc --no-vbias --no-gc --bam test.bam
+rastair qc --output-prefix test_qc --no-vbias --no-gc -r reference.fa.gz test.bam
 ```
 
 ## Elements of the QC report
@@ -58,19 +58,37 @@ The classic ["methylation bias"](https://genomebiology.biomedcentral.com/article
 > [!NOTE]
 > Unlike other tools, we consistently use 5'&rarr;3' orientation per read, not per reference!
 
-We distinguish between @OT and @OB fragments, and show average methylation for R1 and R2 reads separately. This is an example of an enzymatically fully methylated piece of DNA that we use as a control, so methylation is nearly 100% across most reads. However, you can see that the ends of R2 of OB fragments seem to have lost methylation information. This could be corrected with the [`--nOT` and `--nOB` arguments](./cli.md#filter-options) to `rastair call`.
+We distinguish between @OT and @OB fragments, and show average methylation for R1 and R2 reads separately. This is an example of an enzymatically fully methylated piece of DNA that we use as a control, so methylation is nearly 100% across most reads. However, you can see that methylation drops at one end of the fragment: where the fragment had an overhanging 5' end, end-repair creates unmethylated sequence, and that end of the fragment is read at the beginning of R2, on both strands. This could be corrected with the [`--nOT` and `--nOB` arguments](./cli.md#filter-options) to `rastair call`.
 
-To facilitate choosing the right cutoff parameters, we also generate a text file for each processed chromosome that contain the estimated optimal `--nOT` and `--nOB` settings, respectively.
+Methylation is measured from both ends of each read: the left panels count bases from the read's 5' end, the right panels from its own 3' end, so reads of different lengths (trimmed adapters, say) line up at both ends.
+Bases are counted as `rastair call` masks them with `--nOT`/`--nOB`: soft-clipped bases included.
 
-In this example, the script produced this:
+The report suggests the `--nOT` and `--nOB` settings that mask the biased ends, marks them in the plot and writes them to `mbias_cutoffs.txt`.
+They are measured over all reads of the report (or its `--region`).
+For the example above (the `bacteriophage_lambda_CpG` contig of the test data, `--region bacteriophage_lambda_CpG`):
 
 ```bash
-cat bacteriophage_lambda_CpG_cutoffs.txt
-0,0,0,2
-0,0,0,5
+cat test_qc/mbias_cutoffs.txt
+--nOT 0,0,3,0 --nOB 0,0,2,0
 ```
 
-In other words, it suggested we set `--nOT 0,0,0,2` and `--nOB 0,0,0,5`, i.e. remove the last 2 and 5 bases of R2 in OT and OB, respectively.
+In other words, it suggested we remove the first 3 and 2 bases of R2 in OT and OB, respectively: the end-repaired end of the fragment.
+
+#### Without the report
+
+`rastair mbias` makes the same measurement without R, and prints the suggested arguments:
+
+```bash
+rastair mbias -r reference.fa.gz --region bacteriophage_lambda_CpG test.bam
+--nOT 0,0,3,0 --nOB 0,0,2,0
+```
+
+It takes the read filters of `rastair call` (`-f`/`-F`, `-q`/`-Q`, `--unpaired`, `--guess-read-orientation`) and its `--region`; use the same ones as for `call`.
+With `--calls`, a BED file from `rastair call`, @denovo CpGs are counted too.
+`--table` writes the measurements as a tab-separated table: per strand, read (`R1`/`R2`, as in `--nOT`/`--nOB`), end (`5p`/`3p`) and distance from that end, the methylated and unmethylated calls, the methylation level and its 99.9% confidence interval.
+
+Starting from the middle of the read and moving towards an end, the first base whose methylation clearly differs from the middle's is masked, along with every base between it and that end.
+It differs clearly when it lies outside the range of the middle's confidence intervals, more than 0.05 from its mean, and its own confidence interval misses that mean.
 
 ### V-bias
 
