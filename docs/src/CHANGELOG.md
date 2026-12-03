@@ -89,9 +89,11 @@ Running:
 - A crash (panic) in any thread, or an error writing the output, stops the run instead of processing the remaining segments; output files are still closed properly, also when the writer itself crashed.
 - `call` and `per-read` skipped a segment that failed to process and exited successfully, leaving a gap in the output. They still process all other segments, but exit with an error that says how many segments failed.
 - `call`, `per-read` and `bam` no longer accumulate finished segments without limit behind a slow one (deep coverage, a repeat); at most four segments per thread wait to be written.
-- Rastair no longer links htslib: `per-read`, `convert`, `verify`, `ml train` and the calls VCF of `bam` are read with [seqair](https://github.com/Softleif/seqair) 0.11, like the pileups, and the tabix index of a BED output is written with noodles. Outputs are unchanged. Building needs Rust 1.100.1.
+- Rastair no longer links htslib: `per-read`, `convert`, `verify`, `ml train` and the calls VCF of `bam` are read with [seqair](https://github.com/Softleif/seqair) 0.11.1, like the pileups, and the tabix index of a BED output is written with noodles. Outputs are unchanged. Building needs Rust 1.100.1.
 - `per-read` and `bam` need the `.fai` index of the reference, as `call` does; htslib built a missing one on the fly. The error says how to make it.
 - `convert`, `verify` and `ml train` stop on a VCF record that cannot be read, instead of skipping it with a warning.
+- `convert` between VCF and BCF reads, copies and compresses on `--threads` threads in all (2.8M records, BCF to VCF.gz at `-@ 8`: 0.5 s instead of 4.2 s, output identical), and names the record it fails on, such as one whose INFO key the header does not declare, also from stdin.
+- `convert` between VCF and BCF writes a CSI index next to a `.vcf.gz` or `.bcf` output, and writes both under a `.partial` name until it has succeeded, as `call` does.
 - `convert` reads the genotype of a phased `GT` in a VCF older than 4.4 (`0|1`); it wrote the reference allele twice to the BED.
 - `bam -@ N` compresses its output on `N` threads instead of 3, which had capped it: chr12 at 26x takes 5.7 s instead of 6.9 s at `-@ 8`.
 - `bam --compression-level` sets the output's BGZF level, 0–12; it stays 1 by default.

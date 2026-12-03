@@ -105,7 +105,7 @@ impl Drop for PartialOutput {
 }
 
 /// Stdout, pipes and device files like `/dev/null` can't be renamed into.
-fn is_regular_file_target(target: &ClioPath) -> bool {
+pub(crate) fn is_regular_file_target(target: &ClioPath) -> bool {
     if target.is_std() || !target.is_local() {
         return false;
     }
@@ -119,7 +119,7 @@ fn is_regular_file_target(target: &ClioPath) -> bool {
     }
 }
 
-fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+pub(crate) fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
     let mut path = path.as_os_str().to_owned();
     path.push(".");
     path.push(suffix);
