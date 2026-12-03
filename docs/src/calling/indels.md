@@ -18,9 +18,9 @@ See the [CLI reference][cli-indels] for the options.
 
 ## How Indels Are Called
 
-Indel positions at most 20 bases apart are called together, as one cluster: an aligner often spells one event differently in different reads, and one chromosome can carry two events close together.
+Indel positions at most 20 bases apart are called together, as one cluster: an aligner often spells one event differently in different reads, and one allele can carry two events close together.
 A cluster's candidates are its indel alleles with at least `--min-indel-ao` reads and 5% of the position's depth, the best supported first, at most three per cluster and at most two at one position.
-Rastair builds a local haplotype for every combination of candidates one chromosome can carry: the reference, each candidate, and candidates at different positions together (two at the same position, or a deletion over another candidate's position, cannot share a chromosome).
+Rastair builds a local haplotype for every combination of candidates one allele can carry: the reference, each candidate, and candidates at different positions together (two at the same position, or a deletion over another candidate's position, cannot be on the same allele).
 Every read covering the cluster is then aligned to each haplotype by a pair hidden Markov model that knows about TAPS conversion, so a converted base costs no more than it should.
 Gaps are cheaper inside the read's own tandem repeats, where polymerase slippage makes them common.
 Only one read of each read pair is used (the one reaching further), and only reads with a mapping quality of at least the `call` minimum and a known strand.

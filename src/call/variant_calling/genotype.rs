@@ -19,8 +19,8 @@
 //!   only the reference context, where neither alt forms one; once both are
 //!   called, `process::mark_called_cpgs` records each beside the other
 //!   (`PileupMetrics::cpg_side_of`), for methylation calling, when the
-//!   pair-HMM puts the two on one chromosome (`Verdict::has_haplotype`). A
-//!   reference partner whose own called alt sits on every chromosome carrying
+//!   pair-HMM puts the two on the same allele (`Verdict::has_haplotype`). A
+//!   reference partner whose own called alt sits on every allele carrying
 //!   the de-novo alt makes no CpG either.
 //!
 //! Methylation calling reads the genotype (`GenotypeAdjustment`), so a
@@ -422,7 +422,7 @@ mod tests {
 
     /// The SNV shares its cluster with a het deletion, and every read covering
     /// it carries the deletion as well: no read says whether the other
-    /// chromosome carries the SNV, so `(ref, del+SNV)` and `(SNV, del+SNV)`
+    /// allele carries the SNV, so `(ref, del+SNV)` and `(SNV, del+SNV)`
     /// tie, and the het and the homozygote are written at a `GQ` that admits
     /// the tie.
     #[test]

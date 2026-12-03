@@ -120,9 +120,7 @@ const CPGNOVO_DEF: InfoFieldDef<seqair::vcf::Flag> = InfoFieldDef::new(
 );
 const CPGLOST_DEF: InfoFieldDef<seqair::vcf::Flag> = InfoFieldDef::new(
     "CPGlost",
-    Number::Count(0),
-    ValueType::Flag,
-    "Reference CpG not in this sample: the called variants leave no chromosome with both its C and G, so it has no M5mC.",
+    "Reference CpG not in this sample: the called variants leave no allele with both its C and G, so it has no M5mC.",
 );
 
 // ── FORMAT field definitions ────────────────────────────────────────────

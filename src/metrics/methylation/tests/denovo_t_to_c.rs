@@ -47,7 +47,7 @@ fn het_snp_adjustment() {
     assert_denovo(result, 0.6);
 }
 
-/// A `1/2` of the de-novo `C` and an `A` leaves no chromosome with the
+/// A `1/2` of the de-novo `C` and an `A` leaves no allele with the
 /// reference `T`, so every converted read is a methylated `C`: 6 of 10.
 #[test]
 fn compound_het_without_the_reference_is_not_confounded() {

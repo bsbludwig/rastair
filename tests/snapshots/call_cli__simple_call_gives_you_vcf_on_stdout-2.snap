@@ -36,7 +36,7 @@ expression: stdout
 ##INFO=<ID=M5mC_Strands,Number=4,Type=Integer,Description="Number of reads that are evidence for unmodified, modified (the reads M5mC counts), no SNP, SNP. Always reported; 0,0,0,0 where neither CPG nor CPGnovo is set.">
 ##INFO=<ID=CPG,Number=0,Type=Flag,Description="Is this a CpG site?">
 ##INFO=<ID=CPGnovo,Number=0,Type=Flag,Description="De-novo CPG candidate: Could the alt alleles create a new CpG site?">
-##INFO=<ID=CPGlost,Number=0,Type=Flag,Description="Reference CpG not in this sample: the called variants leave no chromosome with both its C and G, so it has no M5mC.">
+##INFO=<ID=CPGlost,Number=0,Type=Flag,Description="Reference CpG not in this sample: the called variants leave no allele with both its C and G, so it has no M5mC.">
 ##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">
 ##FORMAT=<ID=PS,Number=1,Type=Integer,Description="Phase set identifier: the position of the first variant in the phase block, or of its next variant where another block's PS is that position">
 ##FORMAT=<ID=PQ,Number=1,Type=Integer,Description="Phasing quality: Phred-scaled probability that the alleles are ordered incorrectly">

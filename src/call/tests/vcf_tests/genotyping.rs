@@ -259,7 +259,7 @@ fn test_compound_het_with_slightly_unbalanced_alts() -> Result<()> {
 #[test]
 fn test_two_alts_passing_but_one_dominant() -> Result<()> {
     // Both alts are called, so the pair carries both: one reference read
-    // among seven is the engine's artefact, not a chromosome.
+    // among seven is the engine's artefact, not an allele.
     let (segment, pileups) = pileups!(
         [ A ] Ref,
         [ T ] OT,

@@ -851,7 +851,7 @@ fn a_cpg_without_beta_stays_a_cpg_downstream() -> Result<()> {
     Ok(())
 }
 
-/// β is 0 both at an unmethylated CpG and at one both chromosomes lose, so
+/// β is 0 both at an unmethylated CpG and at one both alleles lose, so
 /// `bam` must not take a β of 0 for an SNP: the CpG at 300 has no methylated
 /// read at all and every read there gets `z`. At 900 one methylated read among
 /// 210 rounds β to `0.00`; that read keeps its MM/ML entry.

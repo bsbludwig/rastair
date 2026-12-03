@@ -480,7 +480,7 @@ fn encode_info(
         i.cpgnovo.encode(enc)?;
     }
     if c.cpglost && pileup.lost_reference_cpg() {
-        i.cpglost.encode(enc);
+        i.cpglost.encode(enc)?;
     }
     Ok(())
 }

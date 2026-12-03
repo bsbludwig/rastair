@@ -57,7 +57,7 @@ fn test_denovo_cpg_methylated() -> Result<()> {
     Ok(())
 }
 
-/// `CCG` with a het `C>G` at the first two positions, both on one chromosome
+/// `CCG` with a het `C>G` at the first two positions, both on the same allele
 /// (`GGG` beside the reference `CCG`). The second `G` has the first one's `G`
 /// before it, not the reference `C`, so it makes no de-novo CpG; the
 /// reference CpG of the last two positions stays.
@@ -103,7 +103,7 @@ fn test_adjacent_denovo_cpgs_dual_role_middle_position2() -> Result<()> {
         (C G) PASS M5mC=None GT="0/1", // Position 1: C with de-novo CpG G, and no methylation evidence
         (C G) PASS M5mC=0.0 GT="1/1", // Position 2: G/G, the de-novo CpG with position 1's C only: its own C is gone
         (C T) FAIL,
-        (C G) PASS M5mC=None GT="1/1", // Position 3: a G after position 2's G on both chromosomes, no CpG
+        (C G) PASS M5mC=None GT="1/1", // Position 3: a G after position 2's G on both alleles, no CpG
         (C A) FAIL,
     ];
 
@@ -244,7 +244,7 @@ fn test_accepted_denovo_candidate_reports_methylation() -> Result<()> {
     Ok(())
 }
 
-/// `TA>CG` on both chromosomes: two variants that form a CpG together, as at chr12:20,868,616
+/// `TA>CG` on both alleles: two variants that form a CpG together, as at chr12:20,868,616
 /// in NA12878. The reference context alone sees no CpG, so unless the pair is recognised the
 /// methylated `C` (read `T` on OT) and `G` (read `A` on OB) count as reference reads and make
 /// both sites `0/1`.
@@ -278,7 +278,7 @@ fn two_variants_forming_a_cpg_are_a_denovo_cpg() -> Result<()> {
     Ok(())
 }
 
-/// The `C` on one chromosome and the `G` on the other (`CA` / `TG`) make no
+/// The `C` on one allele and the `G` on the other (`CA` / `TG`) make no
 /// CpG: the pair-HMM's reads put them in trans.
 #[test]
 fn two_variants_in_trans_make_no_cpg() -> Result<()> {
@@ -315,10 +315,10 @@ fn two_variants_in_trans_make_no_cpg() -> Result<()> {
     Ok(())
 }
 
-/// A `T>C` before a reference `G` whose `G>A` sits on the same chromosome
-/// (`CA` / `TG`) makes no CpG: the `C`'s chromosome lost its `G`.
+/// A `T>C` before a reference `G` whose `G>A` sits on the same allele
+/// (`CA` / `TG`) makes no CpG: the `C`'s allele lost its `G`.
 #[test]
-fn a_cpg_partner_replaced_on_the_same_chromosome_makes_no_cpg() -> Result<()> {
+fn a_cpg_partner_replaced_on_the_same_allele_makes_no_cpg() -> Result<()> {
     let (segment, pileups) = pileups!(
         [ T G ] Ref,
         [ C A ] OT,
@@ -352,9 +352,9 @@ fn a_cpg_partner_replaced_on_the_same_chromosome_makes_no_cpg() -> Result<()> {
     Ok(())
 }
 
-/// `TA>CG` on one chromosome, half methylated, beside the reference `TA`.
-/// The reference chromosome's `T` reads have `A` beside them, so β never
-/// counts them and no het correction applies: β is the CpG chromosome's.
+/// `TA>CG` on one allele, half methylated, beside the reference `TA`.
+/// The reference allele's `T` reads have `A` beside them, so β never
+/// counts them and no het correction applies: β is the CpG allele's.
 #[test]
 fn a_cis_het_pair_cpg_is_not_corrected_for_the_reference_t() -> Result<()> {
     let (segment, pileups) = pileups!(
@@ -393,7 +393,7 @@ fn a_cis_het_pair_cpg_is_not_corrected_for_the_reference_t() -> Result<()> {
     Ok(())
 }
 
-/// A homozygous `C>T` at a reference CpG leaves no chromosome with the CpG:
+/// A homozygous `C>T` at a reference CpG leaves no allele with the CpG:
 /// both positions keep their record, neither has a β.
 #[test]
 fn a_homozygous_snp_at_a_reference_cpg_leaves_no_cpg() -> Result<()> {

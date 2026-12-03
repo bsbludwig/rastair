@@ -52,7 +52,7 @@ enum GenotypeScenario {
     HetConfounded,
     /// Het with a non-confounding base — should behave identically to None.
     HetNonConfounding,
-    /// `HomAlt`: at an Original CpG no chromosome keeps it, so no β.
+    /// `HomAlt`: at an Original CpG no allele keeps it, so no β.
     HomAlt,
 }
 
@@ -361,7 +361,7 @@ fn scenarios(tc: &TestCase, evidence: bool) -> MethylationScenario {
     if origin == CpgOrigin::Original && (mod_reads >= 1 || unmod_reads >= 1) {
         genotypes.push(GenotypeScenario::HomAlt);
     }
-    // DeNovo + HomAlt: both chromosomes carry the variant → normal beta.
+    // DeNovo + HomAlt: both alleles carry the variant → normal beta.
     // This is a distinct code path worth testing.
     if origin == CpgOrigin::DeNovo {
         genotypes.push(GenotypeScenario::HomAlt);
@@ -426,7 +426,7 @@ fn beta_always_valid_probability(tc: TestCase) {
 #[hegel::test]
 fn written_counts_are_the_reads_of_beta(tc: TestCase) {
     let scenario = tc.draw(scenarios(true));
-    // A `1/1` leaves an Original CpG on no chromosome, so it has no counts.
+    // A `1/1` leaves an Original CpG on no allele, so it has no counts.
     tc.assume(
         !(scenario.genotype == GenotypeScenario::HomAlt && scenario.origin == CpgOrigin::Original),
     );
@@ -507,7 +507,7 @@ fn het_confounded_reduces_beta(tc: TestCase) {
     }
 }
 
-/// `HomAlt` on an original CpG leaves no chromosome with it: no β, whatever
+/// `HomAlt` on an original CpG leaves no allele with it: no β, whatever
 /// the reads show.
 #[hegel::test(test_cases = crate::pinned::cases(2048))]
 fn hom_alt_original_has_no_cpg(tc: TestCase) {
@@ -528,7 +528,7 @@ fn hom_alt_original_has_no_cpg(tc: TestCase) {
     assert!(result.is_empty(), "HomAlt Original has no CpG, got {result:?} for {scenario:?}");
 }
 
-/// `HomAlt` on a `DeNovo` CpG should give normal beta (both chromosomes
+/// `HomAlt` on a `DeNovo` CpG should give normal beta (both alleles
 /// carry the variant → CpG exists on both → no adjustment).
 #[hegel::test(test_cases = crate::pinned::cases(2048))]
 fn hom_alt_denovo_is_normal_beta(tc: TestCase) {
@@ -600,7 +600,7 @@ fn monotonic_in_mod_reads(tc: TestCase) {
 #[hegel::test(test_cases = crate::pinned::cases(2048))]
 fn counts_match_reads(tc: TestCase) {
     let scenario = tc.draw(scenarios(true));
-    // A `1/1` leaves an Original CpG on no chromosome, so it has no counts.
+    // A `1/1` leaves an Original CpG on no allele, so it has no counts.
     tc.assume(
         !(scenario.genotype == GenotypeScenario::HomAlt && scenario.origin == CpgOrigin::Original),
     );
@@ -981,7 +981,7 @@ fn both_sides_independent() {
 //
 // These test adjusted_beta against values derived from first principles:
 // - In TAPS, methylated C reads as T, unmethylated C reads as C
-// - At a het C/T site, ~half of T reads come from the SNP chromosome
+// - At a het C/T site, ~half of T reads come from the SNP allele
 
 #[test]
 fn formula_no_adjustment_basic_ratios() {

@@ -331,7 +331,7 @@ fn switch_qualities(
         .collect()
 }
 
-/// Evidence that two sites' [`SiteAllele::First`] alleles share a chromosome.
+/// Evidence that two sites' [`SiteAllele::First`] alleles are in phase.
 #[derive(Debug, Clone, Copy)]
 struct Edge {
     a: SiteIndex,

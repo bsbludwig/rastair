@@ -37,7 +37,7 @@ use std::cmp::Reverse;
 
 /// Columns closer than this are one cluster: their alleles are often the
 /// aligner's different spellings of one tract event, or two events one
-/// chromosome carries, and either needs them scored together. 6, 12 and 20 bp
+/// allele carries, and either needs them scored together. 6, 12 and 20 bp
 /// are alike on chr12 at both depths, 20 a shade better at 73x.
 const CLUSTER_GAP: u32 = 20;
 

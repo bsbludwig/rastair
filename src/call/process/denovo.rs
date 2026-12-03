@@ -20,13 +20,13 @@ use tracing::instrument;
 /// A called `C` alt before a reference `G`, or a called `G` alt after a reference `C`, makes that
 /// reference base the partner of a de-novo CpG ([`PileupMetrics::denovo_partner`]). So does a
 /// called insertion ending in `C` before a reference `G`, or one starting with `G` after its
-/// reference `C` anchor: the base beside it on the called chromosome decides. A called `C` alt
+/// reference `C` anchor: the base beside it on the called allele decides. A called `C` alt
 /// before a called `G` alt forms a CpG of two variants (`TA>CG`), which the reference context
 /// cannot see: both alts form it ([`PileupMetrics::cpg_side_of`]), so that genotyping and
 /// methylation weigh their reads as at any de-novo CpG. Every CpG, the reference's too, needs its
-/// `C` and `G` on one chromosome ([`Verdict::has_haplotype`]): not two alts the pair-HMM puts
-/// apart, an alt and a reference partner whose own called alt sits on every chromosome carrying
-/// the alt, or a reference CpG whose called alts leave no chromosome with both bases. A side whose methylated-read base no chromosome reads beside the
+/// `C` and `G` on the same allele ([`Verdict::has_haplotype`]): not two alts the pair-HMM puts
+/// apart, an alt and a reference partner whose own called alt sits on every allele carrying
+/// the alt, or a reference CpG whose called alts leave no allele with both bases. A side whose methylated-read base no allele reads beside the
 /// partner is [`PileupMetrics::unconfounded`].
 ///
 /// Recomputed from the calls, so a test's re-run of the calls can clear it.
@@ -50,10 +50,10 @@ pub fn mark_called_cpgs(
         });
         ends.filter_map(CpgSide::of_base).collect::<EnumSet<CpgSide>>()
     };
-    // A CpG's C and G are on one chromosome or make none: two called alts, an alt and a reference
+    // A CpG's C and G are on the same allele or make none: two called alts, an alt and a reference
     // partner, or the reference's own two bases where called alts replace them.
-    let split_before = before.is_some_and(|c| !on_one_chromosome(c, current));
-    let split_after = after.is_some_and(|g| !on_one_chromosome(current, g));
+    let split_before = before.is_some_and(|c| !on_one_allele(c, current));
+    let split_after = after.is_some_and(|g| !on_one_allele(current, g));
     let mut before_alts = called_sides(before);
     let mut after_alts = called_sides(after);
     current.lost_to_called_alts = EnumSet::empty();
@@ -69,28 +69,28 @@ pub fn mark_called_cpgs(
     let after_sides = after_alts | inserted(Some(current), <[Base]>::first);
     current.beside_called_alts = CpgSide::beside(before_sides, after_sides);
     current.unconfounded = EnumSet::empty();
-    if after.is_some_and(|g| !one_chromosome_reads(current, CpgSide::C.mod_base(), g, Base::G)) {
+    if after.is_some_and(|g| !one_allele_reads(current, CpgSide::C.mod_base(), g, Base::G)) {
         current.unconfounded.insert(CpgSide::C);
     }
-    if before.is_some_and(|c| !one_chromosome_reads(c, Base::C, current, CpgSide::G.mod_base())) {
+    if before.is_some_and(|c| !one_allele_reads(c, Base::C, current, CpgSide::G.mod_base())) {
         current.unconfounded.insert(CpgSide::G);
     }
 }
 
-/// Whether one chromosome reads `C` at `c` and `G` at the next column `g`.
-fn on_one_chromosome(c: &PileupMetrics, g: &PileupMetrics) -> bool {
-    one_chromosome_reads(c, Base::C, g, Base::G)
+/// Whether one allele reads `C` at `c` and `G` at the next column `g`.
+fn on_one_allele(c: &PileupMetrics, g: &PileupMetrics) -> bool {
+    one_allele_reads(c, Base::C, g, Base::G)
 }
 
-/// Whether one chromosome reads `first_base` at `first` and `next_base` at the next column `next`.
-/// A column without a called alt reads its reference on every chromosome; otherwise the pair-HMM
+/// Whether one allele reads `first_base` at `first` and `next_base` at the next column `next`.
+/// A column without a called alt reads its reference on every allele; otherwise the pair-HMM
 /// decides, in a cluster of either column holding both columns' called alts: by the event of an
 /// alt, by none of the column's events for the reference base, the two columns' events present
 /// where their alts are called and the cluster's others where the pair-HMM calls them. Without
-/// such a cluster the calls decide ([`from_calls`]), and one chromosome does when they cannot.
-// shortcut: two hets in no common phase block are taken to be on one chromosome; score the pair
+/// such a cluster the calls decide ([`from_calls`]), and one allele does when they cannot.
+// shortcut: two hets in no common phase block are taken to be on the same allele; score the pair
 // in a cluster of its own if such pairs turn out to matter.
-fn one_chromosome_reads(
+fn one_allele_reads(
     first: &PileupMetrics,
     first_base: Base,
     next: &PileupMetrics,
@@ -146,7 +146,7 @@ fn one_chromosome_reads(
         .unwrap_or(true)
 }
 
-/// [`one_chromosome_reads`] from the two columns' genotypes, where one is homozygous, and from their
+/// [`one_allele_reads`] from the two columns' genotypes, where one is homozygous, and from their
 /// phase where both are hets in one phase block; `None` otherwise.
 fn from_calls(
     first: &PileupMetrics,
@@ -154,8 +154,8 @@ fn from_calls(
     next: &PileupMetrics,
     next_base: Base,
 ) -> Option<bool> {
-    let (a, a_set) = chromosomes(first)?;
-    let (b, b_set) = chromosomes(next)?;
+    let (a, a_set) = allele_bases(first)?;
+    let (b, b_set) = allele_bases(next)?;
     if a[0] == a[1] || b[0] == b[1] {
         return Some(a.contains(&first_base) && b.contains(&next_base));
     }
@@ -165,10 +165,10 @@ fn from_calls(
     Some(a.iter().zip(&b).any(|(&x, &y)| x == first_base && y == next_base))
 }
 
-/// The bases `column`'s two chromosomes carry by its calls, in haplotype order for a het in a
+/// The bases `column`'s two alleles carry by its calls, in haplotype order for a het in a
 /// phase block (with the block), the reference on both without a called alt; `None` without a
 /// genotype for its called alts.
-fn chromosomes(column: &PileupMetrics) -> Option<([Base; 2], Option<PhaseSet>)> {
+fn allele_bases(column: &PileupMetrics) -> Option<([Base; 2], Option<PhaseSet>)> {
     if !column.alts.iter().any(Alt::called) {
         return Some(([column.reference_base; 2], None));
     }
@@ -240,7 +240,7 @@ mod tests {
     }
 
     /// A `G` inserted between a reference CpG's `C` and `G` leaves the `C` a
-    /// CpG's on both chromosomes, no de-novo one.
+    /// CpG's on both alleles, no de-novo one.
     #[test]
     fn an_insertion_inside_a_reference_cpg_makes_no_denovo_one() {
         let mut c = anchor(1040, C, &[G], [0, 1]);
@@ -261,7 +261,7 @@ mod tests {
     }
 
     /// A called SNV column with no pair-HMM scores, so only its calls can say
-    /// what its chromosomes read: `phase` is the alt's haplotype in block 1001.
+    /// what its alleles read: `phase` is the alt's haplotype in block 1001.
     fn called(pos: u32, reference: Base, alt: Base, hom: bool, phase: Option<u8>) -> PileupMetrics {
         let one = std::num::NonZeroU8::MIN;
         let genotype = if hom { GenotypeTag::HomAlt(one) } else { GenotypeTag::RefHet(one) };
@@ -275,18 +275,18 @@ mod tests {
 
     #[test]
     fn a_homozygous_neighbour_decides_without_a_cluster() {
-        // `1/1 T` over a reference `C`: no chromosome reads the `C`.
+        // `1/1 T` over a reference `C`: no allele reads the `C`.
         let lost = called(1000, C, T, true, None);
-        assert!(!one_chromosome_reads(&lost, C, &called(1001, A, G, false, None), G));
-        // `1/1 C` beside a het `G`: the `G`'s chromosome has the `C` too.
+        assert!(!one_allele_reads(&lost, C, &called(1001, A, G, false, None), G));
+        // `1/1 C` beside a het `G`: the `G`'s allele has the `C` too.
         let both = called(1000, T, C, true, None);
-        assert!(one_chromosome_reads(&both, C, &called(1001, A, G, false, None), G));
+        assert!(one_allele_reads(&both, C, &called(1001, A, G, false, None), G));
     }
 
     #[test]
     fn two_hets_in_one_phase_block_decide_by_their_phase() {
         let c = called(1000, T, C, false, Some(1));
-        assert!(one_chromosome_reads(&c, C, &called(1001, A, G, false, Some(1)), G));
-        assert!(!one_chromosome_reads(&c, C, &called(1001, A, G, false, Some(2)), G));
+        assert!(one_allele_reads(&c, C, &called(1001, A, G, false, Some(1)), G));
+        assert!(!one_allele_reads(&c, C, &called(1001, A, G, false, Some(2)), G));
     }
 }

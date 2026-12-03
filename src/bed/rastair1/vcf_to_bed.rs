@@ -129,7 +129,7 @@ impl Rastair1BedFormat {
         }
         let genotype_confidence = super::format::gq_column(genotype_confidence);
 
-        // `M5mC` is the call's β: 0 where both chromosomes lose the CpG, the
+        // `M5mC` is the call's β: 0 where both alleles lose the CpG, the
         // remaining allele's at a heterozygous SNV, missing where no read shows it.
         let beta = beta
             .map(|beta| Probability::new(beta).wrap_err("Beta value out of range").this_is_a_bug())

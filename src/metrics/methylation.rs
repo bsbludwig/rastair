@@ -1,13 +1,13 @@
 //! Methylation β per CpG a position takes part in.
 //!
 //! A position's CpG on a side is the reference's (`Original`) when the
-//! reference base takes that side and a chromosome keeps it, else a called
-//! alt's (`DeNovo`); a CpG whose C and G no chromosome has together is none
+//! reference base takes that side and an allele keeps it, else a called
+//! alt's (`DeNovo`); a CpG whose C and G no allele has together is none
 //! (`process::mark_called_cpgs`). β counts the reads on the strand that
 //! converts the side whose neighbour in the read is the CpG partner
 //! (`read_counts`); `M5mC_Strands` and the BED `unmod` and `mod` columns count
 //! the same reads. A het genotype one of whose alleles is the methylated
-//! read's base, on a chromosome with the partner beside it
+//! read's base, on the same allele as the partner beside it
 //! (`PileupMetrics::unconfounded`), adjusts β. The VCF writes one slot per
 //! CpG, `Original` first, and a CpG no read shows has no β ([`written`]); a
 //! reference CpG's position keeps its slot, empty, when it is none.
@@ -67,7 +67,7 @@ fn compute_beta(record: &PileupMetrics, side: CpgSide) -> Result<Option<(CpgOrig
 /// one per CpG [`origins`], Original first, so a value's slot says which CpG
 /// it measures; `None` for a CpG no read shows, which has no β. A reference
 /// CpG's position keeps its Original slot, empty, where called variants leave
-/// no chromosome with the CpG.
+/// no allele with the CpG.
 pub fn written(record: &PileupMetrics) -> SmallVec<(CpgOrigin, Option<CpgBeta>), 2> {
     let methylated = &record.pos_metrics.methylated;
     let mut origins = origins(record);
@@ -105,7 +105,7 @@ pub fn evidence(record: &PileupMetrics) -> Option<(CpgSide, CpgOrigin)> {
 /// this position doesn't have a CpG allele on that side.
 fn cpg_origin(record: &PileupMetrics, side: CpgSide) -> Option<CpgOrigin> {
     // The reference base takes this side, in a reference CpG or beside a
-    // called alt that makes one, where a chromosome keeps it (not under a
+    // called alt that makes one, where an allele keeps it (not under a
     // `1/1`, or a `1/2` of two alts); else a called alt does.
     let keeps_reference = record
         .pos_metrics
@@ -157,8 +157,8 @@ fn genotype_adjustment(record: &PileupMetrics, side: CpgSide) -> GenotypeAdjustm
     };
 
     // A het one of whose alleles is the base a methylated read shows: the
-    // reference (`T` under a de-novo `C`) only where a chromosome carries it,
-    // and only where that chromosome has the partner beside it, as β counts
+    // reference (`T` under a de-novo `C`) only where an allele carries it,
+    // and only where that allele has the partner beside it, as β counts
     // only the reads that do.
     if gt.genotype.is_heterozygous()
         && !record.unconfounded.contains(side)
