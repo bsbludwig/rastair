@@ -11,6 +11,25 @@ pub fn gq_column(gq: Option<Phred>) -> Phred {
     gq.unwrap_or_else(|| Phred::from_phred(0_u8))
 }
 
+/// The `beta_est` column.
+pub fn beta_column(beta: Probability) -> SmolStr {
+    format_smolstr!("{beta:.2}")
+}
+
+/// What a BED row says about the CpG at its position: the columns `bam`,
+/// `per-read` and `mbias` read back ([`crate::bed::reader::RastairCall`]),
+/// from a BED line or from the VCF record `convert` makes it of.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CpgRow {
+    /// The strand β is read on; `None` where no allele has a CpG here.
+    pub strand: Option<Strand>,
+    /// A CpG a called alt makes, with no reference CpG at the position.
+    pub de_novo: bool,
+    pub genotype: GenotypeString,
+    /// `None` where no read shows the CpG.
+    pub beta: Option<Probability>,
+}
+
 #[derive(Debug, Clone)]
 pub struct Rastair1BedFormat {
     pub contig: SmolStr,
@@ -53,7 +72,7 @@ impl BedRecord for Rastair1BedFormat {
         let end = start + 1;
         let name = ".";
         let strand = strand.as_ref().map_or(".", Strand::as_symbol);
-        let beta = beta.map_or_else(SmolStr::default, |beta| format_smolstr!("{beta:.2}"));
+        let beta = beta.map_or_else(SmolStr::default, beta_column);
 
         write!(
             f,

@@ -4,18 +4,15 @@
 //! `PS`): the BED has one row per CpG and no row for a variant elsewhere, so
 //! reads get haplotype tags ([`super::haplotag`]) from a VCF alone.
 //!
-//! A VCF record is classified from its `CPG` and `CPGnovo` flags
-//! ([`cpg_call`]), not through the BED row `convert` makes of it. A BED row
-//! describes one CpG per position, by the strand its β is read on, and a
-//! position can take part in two: where a homozygous alt removes a reference
-//! CpG and makes a de-novo one in its place (`CGG` to `CCG`), the row may
-//! describe the lost one, and reads as an SNP. The flags keep the de-novo
-//! CpG, so at such positions a VCF marks reads a BED leaves unmarked; the
-//! calls are the same everywhere else.
+//! A VCF record's call is that of the BED row `convert` makes of it
+//! ([`CpgRow::from_vcf`]), so a VCF and its BED give the same calls.
 
 use super::haplotag::{INDEL_FLANK, PhasedSite};
 use crate::{
-    bed::reader::{RastairBedReader, RastairCall},
+    bed::{
+        rastair1::{CpgRow, VcfKeys as BedRowKeys, VcfRecord},
+        reader::{RastairBedReader, RastairCall},
+    },
     io::{formats::FromFileExtension as _, vcf_writer::VcfFormat},
     sequence::Region,
     utils::{
@@ -29,10 +26,9 @@ use color_eyre::{
 };
 use rustc_hash::FxHashMap;
 use seqair::vcf::{
-    Allele, FilterStatus, FormatFloatOpts, FormatGt, FormatInt, Info, InfoFlag, Locus, Match,
-    OnlySample, Reader, Site, VcfFile, VcfReadError,
+    Allele, FormatGt, FormatInt, Keys, Match, OnlySample, Reader, Site, VcfFile, VcfReadError,
 };
-use seqair_types::{Base, Pos0};
+use seqair_types::Pos0;
 use std::path::Path;
 use tracing::debug;
 
@@ -92,9 +88,14 @@ impl CallsReader {
                             )
                         });
                 }
-                let keys = VcfKeys::of(&file).wrap_err_with(|| {
-                    format!("Failed to read the header of `{}`", path.display())
-                })?;
+                let keys = file
+                    .reader::<VcfRecord>()
+                    .open()
+                    .map_err(color_eyre::Report::from)
+                    .and_then(|reader| VcfKeys::of(&reader.keys()))
+                    .wrap_err_with(|| {
+                        format!("Failed to read the header of `{}`", path.display())
+                    })?;
                 let fasta = open_fasta(fasta)?;
                 Ok(Self::Vcf(Box::new(VcfCalls { file, keys, reader: None, fasta })))
             }
@@ -124,27 +125,20 @@ impl CallsReader {
     }
 }
 
-/// What `bam` reads of a VCF record: where it is, its alleles and FILTER,
-/// its INFO flags, and its one sample.
-type VcfRecord = (Locus, Site, Info, OnlySample);
-
 /// The fields `bam` reads, where the header declares them.
 struct VcfKeys {
-    cpg: Option<InfoFlag>,
-    cpg_novo: Option<InfoFlag>,
+    /// Those of the BED row `convert` makes of a record, which is its call.
+    row: BedRowKeys,
     genotype: Option<FormatGt>,
     phase_set: Option<FormatInt>,
-    beta: Option<FormatFloatOpts>,
 }
 
 impl VcfKeys {
-    fn of(file: &VcfFile) -> Result<Self> {
+    fn of(keys: &Keys<'_>) -> Result<Self> {
         Ok(Self {
-            cpg: file.info_key_opt("CPG")?,
-            cpg_novo: file.info_key_opt("CPGnovo")?,
-            genotype: file.format_key_opt("GT")?,
-            phase_set: file.format_key_opt("PS")?,
-            beta: file.format_key_opt("M5mC")?,
+            row: BedRowKeys::of(keys)?,
+            genotype: keys.format_key_opt("GT")?,
+            phase_set: keys.format_key_opt("PS")?,
         })
     }
 }
@@ -195,18 +189,17 @@ impl VcfCalls {
         }
         let reader = self.reader.as_mut().ok_or_eyre("no VCF reader").this_is_a_bug()?;
 
-        while let Some((locus, site, info, sample)) =
-            reader.next_record().wrap_err("Failed to read record from VCF")?
-        {
+        while let Some(record) = reader.next_record().wrap_err("Failed to read record from VCF")? {
+            let (locus, site, _, sample) = record;
             let Some(pos) = locus.start().pos0().map(Pos0::as_u32) else { continue };
 
-            // A position's first record with a CpG flag is its call; under
+            // A position's first record with a BED row is its call; under
             // `--all` rejected alts follow it.
             if !calls.by_pos.contains_key(&pos)
-                && let Some(call) = cpg_call(&self.keys, site, info, sample)
+                && let Some(row) = CpgRow::from_vcf(&self.keys.row, record)
                     .wrap_err_with(|| format!("Failed to read the CpG call at {locus}"))?
             {
-                calls.by_pos.insert(pos, call);
+                calls.by_pos.insert(pos, RastairCall::new(&row));
             }
 
             let fasta = &mut self.fasta;
@@ -269,66 +262,17 @@ fn phased_site(
     PhasedSite::new(pos, set, site.alleles().reference(), [first, second], reference_after)
 }
 
-/// The CpG call a VCF record makes, if it is flagged as one.
-///
-/// A de-novo CpG counts where its alt passed. A reference CpG neither
-/// allele keeps (the genotype has no reference allele) is an
-/// SNP, unless the alt that replaces it makes a de-novo CpG there.
-fn cpg_call(
-    keys: &VcfKeys,
-    site: &Site,
-    info: &Info,
-    sample: &OnlySample,
-) -> Result<Option<RastairCall>> {
-    let flag = |key: &Option<InfoFlag>| -> Result<bool> {
-        Ok(match key {
-            Some(key) => info.get(key)?,
-            None => false,
-        })
-    };
-    let in_cpg = flag(&keys.cpg)?;
-    let de_novo = flag(&keys.cpg_novo)? && matches!(site.filters().status(), FilterStatus::Pass);
-    if !(in_cpg || de_novo) {
-        return Ok(None);
-    }
-
-    let base_of = |index: u16| match bases_of(site, index) {
-        Some(&[base]) => Some(Base::from(base)),
-        _ => None,
-    };
-    let Some(reference) = base_of(0) else { return Ok(None) };
-    // Without a genotype (`./.`) nothing says the CpG is lost.
-    let [from, to] = diploid(keys, sample)?
-        .and_then(|([first, second], _)| Some([base_of(first)?, base_of(second)?]))
-        .unwrap_or([reference; 2]);
-
-    let methylated = match &keys.beta {
-        Some(key) => {
-            sample.get(key)?.and_then(|betas| betas.flatten().next()).map(|beta| beta > 0.5)
-        }
-        None => None,
-    };
-
-    Ok(Some(if de_novo && !in_cpg {
-        RastairCall::DeNovoCpg { base: from, methylated }
-    } else if !de_novo && ![from, to].contains(&reference) {
-        RastairCall::Snp { from, to }
-    } else {
-        RastairCall::Cpg { base: from, methylated }
-    }))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::bam::haplotag::SiteAlleles;
-    use Base::{A, C, G};
+    use seqair_types::Base::{self, A, C, G};
 
     /// What `read` makes of each VCF data line (columns separated by
     /// spaces), with the record's 0-based position.
     fn read_lines<T>(
         lines: &[&str],
-        mut read: impl FnMut(&VcfKeys, u32, &Site, &Info, &OnlySample) -> Result<T>,
+        mut read: impl FnMut(&VcfKeys, u32, &VcfRecord) -> Result<T>,
     ) -> Result<Vec<T>> {
         let mut vcf = String::from(
             "##fileformat=VCFv4.2\n\
@@ -336,6 +280,11 @@ mod tests {
              ##FILTER=<ID=low_ml_score,Description=\"Rejected\">\n\
              ##INFO=<ID=CPG,Number=0,Type=Flag,Description=\"Reference CpG\">\n\
              ##INFO=<ID=CPGnovo,Number=0,Type=Flag,Description=\"De-novo CpG\">\n\
+             ##INFO=<ID=CPGlost,Number=0,Type=Flag,Description=\"Lost CpG\">\n\
+             ##INFO=<ID=DP,Number=1,Type=Integer,Description=\"Depth\">\n\
+             ##INFO=<ID=M5mC_Strands,Number=4,Type=Integer,Description=\"Strand counts\">\n\
+             ##FORMAT=<ID=DPM5mC,Number=.,Type=Integer,Description=\"CpG depth\">\n\
+             ##FORMAT=<ID=ADM5mC,Number=.,Type=Integer,Description=\"CpG modified\">\n\
              ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n\
              ##FORMAT=<ID=PS,Number=1,Type=Integer,Description=\"Phase set\">\n\
              ##FORMAT=<ID=M5mC,Number=.,Type=Float,Description=\"Beta\">\n\
@@ -346,12 +295,12 @@ mod tests {
             vcf.push('\n');
         }
         let file = VcfFile::from_bytes(vcf.into_bytes(), None)?;
-        let keys = VcfKeys::of(&file)?;
         let mut reader = file.reader::<VcfRecord>().open()?;
+        let keys = VcfKeys::of(&reader.keys())?;
         let mut read_records = Vec::new();
-        while let Some((locus, site, info, sample)) = reader.next_record()? {
-            let pos = locus.start().pos0().ok_or_eyre("a record before base 1")?.as_u32();
-            read_records.push(read(&keys, pos, site, info, sample)?);
+        while let Some(record) = reader.next_record()? {
+            let pos = record.0.start().pos0().ok_or_eyre("a record before base 1")?.as_u32();
+            read_records.push(read(&keys, pos, record)?);
         }
         Ok(read_records)
     }
@@ -376,7 +325,9 @@ mod tests {
                 // An indel record at a CpG's position is not the CpG's record.
                 "chr1 90 . CG C . PASS . GT 0/1",
             ],
-            |keys, _, site, info, sample| cpg_call(keys, site, info, sample),
+            |keys, _, record| {
+                Ok(CpgRow::from_vcf(&keys.row, record)?.map(|row| RastairCall::new(&row)))
+            },
         )?;
         // By `Debug`: the fields are there for completeness, and nothing
         // reads them.
@@ -398,10 +349,69 @@ mod tests {
         Ok(())
     }
 
+    /// `bam` reads a VCF record as the BED row `convert` makes of it: for any
+    /// record, the call from the VCF is the call from that row's line.
+    #[hegel::test]
+    fn a_vcf_and_its_bed_give_the_same_call(tc: hegel::TestCase) {
+        use crate::bed::{
+            BedRecord as _,
+            rastair1::{BedCounts, BedRecordsFilterParams, Rastair1BedFormat},
+            reader::SimpleRastairBedRecord,
+        };
+        use hegel::generators as gs;
+
+        let bases = ["A", "C", "G", "T"];
+        let reference = tc.draw(gs::sampled_from(bases.as_slice()));
+        let alts: Vec<&str> = bases.iter().copied().filter(|base| *base != reference).collect();
+        let alt = tc.draw(gs::sampled_from(alts.as_slice()));
+        let flags = [("CPG", tc.draw(gs::booleans())), ("CPGnovo", tc.draw(gs::booleans()))];
+        let lost = tc.draw(gs::booleans());
+        let flags: Vec<&str> = flags
+            .into_iter()
+            .chain([("CPGlost", lost)])
+            .filter_map(|(flag, set)| set.then_some(flag))
+            .collect();
+        let filter = tc.draw(gs::sampled_from(["PASS", "low_ml_score"].as_slice()));
+        let genotype = tc.draw(gs::sampled_from(["0/0", "0/1", "1/1", "./."].as_slice()));
+        let slots = tc.draw(gs::integers::<usize>().min_value(1).max_value(2));
+        let betas: Vec<String> = (0..slots)
+            .map(|_| match tc.draw(gs::optional(gs::integers::<u16>().max_value(1000))) {
+                Some(thousandths) => format!("{}", f32::from(thousandths) / 1000.),
+                None => ".".into(),
+            })
+            .collect();
+        let reads = tc.draw(gs::integers::<u32>().min_value(1).max_value(50));
+        let counts = vec![reads.to_string(); slots].join(",");
+        let info = if flags.is_empty() { String::from(".") } else { flags.join(";") };
+        let line = format!(
+            "chr1 10 . {reference} {alt} . {filter} {info};DP={reads};M5mC_Strands=0,{reads},0,0 \
+             GT:M5mC:DPM5mC:ADM5mC {genotype}:{}:{counts}:{counts}",
+            betas.join(",")
+        );
+
+        let calls = read_lines(&[&line], |keys, _, record| {
+            let from_vcf = CpgRow::from_vcf(&keys.row, record)?.map(|row| RastairCall::new(&row));
+            let params = BedRecordsFilterParams { include_empty: true };
+            let from_bed = Rastair1BedFormat::from_vcf(&keys.row, record, &params, BedCounts::Raw)?
+                .map(|bed| -> Result<RastairCall> {
+                    let mut text = Vec::new();
+                    bed.write(&mut text)?;
+                    let text = String::from_utf8(text)?;
+                    Ok(SimpleRastairBedRecord::from_bed_line(text.trim_end())?.call)
+                })
+                .transpose()?;
+            Ok((from_vcf, from_bed))
+        })
+        .expect("a valid record");
+        for (from_vcf, from_bed) in calls {
+            assert_eq!(from_vcf, from_bed, "{line}");
+        }
+    }
+
     /// The phased sites of VCF data lines, where the reference from any
     /// position on is `flank`.
     fn sites_of(lines: &[&str], flank: &[u8]) -> Result<Vec<Option<PhasedSite>>> {
-        read_lines(lines, |keys, pos, site, _, sample| {
+        read_lines(lines, |keys, pos, (_, site, _, sample)| {
             phased_site(keys, pos, site, sample, |_| Ok(flank.to_vec()))
         })
     }

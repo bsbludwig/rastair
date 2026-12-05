@@ -1,5 +1,8 @@
 use crate::{
-    bed::rastair1::{BedCounts, BedRecordsFilterParams, Rastair1BedFormat, format::GenotypeString},
+    bed::rastair1::{
+        BedCounts, BedRecordsFilterParams, Rastair1BedFormat,
+        format::{CpgRow, GenotypeString},
+    },
     call::variant_calling::GenotypeTag,
     metrics::MethylationEvidenceStrandInfo,
     utils::logging::ThisIsABug,
@@ -12,8 +15,7 @@ use seqair::vcf::{
     FilterStatus, FormatFloatOpts, FormatGt, FormatInt, FormatInts, Info, InfoFlag, InfoInt,
     InfoInts, Keys, Locus, OnlySample, Site,
 };
-use seqair_types::{Base, SmallVec, SmolStr};
-use seqair_types::{Phred, Probability};
+use seqair_types::{Base, Phred, Probability, SmallVec, SmolStr, Strand};
 use tracing::{instrument, trace};
 
 /// What `convert` reads of a VCF record to make its BED row.
@@ -51,14 +53,23 @@ impl VcfKeys {
     }
 }
 
-impl Rastair1BedFormat {
-    #[instrument(level = "trace", skip_all, fields(at = %locus))]
-    pub fn from_vcf(
-        keys: &VcfKeys,
-        (locus, site, info, sample): &VcfRecord,
-        params: &BedRecordsFilterParams,
-        counts: BedCounts,
-    ) -> Result<Option<Self>> {
+/// The CpG a record's BED row describes, and the slot of the β it shows in
+/// `M5mC`, `DPM5mC` and `ADM5mC`.
+struct ShownCpg {
+    row: CpgRow,
+    slot: Option<usize>,
+}
+
+impl CpgRow {
+    /// The CpG the BED row `convert` makes of a record describes; `None`
+    /// where it makes no row (no CpG flag, or a de-novo one whose alt failed).
+    pub fn from_vcf(keys: &VcfKeys, record: &VcfRecord) -> Result<Option<Self>> {
+        Ok(ShownCpg::of(keys, record)?.map(|shown| shown.row))
+    }
+}
+
+impl ShownCpg {
+    fn of(keys: &VcfKeys, (_, site, info, sample): &VcfRecord) -> Result<Option<Self>> {
         let flag = |key: &Option<InfoFlag>| -> Result<bool> {
             Ok(match key {
                 Some(key) => info.get(key)?,
@@ -73,9 +84,6 @@ impl Rastair1BedFormat {
         if !relevant {
             return Ok(None);
         }
-
-        let contig = locus.contig().name().clone();
-        let pos = locus.start().pos0().wrap_err("Record before the first base")?.as_usize();
 
         let alleles = site
             .alleles()
@@ -93,27 +101,6 @@ impl Rastair1BedFormat {
                 betas.enumerate().find_map(|(slot, beta)| Some((slot, f64::from(beta?))))
             }),
             None => None,
-        };
-        let beta = shown.map(|(_, beta)| beta);
-
-        let read_depth = match &keys.depth {
-            Some(key) => info.get(key).wrap_err("Could not fetch read depth from record")?,
-            None => None,
-        }
-        .unwrap_or(0);
-
-        // Skip positions without evidence
-        if !params.include_empty && read_depth == 0 {
-            return Ok(None);
-        }
-
-        let observed = MethylationEvidenceStrandInfo::from_vcf(keys, info)
-            .wrap_err("Failed to read methylation evidence strand info")?;
-        let (unmod, r#mod) = match (counts, shown) {
-            (BedCounts::Raw, _) => (observed.unmod, observed.modified),
-            (BedCounts::Adjusted, Some((slot, _))) => allele_counts(keys, sample, slot)
-                .wrap_err("Failed to read the CpG's read counts")?,
-            (BedCounts::Adjusted, None) => (0, 0),
         };
 
         // Taken as written: a record never mixes '.' with real alleles.
@@ -136,20 +123,13 @@ impl Rastair1BedFormat {
             // Fallback for invalid genotype
             GenotypeString(Base::from(&r#ref), Base::from(&r#ref))
         };
-        let genotype_confidence = match &keys.genotype_quality {
-            Some(key) => sample.get(key)?,
-            None => None,
-        }
-        .map(|quality| Phred::from_phred(u8::try_from(quality.clamp(0, 255)).unwrap_or(0)));
-        if genotype_confidence.is_none() {
-            trace!(?genotype, "No genotype confidence field found");
-        }
-        let genotype_confidence = super::format::gq_column(genotype_confidence);
 
         // `M5mC` is the call's β: the remaining allele's at a heterozygous
         // SNV, missing where no read shows the CpG or no allele has it.
-        let beta = beta
-            .map(|beta| Probability::new(beta).wrap_err("Beta value out of range").this_is_a_bug())
+        let beta = shown
+            .map(|(_, beta)| {
+                Probability::new(beta).wrap_err("Beta value out of range").this_is_a_bug()
+            })
             .transpose()?;
 
         // The row is one CpG's, as `call --bed` picks it: the one whose β is
@@ -162,11 +142,7 @@ impl Rastair1BedFormat {
                 None => !flag(&keys.cpg_lost)?,
             };
         let strand = if measures_reference {
-            if r#ref == "C" {
-                Some(seqair_types::Strand::OT)
-            } else {
-                Some(seqair_types::Strand::OB)
-            }
+            if r#ref == "C" { Some(Strand::OT) } else { Some(Strand::OB) }
         } else if de_novo {
             // Infer strand from de-novo CpG information:
             // De-novo CpGs are created when:
@@ -183,16 +159,16 @@ impl Rastair1BedFormat {
 
             if has_alt_c {
                 // This position has a variant creating a C
-                Some(seqair_types::Strand::OT)
+                Some(Strand::OT)
             } else if has_alt_g {
                 // This position has a variant creating a G
-                Some(seqair_types::Strand::OB)
+                Some(Strand::OB)
             } else if r#ref == "G" {
                 // Adjacent G position (partner to a C variant)
-                Some(seqair_types::Strand::OB)
+                Some(Strand::OB)
             } else if r#ref == "C" {
                 // Adjacent C position (partner to a G variant)
-                Some(seqair_types::Strand::OT)
+                Some(Strand::OT)
             } else {
                 None
             }
@@ -200,21 +176,70 @@ impl Rastair1BedFormat {
             None
         };
 
+        let row = CpgRow { strand, de_novo: !in_cpg && de_novo, genotype, beta };
+        Ok(Some(ShownCpg { row, slot: shown.map(|(slot, _)| slot) }))
+    }
+}
+
+impl Rastair1BedFormat {
+    #[instrument(level = "trace", skip_all, fields(at = %record.0))]
+    pub fn from_vcf(
+        keys: &VcfKeys,
+        record: &VcfRecord,
+        params: &BedRecordsFilterParams,
+        counts: BedCounts,
+    ) -> Result<Option<Self>> {
+        let Some(ShownCpg { row, slot }) = ShownCpg::of(keys, record)? else {
+            return Ok(None);
+        };
+        let (locus, site, info, sample) = record;
+
+        let read_depth = match &keys.depth {
+            Some(key) => info.get(key).wrap_err("Could not fetch read depth from record")?,
+            None => None,
+        }
+        .unwrap_or(0);
+
+        // Skip positions without evidence
+        if !params.include_empty && read_depth == 0 {
+            return Ok(None);
+        }
+
+        let observed = MethylationEvidenceStrandInfo::from_vcf(keys, info)
+            .wrap_err("Failed to read methylation evidence strand info")?;
+        let (unmod, r#mod) = match (counts, slot) {
+            (BedCounts::Raw, _) => (observed.unmod, observed.modified),
+            (BedCounts::Adjusted, Some(slot)) => allele_counts(keys, sample, slot)
+                .wrap_err("Failed to read the CpG's read counts")?,
+            (BedCounts::Adjusted, None) => (0, 0),
+        };
+
+        let genotype_confidence = match &keys.genotype_quality {
+            Some(key) => sample.get(key)?,
+            None => None,
+        }
+        .map(|quality| Phred::from_phred(u8::try_from(quality.clamp(0, 255)).unwrap_or(0)));
+        if genotype_confidence.is_none() {
+            trace!(genotype = %row.genotype, "No genotype confidence field found");
+        }
+        let genotype_confidence = super::format::gq_column(genotype_confidence);
+
+        let r#ref = site.alleles().reference();
         let bed = Rastair1BedFormat {
-            contig: contig.clone(),
-            pos,
-            r#ref,
-            beta,
-            strand,
+            contig: locus.contig().name().clone(),
+            pos: locus.start().pos0().wrap_err("Record before the first base")?.as_usize(),
+            r#ref: SmolStr::new(str::from_utf8(r#ref).wrap_err("Failed to parse alleles")?),
+            beta: row.beta,
+            strand: row.strand,
             unmod,
             r#mod,
             no_snp: observed.no_snp,
             snp: observed.snp,
             coverage: read_depth as usize,
-            genotype,
+            genotype: row.genotype,
             genotype_likelihood: genotype_confidence,
             genotype_confidence,
-            de_novo: !in_cpg && de_novo,
+            de_novo: row.de_novo,
         };
 
         if cfg!(debug_assertions)
@@ -223,7 +248,6 @@ impl Rastair1BedFormat {
             Err(eyre!("invalid bed record"))
                 .section(err.header("BED errors"))
                 .with_note(|| format!("Position {locus}"))
-                .with_note(|| format!("CPG={in_cpg}, CPGnovo={de_novo}"))
                 .this_is_a_bug()?;
         }
 

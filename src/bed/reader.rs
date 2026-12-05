@@ -1,9 +1,10 @@
+use crate::bed::rastair1::{CpgRow, GenotypeString, beta_column};
 use color_eyre::{
     Result, Section as _,
     eyre::{Context as _, ContextCompat as _, bail},
 };
 use noodles::{core::Region, tabix};
-use seqair_types::{Base, SmallVec, SmolStr};
+use seqair_types::{Base, Probability, SmallVec, SmolStr, Strand};
 use std::{fs::File, path::Path};
 use tracing::{instrument, warn};
 
@@ -121,8 +122,7 @@ struct RefRastairBedRecord<'src> {
     de_novo: &'src str,
 }
 
-#[derive(Debug, Clone)]
-#[expect(unused, reason = "for completeness")]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RastairCall {
     /// A CpG site on the reference genome
     Cpg {
@@ -147,8 +147,44 @@ pub enum RastairCall {
     },
 }
 
+/// β at the precision the BED writes it ([`beta_column`]), so that a BED and
+/// the VCF it was made from read alike.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct BetaHundredths(u16);
+
+impl BetaHundredths {
+    pub fn of(beta: Probability) -> Self {
+        let column = beta_column(beta);
+        let digits = column.bytes().filter(u8::is_ascii_digit);
+        Self(digits.fold(0, |hundredths, digit| hundredths * 10 + u16::from(digit - b'0')))
+    }
+}
+
+impl RastairCall {
+    pub fn new(row: &CpgRow) -> Self {
+        let GenotypeString(from, to) = row.genotype;
+        let methylated = row.beta.map(|beta| BetaHundredths::of(beta) > BetaHundredths(50));
+        // β is 0 both at an unmethylated CpG and at one both chromosomes lose,
+        // so only the genotype tells them apart: a reference CpG is lost where
+        // neither allele is its base, which the strand column names (`+` the
+        // C side, `-` the G side). A de-novo row is a CpG a called alt makes.
+        let cpg_bases: &[Base] = match row.strand {
+            Some(Strand::OT) => &[Base::C],
+            Some(Strand::OB) => &[Base::G],
+            None => &[Base::C, Base::G],
+        };
+        if row.de_novo {
+            RastairCall::DeNovoCpg { base: from, methylated }
+        } else if !cpg_bases.contains(&from) && !cpg_bases.contains(&to) {
+            RastairCall::Snp { from, to }
+        } else {
+            RastairCall::Cpg { base: from, methylated }
+        }
+    }
+}
+
 impl SimpleRastairBedRecord {
-    fn from_bed_line(record: &str) -> Result<SimpleRastairBedRecord> {
+    pub(crate) fn from_bed_line(record: &str) -> Result<SimpleRastairBedRecord> {
         let mut columns = record.split('\t');
         let rec = RefRastairBedRecord {
             chr: columns.next().wrap_err("Missing chr column")?,
@@ -174,31 +210,26 @@ impl SimpleRastairBedRecord {
                 "Failed to parse genotype column, expected format 'N/N' or similar, but got {genotype:?}"
             );
         };
-        let from = from.parse().wrap_err("Failed to parse from base")?;
-        let to = to.parse().wrap_err("Failed to parse to base")?;
+        let genotype = GenotypeString(
+            from.parse().wrap_err("Failed to parse from base")?,
+            to.parse().wrap_err("Failed to parse to base")?,
+        );
         // Empty where no read shows the CpG's methylation.
         let beta = match rec.beta {
             "" => None,
-            beta => Some(beta.parse::<f32>().wrap_err("Failed to parse beta value")?),
+            beta => Some(
+                Probability::new(beta.parse().wrap_err("Failed to parse beta value")?)
+                    .wrap_err("Beta value out of range")?,
+            ),
         };
-        let methylated = beta.map(|beta| beta > 0.5);
-
-        // β is 0 both at an unmethylated CpG and at one both chromosomes lose,
-        // so only the genotype tells them apart: a reference CpG is lost where
-        // neither allele is its base, which the strand column names (`+` the
-        // C side, `-` the G side). A de-novo row is a CpG a called alt makes.
-        let cpg_bases: &[Base] = match rec.strand {
-            "+" => &[Base::C],
-            "-" => &[Base::G],
-            _ => &[Base::C, Base::G],
+        let strand = match rec.strand {
+            "+" => Some(Strand::OT),
+            "-" => Some(Strand::OB),
+            "." => None,
+            other => bail!("Failed to parse strand column `{other}`"),
         };
-        let call = if rec.de_novo == "NEW" {
-            RastairCall::DeNovoCpg { base: from, methylated }
-        } else if !cpg_bases.contains(&from) && !cpg_bases.contains(&to) {
-            RastairCall::Snp { from, to }
-        } else {
-            RastairCall::Cpg { base: from, methylated }
-        };
+        let row = CpgRow { strand, de_novo: rec.de_novo == "NEW", genotype, beta };
+        let call = RastairCall::new(&row);
 
         Ok(SimpleRastairBedRecord {
             chrom: SmolStr::from(rec.chr),
