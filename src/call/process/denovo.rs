@@ -95,8 +95,8 @@ fn on_one_allele(c: &PileupMetrics, g: &PileupMetrics) -> bool {
 /// a cluster of either column holding both columns' called alts: by the event of an alt, by
 /// none of the column's events for the reference base, the two columns' events present where
 /// their alts are called and the cluster's others where the pair-HMM calls them. Without such a
-/// cluster their phase block decides ([`from_phase`]), and one allele does when nothing can.
-// shortcut: two hets in no common phase block are taken to be on the same allele; score the pair
+/// cluster their phase block decides ([`from_phase`]), and [`assumed_pairing`] when nothing can.
+// shortcut: two hets in no common phase block are taken to pair a `C` with a `G`; score the pair
 // in a cluster of its own if such pairs turn out to matter.
 fn one_allele_reads(
     first: &PileupMetrics,
@@ -117,7 +117,8 @@ fn one_allele_reads(
         .into_iter()
         .find(|scores| columns.iter().all(|&(column, _)| holds(scores, column)))
     else {
-        return from_phase(first, first_base, next, next_base).unwrap_or(true);
+        return from_phase(first, first_base, next, next_base)
+            .unwrap_or_else(|| assumed_pairing(first, first_base, next, next_base));
     };
     let allele = |column: &PileupMetrics, base: Base| {
         if column.reference_base == base {
@@ -150,7 +151,27 @@ fn one_allele_reads(
     verdict
         .has_haplotype(held, both)
         .or_else(|| from_phase(first, first_base, next, next_base))
-        .unwrap_or(true)
+        .unwrap_or_else(|| assumed_pairing(first, first_base, next, next_base))
+}
+
+/// [`one_allele_reads`] for two hets nothing phases: the allele with the `C` is taken to have
+/// the `G` beside it, and the other two bases to share the other allele, so that the answers
+/// for a pair of columns agree with each other. A CpG kept on this assumption has the variant
+/// bases on its other allele, not beside its own bases (`PileupMetrics::unconfounded`). Where
+/// the columns cannot form a CpG, one allele is taken to read both bases.
+fn assumed_pairing(
+    first: &PileupMetrics,
+    first_base: Base,
+    next: &PileupMetrics,
+    next_base: Base,
+) -> bool {
+    let (Some((a, _)), Some((b, _))) = (allele_bases(first), allele_bases(next)) else {
+        return true;
+    };
+    if !a.contains(&Base::C) || !b.contains(&Base::G) {
+        return true;
+    }
+    (first_base == Base::C) == (next_base == Base::G)
 }
 
 /// [`one_allele_reads`] where the two columns' genotypes settle it: no allele does when a
@@ -335,6 +356,31 @@ mod tests {
         mark_called_cpgs(Some(&c), &mut g, None);
         assert!(c.lost_reference_cpg());
         assert!(g.lost_reference_cpg());
+    }
+
+    /// Two unphased hets pair each base of the first with one base of the
+    /// next: a `C/T` beside a `G/A` kept as a CpG reads `CG` and `TA`, so its
+    /// `T` is not beside the `G`, nor its `A` after the `C`, and neither side
+    /// is confounded.
+    #[hegel::test]
+    fn two_unphased_hets_pair_each_base_once(tc: hegel::TestCase) {
+        use hegel::generators as gs;
+        let first_alt = tc.draw(gs::sampled_from(vec![A, G, T]));
+        let next_alt = tc.draw(gs::sampled_from(vec![A, C, T]));
+        let c = called(1000, C, first_alt, false, None);
+        let g = called(1001, G, next_alt, false, None);
+        for first_base in [C, first_alt] {
+            let paired = [G, next_alt]
+                .into_iter()
+                .filter(|&next_base| one_allele_reads(&c, first_base, &g, next_base));
+            assert_eq!(paired.count(), 1, "{first_base:?} beside {next_alt:?}/G");
+        }
+        assert!(on_one_allele(&c, &g));
+        let mut c = c;
+        let mut g = g;
+        mark_called_cpgs(None, &mut c, Some(&g));
+        mark_called_cpgs(Some(&c), &mut g, None);
+        assert!(c.unconfounded.contains(CpgSide::C) && g.unconfounded.contains(CpgSide::G));
     }
 
     #[test]
