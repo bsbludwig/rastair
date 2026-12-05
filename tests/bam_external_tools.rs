@@ -15,10 +15,6 @@
 //! Bismark (`v0.25.x`), since the `bismark-rust-v3.x` rewrite aborts on
 //! paired-end extraction and the test BAM is paired; and `modkit summary`
 //! takes `--sampling-frac 1` (it has no `--no-sampling`).
-//!
-//! `RASTAIR_TEST_MIN_COVERAGE` (default 5) is the coverage at which positions
-//! are compared between tools, by fraction (see the `rastair::bam` module's note on
-//! MM/ML and XM counts). Lower values check more positions but are noisier.
 
 #![cfg(feature = "external-tool-tests")]
 
@@ -308,10 +304,10 @@ fn samtools_tag_presence() -> Result<()> {
     let mm_count = samtools_count_with_tag(&bams.standard, "MM")?;
     let ml_count = samtools_count_with_tag(&bams.standard, "ML")?;
 
-    // MM/ML are only written for reads with methylation evidence — not all reads.
+    // MM/ML are only written for reads showing a CpG base — not all reads.
     // Both tags must be present together and on the same reads.
     ensure!(mm_count > 0, "No standard-mode reads have MM tags");
-    ensure!(mm_count < total_standard, "Expected some reads without MM (no methylation evidence)");
+    ensure!(mm_count < total_standard, "Expected some reads without MM (no CpG base)");
     assert_eq!(mm_count, ml_count, "MM and ML tag counts must match ({mm_count} vs {ml_count})");
 
     let total_legacy = samtools_count_total(&bams.legacy)?;
@@ -553,11 +549,9 @@ fn xm_counts_match_calls_bed() -> Result<()> {
 /// Use `modkit extract calls` to verify that modkit detects methylated reads at the
 /// same positions as the calls BED.
 ///
-/// MM/ML tags are only written for reads with methylation evidence. Reads where every
-/// CpG position is unmethylated receive no MM tag, so modkit cannot count them as
-/// unmodified. This means fraction comparisons (beta in modkit vs beta in BED) are
-/// unreliable. Instead we check sign consistency: if the BED reports any methylated
-/// reads at a position, modkit must also detect methylated reads there, and vice versa.
+/// The BED counts the reads its filters keep, `bam` every read, so the check is
+/// sign consistency: if the BED reports any methylated reads at a position,
+/// modkit must also detect methylated reads there, and vice versa.
 #[test]
 fn modkit_extract_matches_calls_bed() -> Result<()> {
     require_tool!("modkit");
@@ -707,14 +701,9 @@ fn bismark_counts_match_calls_bed() -> Result<()> {
     Ok(())
 }
 
-/// For each CpG position, verify that the legacy XM tags and standard MM/ML tags
-/// (read via modkit) agree on *which* positions are methylated.
-///
-/// MM/ML tags are only written for reads with methylation evidence — reads where every
-/// CpG is unmethylated get no MM tag and are invisible to modkit. This makes fraction
-/// comparison unreliable. Instead we check sign consistency: if XM shows any methylated
-/// reads at a position, modkit must also find methylated reads there (they see the same
-/// methylated reads, even if they can't see the unmethylated ones).
+/// Per CpG position, modkit reads from the standard BAM's MM/ML the same
+/// methylated and unmethylated counts as the legacy BAM's XM: both list the
+/// same bases, MM in explicit mode with ML 255 or 0.
 #[test]
 fn legacy_standard_per_position_agreement() -> Result<()> {
     require_tool!("modkit");
@@ -727,20 +716,11 @@ fn legacy_standard_per_position_agreement() -> Result<()> {
     let mut mismatches = Vec::new();
 
     for (key, (xm_mod, xm_unmod)) in &xm_counts {
-        let xm_total = xm_mod + xm_unmod;
-        // Require minimum XM coverage to skip low-coverage noise
-        if xm_total < 5 {
-            continue;
-        }
-
-        let (mm_mod, _mm_unmod) = mm_counts.get(key).copied().unwrap_or((0, 0));
-
-        // If XM sees methylated reads, modkit must also see them (same reads → same MM tags).
-        let xm_has_mod = *xm_mod > 0;
-        let mm_has_mod = mm_mod > 0;
-        if xm_has_mod != mm_has_mod {
+        let (mm_mod, mm_unmod) = mm_counts.get(key).copied().unwrap_or((0, 0));
+        if (*xm_mod, *xm_unmod) != (mm_mod, mm_unmod) {
             mismatches.push(format!(
-                "pos={} strand={}: XM has {xm_mod} methylated reads but modkit found {mm_mod}",
+                "pos={} strand={}: XM has {xm_mod} methylated and {xm_unmod} unmethylated \
+                 reads, modkit {mm_mod} and {mm_unmod}",
                 key.0, key.1,
             ));
         }
@@ -753,10 +733,14 @@ fn legacy_standard_per_position_agreement() -> Result<()> {
         mismatches.join("\n")
     );
 
+    ensure!(
+        mm_counts.keys().all(|key| xm_counts.contains_key(key)),
+        "modkit found CpG bases XM does not annotate"
+    );
     ensure!(positions_checked > 0, "No positions checked");
     eprintln!(
         "Verified {positions_checked} CpG positions: \
-         legacy XM and standard MM/ML agree on methylated positions"
+         legacy XM and standard MM/ML give the same counts"
     );
 
     Ok(())

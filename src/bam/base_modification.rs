@@ -3,7 +3,6 @@ use rustc_hash::FxHashMap;
 use seqair::bam::{AuxData, RawBamRecord};
 use seqair_types::SmallVec;
 use seqair_types::{Base, Strand};
-use std::fmt::Write;
 
 /// Methylation context for XM tag annotation.
 ///
@@ -85,133 +84,98 @@ impl ConversionType {
     }
 }
 
-/// A struct representing a list of methylated positions in a sequence
+/// The CpG bases of a read that MM/ML describe, in explicit mode (`C+m?`):
+/// a listed base is methylated (ML 255) or not (ML 0), and one not listed is
+/// unknown rather than unmethylated, so a reader such as modkit counts the
+/// reads `XM` annotates.
 #[derive(Debug, Clone)]
 pub struct MethylatedPositions {
     /// Unmodified "fundamental" base (on top strand)
     pub base: Base,
     pub strand: Strand,
-    /// List of positions (0-based) of the base in the sequence
-    ///
-    /// Comma separated list of how many seq bases of the stated base type to
-    /// skip, stored as a delta to the last and starting with 0 as the first (or
-    /// next) base, starting from the uncomplemented 5’ end of the SEQ field.
-    pub positions: SmallVec<u32, 10>,
+    /// The listed bases, from the uncomplemented 5’ end of the SEQ field.
+    pub listed: SmallVec<ListedBase, 10>,
+}
+
+/// One base MM lists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ListedBase {
+    /// How many bases of the stated base type to skip before this one.
+    pub skip: u32,
+    pub methylated: bool,
+}
+
+impl ListedBase {
+    /// Its ML value.
+    fn likelihood(self) -> u8 {
+        if self.methylated { 255 } else { 0 }
+    }
 }
 
 impl MethylatedPositions {
-    /// Create methylation positions for CpG sites from a read record
-    ///
-    /// This determines the correct base and strand for CpG methylation based on
-    /// the actual sequence content and read orientation
-    /// Positions must be indices into `seq` (in stored/SEQ orientation).
-    pub fn new(strand: Strand, seq: &[u8], methylated_positions: &[u32]) -> Self {
+    /// The tags for the CpG bases at `cpgs`, indices into `seq` (in the
+    /// orientation MM counts in) with whether each is methylated.
+    pub fn new(strand: Strand, seq: &[u8], cpgs: &[(u32, bool)]) -> Self {
         let base = match strand {
             Strand::OT => Base::C,
             Strand::OB => Base::G,
         };
-
-        // Skip list of positions of the base in the sequence
-        //
-        // e.g., for ACGTACGTACGT there is a C at positions 1, 5, 9. If the
-        // second and third are methylated, we write it as 1,0.
-        let positions = calculate_mm_skips(seq, base, methylated_positions);
-
-        Self { base, strand, positions }
+        Self { base, strand, listed: calculate_mm_skips(seq, base, cpgs) }
     }
 
     /// Apply the MM/ML modification tags to a BAM record.
     ///
-    /// When there are no methylated positions, neither MM nor ML is written.
-    /// An absent MM means "no modification data" per the SAM spec, which is
-    /// correct for reads where no CpG positions had methylation evidence.
-    ///
-    /// Writing `C+m;` (empty position list) or an empty `ML:B:C` array causes
-    /// modbedtools to segfault, so we omit the tags entirely in that case.
-    /// The downside is that modkit cannot count unmethylated reads — those reads
-    /// simply contribute no data to modkit's per-position counts.
+    /// A read without a CpG base gets neither tag: in explicit mode an absent
+    /// MM means the same as an empty list, and writing `C+m?;` or an empty
+    /// `ML:B:C` array makes modbedtools segfault.
     pub fn apply_to_record(&self, record: &mut RawBamRecord) -> Result<()> {
-        if self.positions.is_empty() {
+        if self.listed.is_empty() {
             return remove_modifications(record);
         }
 
+        let likelihoods: SmallVec<u8, 10> =
+            self.listed.iter().map(|listed| listed.likelihood()).collect();
         edit_aux(record, |aux| {
             aux.set_string(*b"MM", self.to_mod_string().as_bytes())?;
-            aux.set_array_u8(*b"ML", &vec![255_u8; self.positions.len()])
+            aux.set_array_u8(*b"ML", &likelihoods)
         })
     }
 
-    /// Write the modification string for this base and positions
+    /// The MM string: `BASE STRAND m ? , DELTA , DELTA , ... ;`
     ///
-    /// See [SAM tags], ch. 1.7 for details
-    /// Format: `BASE STRAND MOD_CODE , DELTA , DELTA , ... ;`
-    /// Where deltas are distances between consecutive positions of the base type
+    /// See [SAM tags], ch. 1.7.
     ///
     /// [SAM tags]: https://samtools.github.io/hts-specs/SAMtags.pdf
     pub fn to_mod_string(&self) -> String {
-        let mut mod_string = String::new();
-
-        // Unmodified "fundamental" base on sequenced strand
-        mod_string.push(self.base.as_char());
-
-        // Strand: + or -
-        mod_string.push_str(self.strand.as_symbol());
-
-        // Modification code: 'm' for 5-Methylcytosine
-        mod_string.push('m');
-
-        // mod_string.push('.');
-        mod_string.push(',');
-
-        for (i, &pos) in self.positions.iter().enumerate() {
-            if i > 0 {
-                mod_string.push(',');
-            }
-
-            write!(&mut mod_string, "{pos}").expect("Write to String failed");
+        let mut mods = format!("{}{}m?", self.base.as_char(), self.strand.as_symbol());
+        for listed in &self.listed {
+            mods.push(',');
+            mods.push_str(&listed.skip.to_string());
         }
-
-        mod_string.push(';');
-        mod_string
+        mods.push(';');
+        mods
     }
 }
 
-/// Calculate the skip list for MM:Z tag given a sequence and methylated positions
-///
-/// `methylated_indices` contains the 0-based indices of methylated bases in the
-/// sequence.
-fn calculate_mm_skips(seq: &[u8], base: Base, methylated_indices: &[u32]) -> SmallVec<u32, 10> {
-    // Step 1: Find all positions of the target base in the sequence
-    let base_positions: SmallVec<usize, 50> =
-        seq.iter().enumerate().filter(|(_, b)| base == **b).map(|(idx, _)| idx).collect();
-
-    // Step 2: Map methylated indices to their positions in the base-only list
-    let mut methylated_positions: SmallVec<u32, 50> = methylated_indices
-        .iter()
-        .filter_map(|&meth_idx| {
-            // Find where this index appears in the base_positions list
-            base_positions.iter().position(|&pos| pos == meth_idx as usize).map(|base_pos_idx| {
-                u32::try_from(base_pos_idx).expect("base position index fits in u32")
-            })
-        })
-        .collect();
-
-    // Sort to ensure proper ordering
-    methylated_positions.sort_unstable();
-
-    // Step 3: Calculate skip deltas
-    let mut skips = SmallVec::new();
-    let mut last_position = 0;
-
-    for &pos in &methylated_positions {
-        // The skip is the difference from the last position
-        // For the first methylation, it's just the position itself
-        skips.push(pos - last_position);
-        // Update last_position to be one past the current position
-        last_position = pos + 1;
+/// The bases of `base` at `cpgs` (indices into `seq`, with whether each is
+/// methylated) as MM lists them; an index not holding `base` is left out.
+fn calculate_mm_skips(seq: &[u8], base: Base, cpgs: &[(u32, bool)]) -> SmallVec<ListedBase, 10> {
+    let mut cpgs: SmallVec<(u32, bool), 10> = cpgs.iter().copied().collect();
+    cpgs.sort_unstable();
+    let mut cpgs = cpgs.into_iter().peekable();
+    let mut listed = SmallVec::new();
+    let mut skipped = 0;
+    for (index, _) in seq.iter().enumerate().filter(|(_, b)| base == **b) {
+        while cpgs.next_if(|&(at, _)| (at as usize) < index).is_some() {}
+        match cpgs.next_if(|&(at, _)| at as usize == index) {
+            Some((_, methylated)) => {
+                listed.push(ListedBase { skip: skipped, methylated });
+                skipped = 0;
+            }
+            None => skipped += 1,
+        }
     }
-
-    skips
+    listed
 }
 
 /// Generate XM tag string for a rewritten sequence (standard mode)
@@ -408,61 +372,96 @@ mod tests {
     fn standard_tags_overwrite_or_drop_existing_ones() -> Result<()> {
         let mut record = record_with_tags("MM:Z:C+m,0,1;\tML:B:C,1,2")?;
 
-        MethylatedPositions::new(Strand::OT, b"ACGT", &[1]).apply_to_record(&mut record)?;
-        assert_eq!(string_tag(&record, b"MM")?, "C+m,0;");
+        MethylatedPositions::new(Strand::OT, b"ACGTC", &[(1, true), (4, false)])
+            .apply_to_record(&mut record)?;
+        assert_eq!(string_tag(&record, b"MM")?, "C+m?,0,0;");
         let Some(AuxValue::ArrayU8(ml)) = find_tag(record.aux().as_bytes(), *b"ML") else {
             color_eyre::eyre::bail!("ML")
         };
-        assert_eq!(ml, [255]);
+        assert_eq!(ml, [255, 0]);
 
         MethylatedPositions::new(Strand::OT, b"ACGT", &[]).apply_to_record(&mut record)?;
         let aux = record.aux();
         assert!(
             find_tag(aux.as_bytes(), *b"MM").is_none(),
-            "stale MM must be dropped when nothing is methylated"
+            "stale MM must be dropped when no CpG base is listed"
         );
         assert!(
             find_tag(aux.as_bytes(), *b"ML").is_none(),
-            "stale ML must be dropped when nothing is methylated"
+            "stale ML must be dropped when no CpG base is listed"
         );
         Ok(())
     }
 
+    /// Each listed base's skip, and whether it is methylated.
+    fn skips(seq: &[u8], base: Base, cpgs: &[(u32, bool)]) -> Vec<(u32, bool)> {
+        calculate_mm_skips(seq, base, cpgs)
+            .into_iter()
+            .map(|listed| (listed.skip, listed.methylated))
+            .collect()
+    }
+
     #[test]
     fn skip_list() {
-        // boring seq
-        let skip_list = calculate_mm_skips(b"CCCCC", Base::C, &[1, 2]);
-        assert_compact_debug_snapshot!(skip_list, @"[1, 0]");
+        let skip_list = skips(b"CCCCC", Base::C, &[(2, false), (1, true)]);
+        assert_compact_debug_snapshot!(skip_list, @"[(1, true), (0, false)]");
 
-        // long seq
-        let skip_list = calculate_mm_skips(
+        let skip_list = skips(
             &repeat_n(b'A', 10).chain(repeat_n(b'C', 10)).collect::<Vec<u8>>(),
             Base::C,
-            &[10, 15],
+            &[(10, true), (15, true)],
         );
-        assert_compact_debug_snapshot!(skip_list, @"[0, 4]");
+        assert_compact_debug_snapshot!(skip_list, @"[(0, true), (4, true)]");
     }
 
     #[test]
     fn skip_list_edge_cases() {
-        // not in seq
-        let skip_list = calculate_mm_skips(b"AAAAAA", Base::C, &[1, 2]);
+        // not the base
+        let skip_list = skips(b"AAAAAA", Base::C, &[(1, true), (2, false)]);
         assert_compact_debug_snapshot!(skip_list, @"[]");
 
-        // empty seq
-        let skip_list = calculate_mm_skips(b"", Base::C, &[1, 2]);
+        // past the end
+        let skip_list = skips(b"", Base::C, &[(1, true)]);
         assert_compact_debug_snapshot!(skip_list, @"[]");
 
-        // empty list
-        let skip_list = calculate_mm_skips(b"CCCCC", Base::C, &[]);
+        let skip_list = skips(b"CCCCC", Base::C, &[]);
         assert_compact_debug_snapshot!(skip_list, @"[]");
     }
 
     #[test]
     fn mod_string() {
-        let meth_pos = MethylatedPositions::new(Strand::OT, b"CCCCCCC", &[3, 4]);
+        let meth_pos = MethylatedPositions::new(Strand::OT, b"CCCCCCC", &[(3, true), (4, false)]);
         let mod_str = meth_pos.to_mod_string();
-        assert_snapshot!(mod_str, @"C+m,3,0;");
+        assert_snapshot!(mod_str, @"C+m?,3,0;");
+    }
+
+    /// Reading MM/ML back gives the listed bases of the stated base and
+    /// whether each is methylated; other indices are left out.
+    #[hegel::test]
+    fn mm_and_ml_read_back_as_written(tc: hegel::TestCase) {
+        use hegel::generators as gs;
+        let seq: Vec<u8> = tc.draw(gs::vecs(gs::sampled_from(b"ACGT".to_vec())).max_size(40));
+        // Per index, past the read's end too: listed, and whether methylated.
+        let listed: Vec<Option<bool>> =
+            tc.draw(gs::vecs(gs::optional(gs::booleans())).min_size(45).max_size(45));
+        let mut cpgs: Vec<(u32, bool)> =
+            (0u32..).zip(listed).filter_map(|(at, methylated)| Some((at, methylated?))).collect();
+        cpgs.reverse();
+        let tags = MethylatedPositions::new(Strand::OT, &seq, &cpgs);
+
+        let of_base: Vec<usize> = (0..seq.len()).filter(|&i| seq.get(i) == Some(&b'C')).collect();
+        let mut next = 0;
+        let mut read: Vec<(u32, bool)> = Vec::new();
+        for listed in &tags.listed {
+            next += listed.skip as usize;
+            let at = *of_base.get(next).expect("MM skips within the read");
+            read.push((u32::try_from(at).expect("short read"), listed.methylated));
+            next += 1;
+        }
+        let mut expected: Vec<(u32, bool)> =
+            cpgs.into_iter().filter(|&(at, _)| seq.get(at as usize) == Some(&b'C')).collect();
+        expected.sort_unstable();
+        assert_eq!(read, expected);
     }
 
     #[test]

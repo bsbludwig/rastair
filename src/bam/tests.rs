@@ -215,13 +215,12 @@ fn golden_legacy_and_standard_agree() -> Result<()> {
     assert_eq!(Base::from(new_seq[17]), G, "pos 17 should stay G (unmethylated)");
 
     // MM tag: G-m encoding with skip list
-    assert_snapshot!(mm_tag, @"G-m,2;");
+    assert_snapshot!(mm_tag, @"G-m?,2,1;");
 
     // === Cross-check: both modes agree on methylated positions ===
     let xm_methylated = decode_xm_to_positions(&xm_tag);
 
-    let fwd_seq = seq_for_mm_tag(&standard_record);
-    let (mm_base, mm_methylated) = decode_mm_to_positions(&mm_tag, &fwd_seq)?;
+    let (mm_base, mm_methylated) = mm_methylated(&standard_record)?;
     assert_eq!(mm_base, G, "MM should target G for OB strand");
 
     // Both should identify position 5 as the only methylated position
@@ -280,10 +279,8 @@ fn per_read_methylation_independent_of_position_call() -> Result<()> {
     // Position 5 must be rewritten A→G (undo methylation evidence)
     assert_eq!(Base::from(new_seq[5]), G, "position 5 should be rewritten A→G");
 
-    let mm_tag = string_tag(&standard_record, b"MM")?;
     // MM tag should report the methylation at position 5
-    let fwd_seq = seq_for_mm_tag(&standard_record);
-    let (mm_base, mm_methylated) = decode_mm_to_positions(&mm_tag, &fwd_seq)?;
+    let (mm_base, mm_methylated) = mm_methylated(&standard_record)?;
     assert_eq!(mm_base, G);
     assert_eq!(mm_methylated, vec![5], "MM should report methylation at offset 5");
 
@@ -366,8 +363,7 @@ fn golden_ot_reversed_legacy_and_standard_agree() -> Result<()> {
     let xm_methylated = decode_xm_to_positions(&xm_tag);
     assert_eq!(xm_methylated, vec![ev_read_pos], "XM: only evidence position should be Z");
 
-    let fwd_seq = seq_for_mm_tag(&standard_record);
-    let (mm_base, mm_methylated) = decode_mm_to_positions(&mm_tag, &fwd_seq)?;
+    let (mm_base, mm_methylated) = mm_methylated(&standard_record)?;
     // For reversed OB→OT, MM uses C base
     assert_eq!(mm_base, C);
 
@@ -436,13 +432,15 @@ fn sequence_transform() -> Result<()> {
     assert_snapshot!(as_base_string(&ol_seq), @"AAAGGCGTGCACCACCACGCCTGGCTTGGTTTGGTTTTTGATTGGTTGGTTGGTCTTTTGAGACAGGGTTTCTCTGTGTA");
     assert_snapshot!(as_base_string(new_seq), @"AAAGGCGTGCGCCGCCGCGCCTGGCTTGGTTTGGTTTTTGATTGGTTGGTTGGTCTTTTGAGACGGGGTTTCTCTGTGTA");
 
+    let methylated: Vec<QPos> =
+        data.cpgs.iter().filter(|(_, methylated)| *methylated).map(|&(p, _)| p).collect();
     assert_compact_debug_snapshot!(
-        data.methylated_positions.iter().map(|p| p.get()).collect::<Vec<_>>(),
+        methylated.iter().map(|p| p.get()).collect::<Vec<_>>(),
         @"[10, 13, 16, 64]"
     );
     // verify these are all positions where A (methylation evidence) was
     // rewritten to G
-    for &pos in &data.methylated_positions {
+    for &pos in &methylated {
         let pos = pos.as_usize();
         let base = Base::from(ol_seq[pos]);
         if base != A {
@@ -465,23 +463,25 @@ fn sequence_transform() -> Result<()> {
     assert!(is_reverse, "test record should be reverse-strand");
 
     let seq_len = new_seq.len();
-    let original_positions: SmallVec<u32, 10> = data
-        .methylated_positions
+    let original_positions: SmallVec<(u32, bool), 10> = data
+        .cpgs
         .iter()
-        .map(|&p| u32::try_from(seq_len - 1 - p.as_usize()).expect("fits"))
+        .map(|&(p, methylated)| {
+            (u32::try_from(seq_len - 1 - p.as_usize()).expect("fits"), methylated)
+        })
         .collect();
     let original_seq = reverse_complement(new_seq);
 
     let methylated_positions =
         MethylatedPositions::new(Strand::OT, &original_seq, &original_positions);
 
-    assert_compact_debug_snapshot!(methylated_positions, @"MethylatedPositions { base: C, strand: OT, positions: [5, 16, 0, 0] }");
+    assert_compact_debug_snapshot!(methylated_positions, @"MethylatedPositions { base: C, strand: OT, listed: [ListedBase { skip: 5, methylated: true }, ListedBase { skip: 16, methylated: true }, ListedBase { skip: 0, methylated: true }, ListedBase { skip: 0, methylated: true }] }");
     methylated_positions
         .apply_to_record(&mut record)
         .wrap_err("failed to apply modifications to record")?;
 
     let mod_string = string_tag(&record, b"MM")?;
-    assert_snapshot!(mod_string, @"C+m,5,16,0,0;");
+    assert_snapshot!(mod_string, @"C+m?,5,16,0,0;");
 
     Ok(())
 }
@@ -605,12 +605,8 @@ fn decode_mm_to_positions(mm_tag: &str, seq: &[u8]) -> Result<(Base, Vec<usize>)
 
     let base = Base::from(mm_tag.as_bytes()[0]);
 
-    // Format: "C+m,skip1,skip2,..." or "G-m;" (no positions)
-    // Skip past "C+m" prefix; if there's a comma, skip that too
-    if mm_tag.len() <= 3 {
-        return Ok((base, vec![]));
-    }
-    let skips_str = &mm_tag[4..]; // skip "C+m," or "G-m,"
+    // Format: "C+m?,skip1,skip2,..."; past "C+m?" and its comma
+    let skips_str = mm_tag.get(5..).unwrap_or_default();
 
     if skips_str.is_empty() {
         return Ok((base, vec![]));
@@ -633,6 +629,24 @@ fn decode_mm_to_positions(mm_tag: &str, seq: &[u8]) -> Result<(Base, Vec<usize>)
     }
 
     Ok((base, positions))
+}
+
+/// The positions a standard record's MM lists with ML 255, in MM's
+/// orientation ([`seq_for_mm_tag`]), and the base MM counts.
+fn mm_methylated(record: &RawBamRecord) -> Result<(Base, Vec<usize>)> {
+    let mm_tag = string_tag(record, b"MM")?;
+    let (base, listed) = decode_mm_to_positions(&mm_tag, &seq_for_mm_tag(record))?;
+    let Some(AuxValue::ArrayU8(ml)) = find_tag(record.aux().as_bytes(), *b"ML") else {
+        bail!("ML missing or not an array");
+    };
+    ensure!(
+        ml.len() == listed.len(),
+        "ML has {} values for {} MM positions",
+        ml.len(),
+        listed.len()
+    );
+    let methylated = listed.into_iter().zip(ml).filter(|(_, ml)| **ml == 255).map(|(at, _)| at);
+    Ok((base, methylated.collect()))
 }
 
 /// Decode an XM tag string to absolute sequence positions of methylated bases.
@@ -964,7 +978,7 @@ fn standard_mode_includes_denovo_cpg() -> Result<()> {
 
     let data = get_methylated_positions(&calls, &record, strand);
     assert!(
-        !data.methylated_positions.is_empty(),
+        data.cpgs.iter().any(|(_, methylated)| *methylated),
         "get_methylated_positions should find DeNovoCpg calls, but found none"
     );
 
@@ -1086,7 +1100,7 @@ fn golden_ot_forward_legacy_and_standard_agree() -> Result<()> {
     let mm_tag = string_tag(&standard_record, b"MM")?;
     // OT, forward → C+m
     assert_snapshot!(mm_tag.chars().take(3).collect::<String>(), @"C+m");
-    assert_snapshot!(mm_tag, @"C+m,0,5;");
+    assert_snapshot!(mm_tag, @"C+m?,0,5;");
 
     // Rewritten SEQ: T→C at methylated positions 2 and 14
     let new_seq = stored_seq(&standard_record);
@@ -1097,8 +1111,7 @@ fn golden_ot_forward_legacy_and_standard_agree() -> Result<()> {
 
     // === Cross-check ===
     let xm_methylated = decode_xm_to_positions(&xm_tag);
-    let fwd_seq = seq_for_mm_tag(&standard_record);
-    let (mm_base, mm_methylated) = decode_mm_to_positions(&mm_tag, &fwd_seq)?;
+    let (mm_base, mm_methylated) = mm_methylated(&standard_record)?;
     assert_eq!(mm_base, C);
     assert_eq!(xm_methylated, vec![2, 14]);
     assert_eq!(mm_methylated, vec![2, 14]);
@@ -1149,7 +1162,7 @@ fn golden_denovo_legacy_and_standard_agree() -> Result<()> {
 
     let mm_tag = string_tag(&standard_record, b"MM")?;
     // Should still produce MM tag (standard mode doesn't distinguish ref vs de-novo)
-    assert_snapshot!(mm_tag, @"G-m,2;");
+    assert_snapshot!(mm_tag, @"G-m?,2;");
 
     // === Cross-check: both agree position 5 is methylated ===
     let xm_methylated: Vec<usize> = xm_tag
@@ -1158,8 +1171,7 @@ fn golden_denovo_legacy_and_standard_agree() -> Result<()> {
         .filter(|(_, c)| c.is_ascii_uppercase() && *c != '.')
         .map(|(i, _)| i)
         .collect();
-    let fwd_seq = seq_for_mm_tag(&standard_record);
-    let (_, mm_methylated) = decode_mm_to_positions(&mm_tag, &fwd_seq)?;
+    let (_, mm_methylated) = mm_methylated(&standard_record)?;
     assert_eq!(xm_methylated, vec![5]);
     assert_eq!(mm_methylated, vec![5]);
 
@@ -1354,8 +1366,6 @@ fn golden_indel_read_legacy_and_standard_agree() -> Result<()> {
     let mut standard_record = record.clone();
     rewrite_record(&calls, &mut standard_record, BamMode::Standard, ref_lookup)?;
 
-    let mm_tag = string_tag(&standard_record, b"MM")?;
-
     // Rewritten SEQ: T→C at position 9
     let new_seq = stored_seq(&standard_record);
     assert_eq!(Base::from(new_seq[9]), C, "methylated T should be rewritten to C");
@@ -1363,8 +1373,7 @@ fn golden_indel_read_legacy_and_standard_agree() -> Result<()> {
 
     // === Cross-check ===
     let xm_methylated = decode_xm_to_positions(&xm_tag);
-    let fwd_seq = seq_for_mm_tag(&standard_record);
-    let (mm_base, mm_methylated) = decode_mm_to_positions(&mm_tag, &fwd_seq)?;
+    let (mm_base, mm_methylated) = mm_methylated(&standard_record)?;
     assert_eq!(mm_base, C);
     // Only position 9 is methylated
     assert_eq!(xm_methylated, vec![9]);
@@ -1434,9 +1443,7 @@ fn all_four_flags_consistent_annotations() -> Result<()> {
         // MM/ML are absent when no methylation evidence is found (absent = 0 positions).
         let xm_methylated = decode_xm_to_positions(&xm_tag);
         let mm_methylated_count = if has_tag(&standard_record, b"MM") {
-            let mm_tag = string_tag(&standard_record, b"MM")?;
-            let fwd_seq = seq_for_mm_tag(&standard_record);
-            let (_, positions) = decode_mm_to_positions(&mm_tag, &fwd_seq)?;
+            let (_, positions) = mm_methylated(&standard_record)?;
             positions.len()
         } else {
             0

@@ -430,21 +430,23 @@ fn bam_rewrite_xm_content_matches_calls() -> Result<()> {
             );
         }
 
-        // --- Cross-check with MM tag ---
-        // MM/ML are absent when no reads show methylation evidence (absent = 0 positions).
-        let xm_methylated_count = xm.chars().filter(|c| c.is_ascii_uppercase()).count();
-        let mm_methylated_count = match standard_rec.aux(b"MM") {
-            Ok(rust_htslib::bam::record::Aux::String(mm)) => {
-                mm.trim_end_matches(';').split(',').skip(1).filter(|s| !s.is_empty()).count()
-            }
-            Ok(_) => bail!("MM tag is not a string at record {records_checked}"),
-            Err(_) => 0,
+        // --- Cross-check with ML: 255 per methylated base, 0 per unmethylated
+        // one, and no tag on a read without a CpG base ---
+        let xm_methylated = xm.chars().filter(|c| c.is_ascii_uppercase()).count();
+        let xm_unmethylated = xm.chars().filter(|c| c.is_ascii_lowercase()).count();
+        let (ml_methylated, ml_unmethylated) = match standard_rec.aux(b"ML") {
+            Ok(rust_htslib::bam::record::Aux::ArrayU8(ml)) => (
+                ml.iter().filter(|&likelihood| likelihood == 255).count(),
+                ml.iter().filter(|&likelihood| likelihood == 0).count(),
+            ),
+            Ok(_) => bail!("ML tag is not a u8 array at record {records_checked}"),
+            Err(_) => (0, 0),
         };
 
         ensure!(
-            xm_methylated_count == mm_methylated_count,
-            "Methylated count mismatch for flag {flag}: XM has {xm_methylated_count}, \
-             MM has {mm_methylated_count}. XM: {xm}"
+            (xm_methylated, xm_unmethylated) == (ml_methylated, ml_unmethylated),
+            "XM has {xm_methylated} methylated and {xm_unmethylated} unmethylated bases for \
+             flag {flag}, ML {ml_methylated} and {ml_unmethylated}. XM: {xm}"
         );
     }
 
@@ -937,16 +939,16 @@ fn an_unmethylated_cpg_keeps_its_tags() -> Result<()> {
     );
 
     let mut reader = bam::Reader::from_path(rewrite("standard")?).wrap_err("open standard BAM")?;
-    let mut with_mm = 0;
+    let mut methylated = 0;
     while let Some(result) = reader.read(&mut record) {
         result?;
-        if let Ok(bam::record::Aux::String(mm)) = record.aux(b"MM")
-            && mm.trim_end_matches(';').split(',').skip(1).any(|s| !s.is_empty())
+        if let Ok(bam::record::Aux::ArrayU8(ml)) = record.aux(b"ML")
+            && ml.iter().any(|likelihood| likelihood == 255)
         {
-            with_mm += 1;
+            methylated += 1;
         }
     }
-    ensure!(with_mm == 1, "{with_mm} reads have MM entries, expected the one methylated read");
+    ensure!(methylated == 1, "{methylated} reads have a methylated ML entry, expected one");
     Ok(())
 }
 
@@ -1335,13 +1337,16 @@ mod generated_inputs {
     /// The stored-SEQ indices MM marks, decoded against the read's SEQ in its
     /// original orientation as the SAM spec counts them; checks ML has one
     /// probability for each.
-    fn mm_positions(record: &RawBamRecord) -> Result<Vec<usize>> {
+    /// The bases MM lists, as stored-SEQ indices, and whether ML calls each
+    /// methylated.
+    fn mm_positions(record: &RawBamRecord) -> Result<Vec<(usize, bool)>> {
         let Some(mm) = string_tag(record, *b"MM") else { return Ok(Vec::new()) };
         let mm = String::from_utf8(mm)?;
         let mut fields =
             mm.strip_suffix(';').ok_or_else(|| eyre!("MM {mm} lacks its ;"))?.split(',');
-        let base =
-            fields.next().and_then(|head| head.bytes().next()).ok_or_else(|| eyre!("MM {mm}"))?;
+        let head = fields.next().ok_or_else(|| eyre!("MM {mm}"))?;
+        ensure!(head.ends_with("m?"), "MM {mm} is not in explicit mode");
+        let base = head.bytes().next().ok_or_else(|| eyre!("MM {mm}"))?;
         let stored = seq(record);
         let reverse = record.flags().is_reverse();
         let oriented: Vec<u8> = if reverse {
@@ -1372,12 +1377,20 @@ mod generated_inputs {
             next += 1;
         }
         let ml = match seqair::bam::aux::find_tag(record.aux().as_bytes(), *b"ML") {
-            Some(seqair::bam::aux::AuxValue::ArrayU8(ml)) => ml.len(),
+            Some(seqair::bam::aux::AuxValue::ArrayU8(ml)) => ml,
             other => bail!("ML is {other:?}"),
         };
-        ensure!(ml == positions.len(), "ML has {ml} values for {} MM positions", positions.len());
-        positions.sort_unstable();
-        Ok(positions)
+        ensure!(
+            ml.len() == positions.len(),
+            "ML has {} values for {} MM positions",
+            ml.len(),
+            positions.len()
+        );
+        ensure!(ml.iter().all(|v| matches!(v, 0 | 255)), "ML {ml:?} is not 0 or 255");
+        let mut listed: Vec<(usize, bool)> =
+            positions.into_iter().zip(ml).map(|(at, v)| (at, *v == 255)).collect();
+        listed.sort_unstable();
+        Ok(listed)
     }
 
     fn seq(record: &RawBamRecord) -> Vec<u8> {
@@ -1531,17 +1544,17 @@ mod generated_inputs {
                     );
                     ensure!(mark != b'Z' || converted_back, "{name}: SEQ {i} not converted back");
                 }
-                ensure!(
-                    string_tag(standard, *b"MM").is_some() == expected.contains(&b'Z'),
-                    "{name}: MM present without methylation, or missing"
-                );
-                let converted: Vec<usize> = expected
+                let shown: Vec<(usize, bool)> = expected
                     .iter()
                     .enumerate()
-                    .filter(|(_, m)| **m == b'Z')
-                    .map(|(i, _)| i)
+                    .filter(|(_, m)| matches!(m, b'z' | b'Z'))
+                    .map(|(i, m)| (i, *m == b'Z'))
                     .collect();
-                ensure!(mm_positions(standard)? == converted, "{name}: MM/ML marks other bases");
+                ensure!(
+                    string_tag(standard, *b"MM").is_some() == !shown.is_empty(),
+                    "{name}: MM present without a CpG base, or missing"
+                );
+                ensure!(mm_positions(standard)? == shown, "{name}: MM/ML marks other bases");
 
                 let first = input_record.flags().is_first_in_template();
                 let xr: &[u8] = if first { b"CT" } else { b"GA" };

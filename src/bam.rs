@@ -5,19 +5,18 @@
 //! [`base_modification`].
 //!
 //! **XM and MM/ML encode per-read methylation, not position-level calls.** A
-//! CpG with beta 0.3 (`methylated: Some(false)` in [`RastairCall::Cpg`]) still
-//! has methylated reads that must show `Z` in XM and appear in MM/ML; the call
-//! only decides whether the position is a CpG site, and a CpG without a beta
-//! (`methylated: None`) is one too. Per-read methylation comes from the
-//! observed base alone: T at an OT C, A at an OB G
-//! ([`CpgSide::read`], which `per-read` shares).
+//! read is tagged at a CpG base where it shows the CpG as the caller counts it
+//! ([`RastairCall::read`]): on the strand converting the side of the row's
+//! BED strand column, with the partner beside it in the read, methylated by
+//! its base alone (T at an OT C, A at an OB G); `per-read` and `mbias` share
+//! the rule. A lost CpG tags nothing. Where a het allele is the side's
+//! converted base, a converted read is the CpG's with probability β/(1+β),
+//! drawn per read name and position, so that the tags add up to the
+//! caller's methylated count ([`crate::bed::reader::ConvertedReads::Shared`]).
 //!
-//! **MM/ML and XM count different reads.** MM/ML only encode modifications at
-//! C bases of the stored SEQ, and of two mates overlapping a CpG only one has
-//! a C there (the other has the G), while XM annotates both. So MM/ML readers
-//! such as modkit see about half the reads XM counting does: fractions agree,
-//! counts differ ~2:1. Compare the two modes by fraction, at a minimum
-//! coverage.
+//! Both modes tag the same bases ([`cpg_tags`]). MM is in explicit mode
+//! (`C+m?`): a listed base has ML 255 (methylated) or 0 (not), so modkit
+//! counts what XM does.
 //!
 //! The calls are a BED or a VCF/BCF ([`calls`]); with a VCF both modes also
 //! write `HP` and `PS` from its phase sets ([`haplotag`]).
@@ -788,8 +787,7 @@ fn rewrite_record(
         BamMode::Standard => {
             // Methylation detection works in stored (+ strand) orientation:
             // T→C for OT, A→G for OB. Positions are stored-SEQ indices.
-            let MethylatedInfo { seq, methylated_positions } =
-                get_methylated_positions(calls, record, strand);
+            let MethylatedInfo { seq, cpgs } = get_methylated_positions(calls, record, strand);
 
             // The MM tag spec requires positions relative to the original read
             // (5' to 3'). For forward reads this equals the stored SEQ. For
@@ -798,30 +796,28 @@ fn rewrite_record(
             // to original-read orientation, and flip the base/strand qualifier.
             let mods = if flags.is_reverse() {
                 let seq_len = seq.len();
-                let original_positions: SmallVec<u32, 10> = methylated_positions
+                let original: SmallVec<(u32, bool), 10> = cpgs
                     .iter()
-                    .map(|&p| {
+                    .map(|&(p, methylated)| {
                         let flipped = seq_len - 1 - p.as_usize();
-                        u32::try_from(flipped).wrap_err("flipped position does not fit in u32")
+                        let flipped = u32::try_from(flipped)
+                            .wrap_err("flipped position does not fit in u32")?;
+                        Ok((flipped, methylated))
                     })
                     .collect::<Result<_>>()?;
                 let flipped_strand = match strand {
                     Strand::OT => Strand::OB,
                     Strand::OB => Strand::OT,
                 };
-                MethylatedPositions::new(
-                    flipped_strand,
-                    &reverse_complement(&seq),
-                    &original_positions,
-                )
+                MethylatedPositions::new(flipped_strand, &reverse_complement(&seq), &original)
             } else {
-                let positions: SmallVec<u32, 10> =
-                    methylated_positions.iter().map(|p| p.get()).collect();
-                MethylatedPositions::new(strand, &seq, &positions)
+                let cpgs: SmallVec<(u32, bool), 10> =
+                    cpgs.iter().map(|&(p, methylated)| (p.get(), methylated)).collect();
+                MethylatedPositions::new(strand, &seq, &cpgs)
             };
 
             let unmod_base = CpgSide::converted_on(strand).unmod_base();
-            for &qpos in &methylated_positions {
+            for &(qpos, _) in cpgs.iter().filter(|(_, methylated)| *methylated) {
                 set_base(record, qpos, unmod_base)?;
             }
             mods.apply_to_record(record)?;
@@ -903,7 +899,9 @@ fn decoded_seq(record: &RawBamRecord) -> Vec<u8> {
 struct MethylatedInfo {
     /// The stored SEQ with the methylated bases unmodified, as ASCII
     seq: Vec<u8>,
-    methylated_positions: SmallVec<QPos, 10>,
+    /// The CpG bases the read shows ([`cpg_tags`]), by stored-SEQ index, and
+    /// whether each is methylated.
+    cpgs: SmallVec<(QPos, bool), 10>,
 }
 
 fn get_methylated_positions(
@@ -917,18 +915,16 @@ fn get_methylated_positions(
     // and the aligned pairs index the stored SEQ. So we work entirely in stored
     // orientation — no reverse-complement needed.
     let seq = OnceCell::new();
-    let methylated_positions: SmallVec<QPos, 10> = cpg_tags(calls, record, strand, &seq)
-        .filter(|tag| tag.methylated)
-        .map(|tag| tag.qpos)
-        .collect();
+    let cpgs: SmallVec<(QPos, bool), 10> =
+        cpg_tags(calls, record, strand, &seq).map(|tag| (tag.qpos, tag.methylated)).collect();
     let mut seq = seq.into_inner().unwrap_or_else(|| decoded_seq(record));
     let unmod_base = CpgSide::converted_on(strand).unmod_base();
-    for qpos in &methylated_positions {
+    for (qpos, _) in cpgs.iter().filter(|(_, methylated)| *methylated) {
         if let Some(base) = seq.get_mut(qpos.as_usize()) {
             *base = *unmod_base;
         }
     }
-    MethylatedInfo { seq, methylated_positions }
+    MethylatedInfo { seq, cpgs }
 }
 
 fn reverse_complement(seq: &[u8]) -> Vec<u8> {
