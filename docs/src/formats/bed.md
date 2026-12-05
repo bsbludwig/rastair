@@ -82,11 +82,23 @@ The BED file for per-read methylation contains the following columns:
 | `mod_denovos`   | Positions in read of @denovo sites that are methylated (needs `--calls`) |
 | `unmod_denovos` | Positions in read of @denovo sites that are unmethylated (needs `--calls`) |
 
-Each read's own base decides whether a CpG is modified, at reference and @denovo CpGs alike,
-not the site's β, as in the tags [`bam`](../cli.md#rastair-bam) writes:
-an OT read shows a methylated C as `T` and an unmethylated one as `C`,
-an OB read a methylated G as `A` and an unmethylated one as `G`.
-A read showing another base is listed in `snp_cpgs` at a reference CpG and in neither column at a @denovo one.
+Each read's own bases decide whether a CpG is modified, at reference and @denovo CpGs alike,
+not the site's β, by [the rule the tags `bam` writes follow](modbam.md#which-reads-are-annotated)
+and the reads the site's β counts:
+
+- An OT read shows a methylated C as `T` and an unmethylated one as `C`, but only with a `G` as its next base.
+- An OB read shows a methylated G as `A` and an unmethylated one as `G`, but only with a `C` as its previous base.
+
+Without that partner base, the read's chromosome has no CpG there.
+Such a read is listed in `snp_cpgs` at a reference CpG and in neither column at a @denovo one,
+as is a read showing another base, and every read at a CpG the sample has lost (needs `--calls`).
+A read whose partner base lies past its end is in no column.
+Where the genotype has the converted base as an allele (needs `--calls`),
+a converted read is methylated with the probability that matches the caller's estimated counts,
+and otherwise taken as the variant's and listed in `snp_cpgs` (at a @denovo CpG in neither column), as in `bam`.
+Which converted reads that are is random, so a read listed in `snp_cpgs` there may be one of the CpG's chromosome.
+At a reference CpG with no row in `--calls` (or without `--calls`), every read is read as at a CpG without a variant;
+[`bam` annotates no read there](modbam.md#bam-and-per-read).
 
 **Note:** The positions in reads take @indel:pl into account,
 meaning that the positions are relative to the read, not the reference genome.
