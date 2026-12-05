@@ -11,7 +11,7 @@ use crate::{
     },
     sequence::{ChunkRegion, ReaderParams, Readers, Region, Segment},
     utils::{cli, logging::ThisIsABug},
-    vcf::CpgSide,
+    vcf::{CpgOrigin, CpgRead, CpgSide},
 };
 use clio::ClioPath;
 use color_eyre::{
@@ -295,7 +295,7 @@ pub(crate) fn for_each_owned_record(
     calls_reader: Option<&mut RastairBedReader>,
     region: &ChunkRegion,
     segment_overlap: u64,
-    mut visit: impl FnMut(&RawBamRecord, &Segment, &FxHashMap<usize, RastairCall>) -> Result<()>,
+    mut visit: impl FnMut(&RawBamRecord, &Segment, &FxHashMap<u32, RastairCall>) -> Result<()>,
 ) -> Result<()> {
     let fetch_before = 1;
     let start = region.region.start;
@@ -318,9 +318,7 @@ pub(crate) fn for_each_owned_record(
             .wrap_err("Failed to convert segment region for querying calls")
             .this_is_a_bug()?;
         let vec = calls_reader.query(&region).wrap_err("Failed to query calls BED file")?;
-        let map: FxHashMap<usize, RastairCall> =
-            vec.into_iter().map(|r| (r.pos as usize, r.call)).collect();
-        map
+        vec.into_iter().map(|record| (record.pos, record.call)).collect()
     } else {
         FxHashMap::default()
     };
@@ -351,30 +349,23 @@ pub(crate) fn for_each_owned_record(
     Ok(())
 }
 
-/// A read's base at a CpG of the strand it is converted on.
+/// What a read shows of a CpG of the strand it is converted on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct CpgObservation {
     /// Index into the read as the BAM stores it, soft clips included.
     pub qpos: usize,
-    pub site: CpgSite,
-    /// `None` for a base that is neither the converted nor the unconverted
-    /// one, at a reference CpG; a de-novo CpG is only observed where it is
-    /// one of the two, since another base carries the allele without the CpG.
-    pub methylated: Option<bool>,
+    pub origin: CpgOrigin,
+    pub read: CpgRead,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum CpgSite {
-    Reference,
-    DeNovo,
-}
-
-/// Calls `observe` for each aligned base of `record` at a CpG on `side`:
-/// the reference's, and the de-novo CpGs among `calls`.
+/// Calls `observe` for each aligned base of `record` at a CpG on `side` that
+/// the read can tell about ([`RastairCall::read`]): the reference's, by its
+/// row in `calls` or as a CpG where it has none, and the CpGs of the other
+/// rows of `side`.
 pub(crate) fn for_each_cpg(
     record: &RawBamRecord,
     segment: &Segment,
-    calls: &FxHashMap<usize, RastairCall>,
+    calls: &FxHashMap<u32, RastairCall>,
     side: CpgSide,
     mut observe: impl FnMut(CpgObservation) -> Result<()>,
 ) -> Result<()> {
@@ -383,33 +374,27 @@ pub(crate) fn for_each_cpg(
     let ref_seq = &segment.sequence;
     let mut read_seq = Vec::with_capacity(record.seq_len());
     record.decode_seq_into(&mut read_seq);
+    let reference = RastairCall::reference(side);
 
     for MatchPosition { qpos, rpos, .. } in crate::bam::aligned_bases(record) {
         let qpos = qpos.as_usize();
-        let pos_in_ref = rpos.as_usize();
-        let idx = pos_in_ref
+        let pos = rpos.as_u32();
+        let idx = rpos
+            .as_usize()
             .checked_sub(segment_start_pos)
             .wrap_err("Failed to calculate index for position")?;
-        let read_base = read_seq.get(qpos).map(Base::from).wrap_err("reading base from read")?;
         let ref_base =
             ref_seq.get(idx).map(Base::from).wrap_err("reading ref base from sequence")?;
-
-        let partner = match side {
-            CpgSide::C => ref_seq.get(idx + 1),
-            CpgSide::G => idx.checked_sub(1).and_then(|i| ref_seq.get(i)),
+        let in_reference_cpg = ref_base == side.unmod_base()
+            && side.beside_in(ref_seq, idx) == Some(side.adjacent_base());
+        let call = match calls.get(&pos) {
+            Some(call @ RastairCall::Cpg(_)) => call,
+            Some(lost @ RastairCall::Lost) if in_reference_cpg => lost,
+            None if in_reference_cpg => &reference,
+            _ => continue,
         };
-        let in_reference_cpg =
-            ref_base == side.unmod_base() && partner.map(Base::from) == Some(side.adjacent_base());
-        if in_reference_cpg {
-            observe(CpgObservation {
-                qpos,
-                site: CpgSite::Reference,
-                methylated: side.read_methylated(read_base),
-            })?;
-        } else if let Some(RastairCall::DeNovoCpg { .. }) = calls.get(&pos_in_ref)
-            && let Some(methylated) = side.read_methylated(read_base)
-        {
-            observe(CpgObservation { qpos, site: CpgSite::DeNovo, methylated: Some(methylated) })?;
+        if let Some(read) = call.read(side.strand(), &read_seq, qpos, record.qname(), pos) {
+            observe(CpgObservation { qpos, origin: call.origin(), read })?;
         }
     }
     Ok(())
@@ -418,7 +403,7 @@ pub(crate) fn for_each_cpg(
 fn record_to_row(
     record: &RawBamRecord,
     segment: &Segment,
-    calls: &FxHashMap<usize, RastairCall>,
+    calls: &FxHashMap<u32, RastairCall>,
     exclude_ambiguous: bool,
     unpaired: bool,
     count_clipped: bool,
@@ -450,7 +435,7 @@ fn record_to_row(
     let mut unmod_denovos = SmallVec::new();
 
     if let Some(side) = strand.map(CpgSide::converted_on) {
-        for_each_cpg(record, segment, calls, side, |CpgObservation { qpos, site, methylated }| {
+        for_each_cpg(record, segment, calls, side, |CpgObservation { qpos, origin, read }| {
             let pos_rel = if count_clipped {
                 qpos
             } else {
@@ -458,15 +443,17 @@ fn record_to_row(
                     .wrap_err("Can't determine position in read")
                     .note("When subtracting leading clippings, the position would be negative")?
             };
-            cpg_count += 1;
-            match (site, methylated) {
-                (CpgSite::Reference, Some(true)) => mod_cpgs.push(pos_rel),
-                (CpgSite::Reference, Some(false)) => unmod_cpgs.push(pos_rel),
-                (CpgSite::Reference, None) => snp_cpgs.push(pos_rel),
-                (CpgSite::DeNovo, Some(true)) => mod_denovos.push(pos_rel),
-                (CpgSite::DeNovo, Some(false)) => unmod_denovos.push(pos_rel),
-                (CpgSite::DeNovo, None) => {}
+            // A read showing no de-novo CpG carries the allele without it,
+            // as at any variant.
+            match (origin, read) {
+                (CpgOrigin::Original, CpgRead::Methylated) => mod_cpgs.push(pos_rel),
+                (CpgOrigin::Original, CpgRead::Unmethylated) => unmod_cpgs.push(pos_rel),
+                (CpgOrigin::Original, CpgRead::OtherAllele) => snp_cpgs.push(pos_rel),
+                (CpgOrigin::DeNovo, CpgRead::Methylated) => mod_denovos.push(pos_rel),
+                (CpgOrigin::DeNovo, CpgRead::Unmethylated) => unmod_denovos.push(pos_rel),
+                (CpgOrigin::DeNovo, CpgRead::OtherAllele) => return Ok(()),
             }
+            cpg_count += 1;
             Ok(())
         })?;
     }
@@ -561,6 +548,90 @@ mod tests {
     // paired(0x1) + proper_pair(0x2) + reverse(0x10) + first_in_pair(0x40)     = 83  → R1 of R1F2
     const FLAGS_F1R2_FIRST: u16 = 99;
     const FLAGS_R1F2_FIRST: u16 = 83;
+
+    /// A read shows a CpG as the caller counts it: at a reference CpG at
+    /// 104–105 (`ACG` → a het `C>T` or `G>A`, a hom `C>T` that loses it), a
+    /// read lists the CpG on its strand's side only where it holds the
+    /// partner's position. A read of a chromosome with the CpG lists it
+    /// modified or unmodified, one without it in `snp_cpgs`, and where a het
+    /// allele reads as the converted base beside the partner (a shared side)
+    /// a converted read is modified only where it is drawn.
+    #[hegel::test]
+    fn a_read_lists_a_cpg_by_its_base_beside_the_partner(tc: hegel::TestCase) {
+        use hegel::generators as gs;
+        const C_POS: usize = 104;
+        // The C row's and the G row's strand and genotype, and the second
+        // chromosome's bases at the CpG (the first reads `CG` unless lost).
+        let scenarios = [
+            ([("+", "C/C"), ("-", "G/G")], *b"CG", false),
+            ([("+", "C/T"), ("-", "G/G")], *b"TG", false),
+            ([("+", "C/C"), ("-", "A/G")], *b"CA", false),
+            ([(".", "T/T"), (".", "G/G")], *b"TG", true),
+        ];
+        let (rows, alt, lost) = tc.draw(gs::sampled_from(scenarios.as_slice()));
+        let second = tc.draw(gs::booleans());
+        let methylated = tc.draw(gs::booleans());
+        let ot = tc.draw(gs::booleans());
+        let name = format!("read{}", tc.draw(gs::integers::<u16>()));
+        let start = tc.draw(gs::integers::<usize>().min_value(100).max_value(C_POS + 1));
+        let end = tc.draw(gs::integers::<usize>().min_value(start.max(C_POS)).max_value(109));
+
+        let mut seq = *b"AAAACGAAAA";
+        let bases = if second || lost { alt } else { *b"CG" };
+        seq[4..6].copy_from_slice(&bases);
+        let has_cpg = bases == *b"CG" && !lost;
+        if has_cpg && methylated {
+            if ot { seq[4] = b'T' } else { seq[5] = b'A' }
+        }
+        let calls: FxHashMap<u32, RastairCall> = rows
+            .iter()
+            .zip([C_POS, C_POS + 1])
+            .map(|((strand, gt), pos)| {
+                let line = format!(
+                    "chrTest\t{pos}\t{}\t.\t0.50\t{strand}\t1\t1\t2\t0\t2\t{gt}\t40\t40\tREF",
+                    pos + 1
+                );
+                let record = crate::bed::reader::SimpleRastairBedRecord::from_bed_line(&line)
+                    .expect("valid BED line");
+                (u32::try_from(pos).expect("fits"), record.call)
+            })
+            .collect();
+        let segment = test_segment(b"AAAACGAAAA");
+        let flags = if ot { FLAGS_F1R2_FIRST } else { FLAGS_R1F2_FIRST };
+        let record = test_record(
+            name.as_bytes(),
+            flags,
+            i64::try_from(start).expect("fits"),
+            &seq[start - 100..=end - 100],
+        );
+
+        let row =
+            record_to_row(&record, &segment, &calls, false, false, false, false).expect("a row");
+
+        let side_pos = if ot { C_POS } else { C_POS + 1 };
+        let listed = (start <= C_POS && end > C_POS).then(|| side_pos - start);
+        let row_index = usize::from(!ot);
+        let shared = rows[row_index].1.contains(if ot { 'T' } else { 'A' });
+        let drawn = crate::bed::reader::drawn(
+            name.as_bytes(),
+            u32::try_from(side_pos).expect("fits"),
+            crate::bed::reader::BetaHundredths::of(
+                seqair_types::Probability::new(0.5).expect("a probability"),
+            ),
+        );
+        // The second chromosome's base on this side reads as converted
+        // beside the partner (`TG` read on OT, `CA` on OB).
+        let looks_converted = !has_cpg && !lost && bases == if ot { *b"TG" } else { *b"CA" };
+        let shows_converted = (has_cpg && methylated) || looks_converted;
+        let modified = shows_converted && (!shared || drawn);
+        let unmodified = has_cpg && !methylated;
+        let only = |wanted: bool| listed.filter(|_| wanted).into_iter().collect::<Vec<_>>();
+        let case = format!("{rows:?} second={second} ot={ot} {name} read {start}..={end}");
+        assert_eq!(row.mod_cpgs.to_vec(), only(modified), "{case}");
+        assert_eq!(row.unmod_cpgs.to_vec(), only(unmodified), "{case}");
+        assert_eq!(row.snp_cpgs.to_vec(), only(!modified && !unmodified), "{case}");
+        assert_eq!(row.cpg_count, u16::from(listed.is_some()), "{case}");
+    }
 
     #[test]
     fn guess_orientation_ot_paired_read_detects_modified_cpgs() {

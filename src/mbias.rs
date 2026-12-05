@@ -35,7 +35,7 @@ use crate::{
     runtime::{progress, progress::ProgressTracker, segments, threads},
     sequence::{ChunkRegion, ReaderParams, Segment, segment_length},
     utils::{MappingQualityExt, cli},
-    vcf::CpgSide,
+    vcf::{CpgRead, CpgSide},
 };
 use clio::ClioPath;
 use color_eyre::{
@@ -207,7 +207,7 @@ impl ReadSelection {
         counts: &mut MBiasCounts,
         record: &RawBamRecord,
         segment: &Segment,
-        calls: &FxHashMap<usize, RastairCall>,
+        calls: &FxHashMap<u32, RastairCall>,
     ) -> Result<()> {
         let pairing = Pairing::from_unpaired_flag(self.unpaired);
         if !self.read_flags.filter_flags(record.flags().raw(), pairing)
@@ -232,8 +232,12 @@ impl ReadSelection {
         let len = u32::try_from(record.seq_len()).wrap_err("read length exceeded u32")?;
         let quals = record.qual();
         let side = CpgSide::converted_on(strand);
-        for_each_cpg(record, segment, calls, side, |CpgObservation { qpos, methylated, .. }| {
-            let Some(methylated) = methylated else { return Ok(()) };
+        for_each_cpg(record, segment, calls, side, |CpgObservation { qpos, read, .. }| {
+            let methylated = match read {
+                CpgRead::Methylated => true,
+                CpgRead::Unmethylated => false,
+                CpgRead::OtherAllele => return Ok(()),
+            };
             let base_quality = quals.and_then(|quals| quals.get(qpos)).copied();
             if !base_quality.is_some_and(|baseq| self.quality.keeps_base(baseq)) {
                 return Ok(());

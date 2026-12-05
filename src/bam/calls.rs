@@ -329,21 +329,26 @@ mod tests {
                 Ok(CpgRow::from_vcf(&keys.row, record)?.map(|row| RastairCall::new(&row)))
             },
         )?;
-        // By `Debug`: the fields are there for completeness, and nothing
-        // reads them.
         let calls: Vec<String> = calls.iter().map(|call| format!("{call:?}")).collect();
+        let cpg = |side: &str, origin: &str, converted: &str| {
+            format!(
+                "Some(Cpg(CpgCall {{ side: {side}, origin: {origin}, converted: {converted} }}))"
+            )
+        };
+        let shared = |beta: u16| format!("Shared {{ beta: BetaHundredths({beta}) }}");
         assert_eq!(
             calls,
             [
-                "Some(Cpg { base: C, methylated: Some(true) })",
-                "Some(Cpg { base: C, methylated: Some(false) })",
-                "Some(Snp { from: T, to: T })",
-                "Some(Cpg { base: C, methylated: Some(true) })",
-                "Some(DeNovoCpg { base: T, methylated: Some(true) })",
-                "None",
-                "None",
-                "Some(Cpg { base: G, methylated: None })",
-                "None",
+                cpg("C", "Original", "Methylated"),
+                cpg("C", "Original", &shared(20)),
+                "Some(Lost)".into(),
+                cpg("C", "Original", "Methylated"),
+                // The reference `T` reads as a converted `C`.
+                cpg("C", "DeNovo", &shared(80)),
+                "None".into(),
+                "None".into(),
+                cpg("G", "Original", "Methylated"),
+                "None".into(),
             ]
         );
         Ok(())

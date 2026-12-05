@@ -13,6 +13,7 @@
 use seqair_types::SmolStr;
 
 mod cpg;
+pub(crate) use cpg::CpgRead;
 pub use cpg::{CpgSide, TapsContext};
 mod methylation;
 pub use methylation::{CpgBeta, CpgOrigin, Methylated};

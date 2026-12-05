@@ -12,6 +12,15 @@ pub enum CpgSide {
     G,
 }
 
+/// What one read shows of a CpG ([`CpgSide::read`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CpgRead {
+    Methylated,
+    Unmethylated,
+    /// The read is of a chromosome without the CpG here.
+    OtherAllele,
+}
+
 /// A CpG side's reads, on the strand that converts it and on the other.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ByConversion {
@@ -80,18 +89,45 @@ impl CpgSide {
         }
     }
 
-    /// Whether one read on the strand converting this side shows a CpG here
-    /// methylated: its modified base is, its unmodified base is not, and any
-    /// other base (the other side's, a variant's) says nothing. Per read, from
-    /// its base alone, never from the position's β.
-    pub(crate) fn read_methylated(self, observed: Base) -> Option<bool> {
-        if observed == self.mod_base() {
-            Some(true)
-        } else if observed == self.unmod_base() {
-            Some(false)
-        } else {
+    /// What one read on the strand converting this side shows of a CpG at a
+    /// position, from its base there (`observed`) and its base where the
+    /// partner would be (`beside`, [`Self::beside_in`]); `None` where it
+    /// cannot tell (no partner position on the read, an `N`).
+    ///
+    /// A CpG is a `C` and a `G` on one chromosome, so a read shows it only
+    /// beside the partner: its modified base is methylated, its unmodified
+    /// base is not, and any other base, or another base beside it, is a
+    /// chromosome without the CpG here. Per read, never from the position's
+    /// β, and the reads β counts (`methylation::read_counts`). The
+    /// converting strand does not convert the partner (OT reads the `G` as
+    /// it is, OB the `C`), so the read shows the partner as itself.
+    pub(crate) fn read(self, observed: Base, beside: Option<Base>) -> Option<CpgRead> {
+        let beside = beside.filter(|&base| base != Unknown)?;
+        if observed == Unknown {
             None
+        } else if beside != self.adjacent_base() {
+            Some(CpgRead::OtherAllele)
+        } else if observed == self.mod_base() {
+            Some(CpgRead::Methylated)
+        } else if observed == self.unmod_base() {
+            Some(CpgRead::Unmethylated)
+        } else {
+            Some(CpgRead::OtherAllele)
         }
+    }
+
+    /// The base of `seq` next to `pos` where this side's partner would be:
+    /// after a `C`, before a `G`; `None` past either end.
+    ///
+    /// The next base in the read, as the caller's pileup counts it: across
+    /// an insertion or a deletion, and into a soft clip, the molecule had the
+    /// two bases side by side.
+    pub(crate) fn beside_in(self, seq: &[u8], pos: usize) -> Option<Base> {
+        let at = match self {
+            CpgSide::C => pos.checked_add(1)?,
+            CpgSide::G => pos.checked_sub(1)?,
+        };
+        seq.get(at).map(|&base| Base::from(base))
     }
 
     /// `reads` split into those on the strand that converts this side, and

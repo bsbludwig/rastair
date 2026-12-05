@@ -1,4 +1,7 @@
-use crate::bed::rastair1::{CpgRow, GenotypeString, beta_column};
+use crate::{
+    bed::rastair1::{CpgRow, GenotypeString, beta_column},
+    vcf::{CpgOrigin, CpgRead, CpgSide},
+};
 use color_eyre::{
     Result, Section as _,
     eyre::{Context as _, ContextCompat as _, bail},
@@ -122,29 +125,40 @@ struct RefRastairBedRecord<'src> {
     de_novo: &'src str,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// What the calls say about one position.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RastairCall {
-    /// A CpG site on the reference genome
-    Cpg {
-        /// The base on the reference strand (C or G)
-        base: Base,
-        /// Whether the CpG is methylated; `None` where no read shows it
-        methylated: Option<bool>,
-    },
-    /// A de novo CpG site not present in the reference genome
-    DeNovoCpg {
-        /// The base on the reference strand (C or G)
-        base: Base,
-        /// Whether the CpG is methylated; `None` where no read shows it
-        methylated: Option<bool>,
-    },
-    /// A SNP (single nucleotide polymorphism)
-    Snp {
-        /// Reference base
-        from: Base,
-        /// Variant base
-        to: Base,
-    },
+    /// A CpG on at least one chromosome.
+    Cpg(CpgCall),
+    /// No chromosome has a CpG here: a reference CpG the sample's variants
+    /// lose.
+    Lost,
+}
+
+/// A CpG a position takes part in, as one BED row describes it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CpgCall {
+    /// The side the row's β is read on, by its strand column.
+    pub side: CpgSide,
+    pub origin: CpgOrigin,
+    pub converted: ConvertedReads,
+}
+
+/// Whose a converted read beside the partner is ([`RastairCall::read`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConvertedReads {
+    /// The CpG's, methylated.
+    Methylated,
+    /// A het allele is the side's converted base (`C/T` on a `+` row, `A/G`
+    /// on a `-` row; a de-novo CpG's reference counts), so its chromosome's
+    /// reads beside the partner look methylated too. The caller takes half
+    /// the side's reads to be that allele's (`methylation::adjusted_beta`):
+    /// with `m` converted and `u` unconverted reads, `β = (m − u)/(m + u)`,
+    /// so a converted read is the CpG's with probability `β/(1 + β)`, which
+    /// makes `m·β/(1 + β) = m − (m + u)/2` of them, the caller's methylated
+    /// count. Which ones is drawn per read ([`drawn`]). A CpG no read shows
+    /// has β 0.
+    Shared { beta: BetaHundredths },
 }
 
 /// β at the precision the BED writes it ([`beta_column`]), so that a BED and
@@ -162,25 +176,94 @@ impl BetaHundredths {
 
 impl RastairCall {
     pub fn new(row: &CpgRow) -> Self {
-        let GenotypeString(from, to) = row.genotype;
-        let methylated = row.beta.map(|beta| BetaHundredths::of(beta) > BetaHundredths(50));
-        // β is 0 both at an unmethylated CpG and at one both chromosomes lose,
-        // so only the genotype tells them apart: a reference CpG is lost where
-        // neither allele is its base, which the strand column names (`+` the
-        // C side, `-` the G side). A de-novo row is a CpG a called alt makes.
-        let cpg_bases: &[Base] = match row.strand {
-            Some(Strand::OT) => &[Base::C],
-            Some(Strand::OB) => &[Base::G],
-            None => &[Base::C, Base::G],
-        };
-        if row.de_novo {
-            RastairCall::DeNovoCpg { base: from, methylated }
-        } else if !cpg_bases.contains(&from) && !cpg_bases.contains(&to) {
-            RastairCall::Snp { from, to }
+        let GenotypeString(first, second) = row.genotype;
+        let alleles = [first, second];
+        // The strand column names the side β is read on (`+` the C, `-` the
+        // G), and is `.` where no chromosome has a CpG here. β is 0 both at
+        // an unmethylated CpG and at one both chromosomes lose, so the
+        // genotype tells them apart too: a CpG is lost where no allele is its
+        // base.
+        let side = row
+            .strand
+            .map(CpgSide::converted_on)
+            .filter(|side| alleles.contains(&side.unmod_base()));
+        let Some(side) = side else { return Self::Lost };
+        let converted = if first != second && alleles.contains(&side.mod_base()) {
+            let beta = row.beta.map_or(BetaHundredths(0), BetaHundredths::of);
+            ConvertedReads::Shared { beta }
         } else {
-            RastairCall::Cpg { base: from, methylated }
+            ConvertedReads::Methylated
+        };
+        let origin = if row.de_novo { CpgOrigin::DeNovo } else { CpgOrigin::Original };
+        Self::Cpg(CpgCall { side, origin, converted })
+    }
+
+    /// A reference CpG on `side` that no row describes.
+    pub(crate) fn reference(side: CpgSide) -> Self {
+        Self::Cpg(CpgCall {
+            side,
+            origin: CpgOrigin::Original,
+            converted: ConvertedReads::Methylated,
+        })
+    }
+
+    /// A lost CpG is a reference CpG: only a reference CpG can be lost.
+    pub(crate) fn origin(&self) -> CpgOrigin {
+        match self {
+            Self::Cpg(cpg) => cpg.origin,
+            Self::Lost => CpgOrigin::Original,
         }
     }
+
+    /// What the read named `name`, on `strand`, shows of this call at `qpos`
+    /// of its stored `seq`, the reference's `pos` ([`CpgSide::read`]); `None`
+    /// where it cannot tell, or is not on the strand converting the CpG's
+    /// side. A lost CpG's reads are all of chromosomes without it.
+    pub(crate) fn read(
+        &self,
+        strand: Strand,
+        seq: &[u8],
+        qpos: usize,
+        name: &[u8],
+        pos: u32,
+    ) -> Option<CpgRead> {
+        let side = match self {
+            Self::Cpg(cpg) => cpg.side,
+            Self::Lost => CpgSide::converted_on(strand),
+        };
+        if side.strand() != strand {
+            return None;
+        }
+        let read = side.read(Base::from(*seq.get(qpos)?), side.beside_in(seq, qpos))?;
+        Some(match (self, read) {
+            (Self::Lost, _) => CpgRead::OtherAllele,
+            (
+                Self::Cpg(CpgCall { converted: ConvertedReads::Shared { beta }, .. }),
+                CpgRead::Methylated,
+            ) if !drawn(name, pos, *beta) => CpgRead::OtherAllele,
+            (Self::Cpg(_), read) => read,
+        })
+    }
+}
+
+/// Whether the converted read named `name` at a shared side at `pos` is the
+/// CpG's: with probability `β/(1 + β)` ([`ConvertedReads::Shared`]), the
+/// same for a read's mates and on every run, whatever the threads or
+/// batches. FNV-1a, whose output is fixed (unlike std's and Fx's hashers),
+/// then the splitmix64 finaliser, as FNV's low bits mix poorly.
+pub(crate) fn drawn(name: &[u8], pos: u32, BetaHundredths(beta): BetaHundredths) -> bool {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for &byte in name.iter().chain(&pos.to_le_bytes()) {
+        hash = (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+    }
+    hash ^= hash >> 30;
+    hash = hash.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    hash ^= hash >> 27;
+    hash = hash.wrapping_mul(0x94d0_49bb_1331_11eb);
+    hash ^= hash >> 31;
+    // `hash / 2⁶⁴ < β/(1 + β)`, in hundredths.
+    let beta = u128::from(beta);
+    u128::from(hash) * (100 + beta) < beta << 64
 }
 
 impl SimpleRastairBedRecord {
@@ -368,40 +451,40 @@ mod tests {
             SimpleRastairBedRecord {
                 chrom: "chr19",
                 pos: 6107663,
-                call: DeNovoCpg {
-                    base: C,
-                    methylated: Some(
-                        false,
-                    ),
-                },
+                call: Cpg(
+                    CpgCall {
+                        side: C,
+                        origin: DeNovo,
+                        converted: Methylated,
+                    },
+                ),
             },
             SimpleRastairBedRecord {
                 chrom: "chr19",
                 pos: 6107750,
-                call: Cpg {
-                    base: C,
-                    methylated: Some(
-                        true,
-                    ),
-                },
+                call: Cpg(
+                    CpgCall {
+                        side: C,
+                        origin: Original,
+                        converted: Methylated,
+                    },
+                ),
             },
             SimpleRastairBedRecord {
                 chrom: "chr19",
                 pos: 6107751,
-                call: Cpg {
-                    base: G,
-                    methylated: Some(
-                        true,
-                    ),
-                },
+                call: Cpg(
+                    CpgCall {
+                        side: G,
+                        origin: Original,
+                        converted: Methylated,
+                    },
+                ),
             },
             SimpleRastairBedRecord {
                 chrom: "chr19",
                 pos: 6107760,
-                call: Cpg {
-                    base: C,
-                    methylated: None,
-                },
+                call: Lost,
             },
         ]
         "#);
@@ -410,21 +493,77 @@ mod tests {
     }
 
     #[test]
-    fn a_zero_beta_is_an_snp_only_where_the_genotype_loses_the_cpg() -> Result<()> {
+    fn the_strand_and_genotype_say_lost_and_shared() -> Result<()> {
         let call = |strand: &str, genotype: &str| -> Result<RastairCall> {
             let line = format!(
-                "chr19\t100\t101\t.\t0.00\t{strand}\t20\t0\t18\t0\t38\t{genotype}\t40\t40\tREF"
+                "chr19\t100\t101\t.\t0.25\t{strand}\t20\t0\t18\t0\t38\t{genotype}\t40\t40\tREF"
             );
             Ok(SimpleRastairBedRecord::from_bed_line(&line)?.call)
         };
-        assert!(matches!(call("+", "C/C")?, RastairCall::Cpg { methylated: Some(false), .. }));
-        assert!(matches!(call("+", "C/T")?, RastairCall::Cpg { .. }));
-        assert!(matches!(call("-", "A/G")?, RastairCall::Cpg { .. }));
-        assert!(matches!(call("+", "T/T")?, RastairCall::Snp { .. }));
-        assert!(matches!(call("+", "G/G")?, RastairCall::Snp { .. }));
-        assert!(matches!(call("-", "C/C")?, RastairCall::Snp { .. }));
-        assert!(matches!(call(".", "C/C")?, RastairCall::Cpg { .. }));
-        assert!(matches!(call(".", "T/T")?, RastairCall::Snp { .. }));
+        let converted = |call: RastairCall| match call {
+            RastairCall::Cpg(cpg) => Some(cpg.converted),
+            RastairCall::Lost => None,
+        };
+        let shared = Some(ConvertedReads::Shared { beta: BetaHundredths(25) });
+        assert_eq!(converted(call("+", "C/C")?), Some(ConvertedReads::Methylated));
+        assert_eq!(converted(call("+", "C/A")?), Some(ConvertedReads::Methylated));
+        assert_eq!(converted(call("+", "C/T")?), shared);
+        assert_eq!(converted(call("-", "A/G")?), shared);
+        assert_eq!(converted(call("+", "T/T")?), None);
+        assert_eq!(converted(call("+", "G/G")?), None);
+        assert_eq!(converted(call("-", "C/C")?), None);
+        // `.`: the caller found a CpG on neither chromosome, whatever the
+        // genotype here (a hom `G>A` next door loses a `C/C`'s CpG).
+        assert_eq!(converted(call(".", "C/C")?), None);
+        assert_eq!(converted(call(".", "T/T")?), None);
         Ok(())
+    }
+
+    /// The draw is fixed: a changed hash would change `bam`'s output.
+    #[test]
+    fn a_shared_read_is_drawn_the_same_on_every_run() {
+        let draws: String = (0..16)
+            .map(|pos| if drawn(b"read/1", pos, BetaHundredths(50)) { '1' } else { '0' })
+            .collect();
+        assert_eq!(draws, "0010110101110110");
+    }
+
+    /// β in hundredths is the BED column's value times 100, at most 100:
+    /// `drawn` counts on that scale.
+    #[hegel::test]
+    fn beta_hundredths_are_the_bed_columns(tc: hegel::TestCase) {
+        use hegel::generators as gs;
+        let beta = tc.draw(gs::floats::<f64>().min_value(0.0).max_value(1.0));
+        let beta = Probability::new(beta).expect("in [0, 1]");
+        let column: f64 = beta_column(beta).parse().expect("a number");
+        let BetaHundredths(hundredths) = BetaHundredths::of(beta);
+        assert!(hundredths <= 100);
+        assert!((f64::from(hundredths) - column * 100.0).abs() < 1e-6, "{hundredths} vs {column}");
+    }
+
+    #[test]
+    fn a_shared_read_is_drawn_with_probability_beta_over_one_plus_beta() {
+        for (beta, expected) in [(50, 1. / 3.), (100, 0.5), (20, 0.2 / 1.2)] {
+            let draws = (0..20_000_u32)
+                .filter(|read| drawn(format!("read{read}").as_bytes(), 1000, BetaHundredths(beta)))
+                .count();
+            let fraction = draws as f64 / 20_000.;
+            assert!((fraction - expected).abs() < 0.01, "β {beta}: {fraction} vs {expected}");
+        }
+    }
+
+    /// A converted read is drawn at a β only if it is at every higher one, so
+    /// a higher β never takes a read away; at β 0 none is drawn.
+    #[hegel::test]
+    fn the_draw_is_nested_in_beta(tc: hegel::TestCase) {
+        use hegel::generators as gs;
+        let name: Vec<u8> = tc.draw(gs::vecs(gs::integers::<u8>()).max_size(20));
+        let pos = tc.draw(gs::integers::<u32>());
+        let low = tc.draw(gs::integers::<u16>().max_value(100));
+        let high = tc.draw(gs::integers::<u16>().min_value(low).max_value(100));
+        assert!(!drawn(&name, pos, BetaHundredths(0)));
+        if drawn(&name, pos, BetaHundredths(low)) {
+            assert!(drawn(&name, pos, BetaHundredths(high)));
+        }
     }
 }

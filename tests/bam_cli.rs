@@ -747,8 +747,8 @@ fn bam_legacy_cram_matches_bam_output() -> Result<()> {
 }
 
 /// A CpG no read shows methylation for has an empty `beta_est` in the calls
-/// BED. `bam` and `per-read` still read it as a CpG: per-read tags come from
-/// each read's base, not from the position's β.
+/// BED, and `bam` and `per-read` read it as such a CpG: by the rule β counts,
+/// a read shows it only beside the partner, so no read is tagged there.
 ///
 /// The reference CpG at 300 is covered only by top-strand reads that end on its
 /// C, so no read pairs the C with its G, and β is empty. The de-novo CpG made
@@ -814,7 +814,7 @@ fn a_cpg_without_beta_stays_a_cpg_downstream() -> Result<()> {
 
     let mut reader = bam::Reader::from_path(&legacy).wrap_err("open legacy BAM")?;
     let mut record = bam::Record::new();
-    let (mut methylated, mut unmethylated) = (0, 0);
+    let mut unshown = 0;
     while let Some(result) = reader.read(&mut record) {
         result?;
         let Ok(bam::record::Aux::String(xm)) = record.aux(b"XM") else {
@@ -827,16 +827,12 @@ fn a_cpg_without_beta_stays_a_cpg_downstream() -> Result<()> {
             }
             let in_read = usize::try_from(in_read.ok_or_eyre("no read position")?)?;
             match xm.get(in_read) {
-                Some(b'Z') => methylated += 1,
-                Some(b'z') => unmethylated += 1,
+                Some(b'.') => unshown += 1,
                 other => bail!("XM at the CpG is {other:?}"),
             }
         }
     }
-    ensure!(
-        (methylated, unmethylated) == (3, 3),
-        "XM at the CpG: {methylated} Z, {unmethylated} z"
-    );
+    ensure!(unshown == 6, "{unshown} reads end on the CpG's C untagged");
 
     let output = rastair()
         .arg("per-read")
@@ -1089,6 +1085,9 @@ mod generated_inputs {
         /// `+`, the C side, or `-`, the G side
         plus: bool,
         denovo: bool,
+        /// A het allele is the converted base (`C/T`, `A/G`), so a converted
+        /// read is the CpG's only where `bam` draws it
+        shared: bool,
     }
 
     #[derive(Debug, Clone)]
@@ -1178,6 +1177,7 @@ mod generated_inputs {
                 pos: tc.draw(gs::integers::<usize>().max_value(CONTIG_LEN - 1)),
                 plus: tc.draw(gs::booleans()),
                 denovo: tc.draw(gs::booleans()),
+                shared: tc.draw(gs::booleans()),
             })
             .collect();
         Input {
@@ -1276,12 +1276,17 @@ mod generated_inputs {
             let path = dir.join("calls.bed.gz");
             let mut bed = rust_htslib::bgzf::Writer::from_path(&path)?;
             for call in &calls {
-                let (strand, base) = if call.plus { ("+", "C") } else { ("-", "G") };
+                let (strand, genotype) = match (call.plus, call.shared) {
+                    (true, false) => ("+", "C/C"),
+                    (true, true) => ("+", "C/T"),
+                    (false, false) => ("-", "G/G"),
+                    (false, true) => ("-", "A/G"),
+                };
                 let origin = if call.denovo { "NEW" } else { "REF" };
                 let name = CONTIGS.get(call.tid).copied().unwrap_or("*");
                 writeln!(
                     bed,
-                    "{name}\t{}\t{}\t.\t0.50\t{strand}\t1\t1\t2\t0\t2\t{base}/{base}\t7\t7\t{origin}",
+                    "{name}\t{}\t{}\t.\t0.50\t{strand}\t1\t1\t2\t0\t2\t{genotype}\t7\t7\t{origin}",
                     call.pos,
                     call.pos + 1
                 )?;
@@ -1297,8 +1302,9 @@ mod generated_inputs {
             self.malformed.is_some_and(|index| name.starts_with(&format!("r{index}_")))
         }
 
-        fn called(&self, tid: usize, pos: usize) -> bool {
-            self.calls.iter().any(|call| call.tid == tid && call.pos == pos)
+        /// The call `write` keeps at a position, the first drawn there.
+        fn call(&self, tid: usize, pos: usize) -> Option<&Call> {
+            self.calls.iter().find(|call| call.tid == tid && call.pos == pos)
         }
     }
 
@@ -1382,8 +1388,9 @@ mod generated_inputs {
 
     /// Every input record comes out once, in order, with every byte but SEQ
     /// and the methylation tags as it was. Legacy XM marks exactly the read
-    /// bases at called positions that show the strand's C (or G) or its
-    /// conversion, in upper case where converted, whatever batch or lookup
+    /// bases at positions called on the read's converting side that show the
+    /// strand's C (or G) or its conversion beside the CpG partner, in upper
+    /// case where converted, whatever batch or lookup
     /// run the read falls in, and standard mode turns exactly those converted
     /// bases back. (`bam` once cut the genome into 10 kb segments and looked
     /// up only a segment's own calls, so a read reaching past a segment's end
@@ -1455,14 +1462,25 @@ mod generated_inputs {
                 if let (Some(strand), Some(tid), Some(pos)) =
                     (strand, input_record.tid(), input_record.pos())
                 {
-                    let (unmod, conv) = match strand {
-                        Strand::OT => (b'C', b'T'),
-                        Strand::OB => (b'G', b'A'),
+                    let (unmod, conv, partner) = match strand {
+                        Strand::OT => (b'C', b'T', b'G'),
+                        Strand::OB => (b'G', b'A', b'C'),
                     };
                     let cigar: Vec<CigarOp> = input_record.cigar().to_vec();
                     for aligned in AlignedPairs::new(pos, &cigar).matches_only() {
                         let qpos = aligned.qpos.as_usize();
-                        if !input.called(tid.as_usize(), aligned.rpos.as_usize()) {
+                        // Only a row of the read's converting side tags it,
+                        // and only beside the partner in the read.
+                        let Some(call) = input.call(tid.as_usize(), aligned.rpos.as_usize()) else {
+                            continue;
+                        };
+                        let beside = match strand {
+                            Strand::OT => qpos.checked_add(1),
+                            Strand::OB => qpos.checked_sub(1),
+                        };
+                        if call.plus != (strand == Strand::OT)
+                            || beside.and_then(|at| original.get(at)) != Some(&partner)
+                        {
                             continue;
                         }
                         let (Some(&base), Some(mark)) =
@@ -1473,7 +1491,7 @@ mod generated_inputs {
                         if base == unmod {
                             *mark = b'z';
                         } else if base == conv {
-                            *mark = b'Z';
+                            *mark = if call.shared { b'S' } else { b'Z' };
                         }
                     }
                 }
@@ -1484,6 +1502,14 @@ mod generated_inputs {
                     c if c.is_ascii_uppercase() => b'Z',
                     _ => b'z',
                 };
+                // A shared side's converted base is the CpG's where `bam`
+                // draws it: legacy's draw decides, and standard must agree.
+                for (i, (mark, letter)) in expected.iter_mut().zip(&xm).enumerate() {
+                    if *mark == b'S' {
+                        *mark = class(letter);
+                        ensure!(*mark != b'z', "{name}: XM {i} unmethylated at a converted base");
+                    }
+                }
                 ensure!(
                     xm.iter().map(class).collect::<Vec<_>>() == expected,
                     "{name}: XM {} where {} was expected",

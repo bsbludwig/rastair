@@ -107,6 +107,20 @@ fn read_bam(path: &std::path::Path) -> Result<Vec<RawBamRecord>> {
     Ok(records)
 }
 
+/// A reference CpG whose row's side is that of `base`.
+fn cpg(base: Base) -> RastairCall {
+    RastairCall::reference(CpgSide::of_base(base).expect("a CpG base"))
+}
+
+/// A de-novo CpG whose row's side is that of `base`.
+fn de_novo(base: Base) -> RastairCall {
+    RastairCall::Cpg(crate::bed::reader::CpgCall {
+        side: CpgSide::of_base(base).expect("a CpG base"),
+        origin: CpgOrigin::DeNovo,
+        converted: crate::bed::reader::ConvertedReads::Methylated,
+    })
+}
+
 /// No-op reference lookup for tests that don't involve de-novo CpGs
 fn no_ref(_pos: u32) -> Option<Base> {
     None
@@ -141,10 +155,7 @@ fn golden_legacy_and_standard_agree() -> Result<()> {
     //
     // Ref pos 6103093 (read offset 17): unmethylated CpG
     //   Read[17] = G → target base, no methylation evidence
-    let calls = FxHashMap::from_iter([
-        (6103081, RastairCall::Cpg { base: G, methylated: Some(true) }),
-        (6103093, RastairCall::Cpg { base: G, methylated: Some(false) }),
-    ]);
+    let calls = FxHashMap::from_iter([(6103081, cpg(G)), (6103093, cpg(G))]);
 
     // Reference lookup for context determination (both positions are real CpGs)
     // Ref around 6103081: ...cgtgc... (pos-1=C → CpG context on bottom strand)
@@ -243,10 +254,7 @@ fn per_read_methylation_independent_of_position_call() -> Result<()> {
     // Mark BOTH as `methylated: Some(false)` (simulating beta ≤ 0.5).
     // Despite the position-level call, read offset 5 shows methylation
     // evidence (A at G ref) and must be annotated as Z, not z.
-    let calls = FxHashMap::from_iter([
-        (6103081, RastairCall::Cpg { base: G, methylated: Some(false) }),
-        (6103093, RastairCall::Cpg { base: G, methylated: Some(false) }),
-    ]);
+    let calls = FxHashMap::from_iter([(6103081, cpg(G)), (6103093, cpg(G))]);
 
     let ref_bases = FxHashMap::from_iter([(6103080, C), (6103081, G), (6103092, C), (6103093, G)]);
     let ref_lookup = |pos: u32| -> Option<Base> { ref_bases.get(&pos).copied() };
@@ -302,21 +310,20 @@ fn golden_ot_reversed_legacy_and_standard_agree() -> Result<()> {
     // Pos 6103093 (read offset 18): Read[18]=G → target, unmethylated in this read
     //
     // Also add a methylated call where read actually shows evidence:
-    // Let's find a position where the read has A (OB evidence)
+    // Let's find a position where the read has A (OB evidence) beside the
+    // CpG partner (a C before it)
     let mut evidence_pos = None;
     for (pos_in_read, pos_in_ref) in matched(&record) {
-        if Base::from(seq[pos_in_read]) == A {
+        if Base::from(seq[pos_in_read]) == A
+            && pos_in_read.checked_sub(1).and_then(|at| seq.get(at)) == Some(&b'C')
+        {
             evidence_pos = Some((pos_in_read, pos_in_ref));
             break;
         }
     }
-    let (ev_read_pos, ev_ref_pos) = evidence_pos.wrap_err("no A base found in read")?;
+    let (ev_read_pos, ev_ref_pos) = evidence_pos.wrap_err("no CA in the read")?;
 
-    let calls = FxHashMap::from_iter([
-        (6103081, RastairCall::Cpg { base: G, methylated: Some(false) }),
-        (6103093, RastairCall::Cpg { base: G, methylated: Some(false) }),
-        (ev_ref_pos, RastairCall::Cpg { base: G, methylated: Some(true) }),
-    ]);
+    let calls = FxHashMap::from_iter([(6103081, cpg(G)), (6103093, cpg(G)), (ev_ref_pos, cpg(G))]);
 
     let ref_bases = FxHashMap::from_iter([
         (6103080, C),
@@ -409,13 +416,10 @@ fn sequence_transform() -> Result<()> {
 
             match (current_base, next_base) {
                 (C, G) => {
-                    calls.insert(pos_in_ref, RastairCall::Cpg { methylated: Some(true), base: C });
+                    calls.insert(pos_in_ref, cpg(C));
                 }
                 (C, A) => {
-                    calls.insert(
-                        pos_in_ref + 1,
-                        RastairCall::Cpg { methylated: Some(true), base: G },
-                    );
+                    calls.insert(pos_in_ref + 1, cpg(G));
                 }
                 _ => {}
             }
@@ -506,13 +510,10 @@ fn test_xr_xg_xm_tags() -> Result<()> {
 
             match (current_base, next_base) {
                 (C, G) => {
-                    calls.insert(pos_in_ref, RastairCall::Cpg { methylated: Some(true), base: C });
+                    calls.insert(pos_in_ref, cpg(C));
                 }
                 (C, A) => {
-                    calls.insert(
-                        pos_in_ref + 1,
-                        RastairCall::Cpg { methylated: Some(true), base: G },
-                    );
+                    calls.insert(pos_in_ref + 1, cpg(G));
                 }
                 _ => {}
             }
@@ -546,12 +547,7 @@ fn a_read_of_unknown_strand_carries_no_methylation() -> Result<()> {
     ensure!(Strand::from_flags(original.flags()).is_none(), "the strand should be unknown");
     let calls: FxHashMap<u32, RastairCall> = matched(&original)
         .into_iter()
-        .flat_map(|(_, pos)| {
-            [
-                (pos, RastairCall::Cpg { methylated: Some(true), base: Base::C }),
-                (pos, RastairCall::Cpg { methylated: Some(true), base: Base::G }),
-            ]
-        })
+        .flat_map(|(_, pos)| [(pos, cpg(Base::C)), (pos, cpg(Base::G))])
         .collect();
 
     let mut legacy = original.clone();
@@ -809,10 +805,10 @@ fn build_cpg_calls(record: &RawBamRecord, seq: &[u8]) -> FxHashMap<u32, RastairC
         };
         match (current_base, next_base) {
             (C, G) => {
-                calls.insert(pos_in_ref, RastairCall::Cpg { methylated: Some(true), base: C });
+                calls.insert(pos_in_ref, cpg(C));
             }
             (C, A) => {
-                calls.insert(pos_in_ref + 1, RastairCall::Cpg { methylated: Some(true), base: G });
+                calls.insert(pos_in_ref + 1, cpg(G));
             }
             _ => {}
         }
@@ -852,13 +848,13 @@ fn xm_only_marks_called_cpg_positions() -> Result<()> {
 
         // For OB: look for CA (methylation evidence for G on next pos)
         if strand == Strand::OB && current_base == C && next_base == A && cpg_count == 0 {
-            calls.insert(pos_in_ref + 1, RastairCall::Cpg { methylated: Some(true), base: G });
+            calls.insert(pos_in_ref + 1, cpg(G));
             cpg_count += 1;
             break;
         }
         // For OT: look for TG (methylation evidence for C)
         if strand == Strand::OT && current_base == T && next_base == G && cpg_count == 0 {
-            calls.insert(pos_in_ref, RastairCall::Cpg { methylated: Some(true), base: C });
+            calls.insert(pos_in_ref, cpg(C));
             cpg_count += 1;
             break;
         }
@@ -896,16 +892,20 @@ fn xm_includes_denovo_cpg_methylation() -> Result<()> {
     let mut found = false;
     for (pos_in_read, pos_in_ref) in matched(&record) {
         let observed = Base::from(seq[pos_in_read]);
+        // Beside its partner in the read, as a read shows a CpG only there.
         let is_evidence = match strand {
-            Strand::OT => observed == T,
-            Strand::OB => observed == A,
+            Strand::OT => observed == T && seq.get(pos_in_read + 1) == Some(&b'G'),
+            Strand::OB => {
+                observed == A
+                    && pos_in_read.checked_sub(1).and_then(|at| seq.get(at)) == Some(&b'C')
+            }
         };
         if is_evidence {
             let base = match strand {
                 Strand::OT => C,
                 Strand::OB => G,
             };
-            calls.insert(pos_in_ref, RastairCall::DeNovoCpg { methylated: Some(true), base });
+            calls.insert(pos_in_ref, de_novo(base));
             found = true;
             break;
         }
@@ -940,16 +940,20 @@ fn standard_mode_includes_denovo_cpg() -> Result<()> {
     let mut expected_pos = None;
     for (pos_in_read, pos_in_ref) in matched(&record) {
         let observed = Base::from(seq[pos_in_read]);
+        // Beside its partner in the read, as a read shows a CpG only there.
         let is_evidence = match strand {
-            Strand::OT => observed == T,
-            Strand::OB => observed == A,
+            Strand::OT => observed == T && seq.get(pos_in_read + 1) == Some(&b'G'),
+            Strand::OB => {
+                observed == A
+                    && pos_in_read.checked_sub(1).and_then(|at| seq.get(at)) == Some(&b'C')
+            }
         };
         if is_evidence {
             let base = match strand {
                 Strand::OT => C,
                 Strand::OB => G,
             };
-            calls.insert(pos_in_ref, RastairCall::DeNovoCpg { methylated: Some(true), base });
+            calls.insert(pos_in_ref, de_novo(base));
             expected_pos = Some(u32::try_from(pos_in_read)?);
             break;
         }
@@ -982,16 +986,20 @@ fn xm_denovo_uses_context_letters() -> Result<()> {
     let mut denovo_ref_pos = None;
     for (pos_in_read, pos_in_ref) in matched(&record) {
         let observed = Base::from(seq[pos_in_read]);
+        // Beside its partner in the read, as a read shows a CpG only there.
         let is_evidence = match strand {
-            Strand::OT => observed == T,
-            Strand::OB => observed == A,
+            Strand::OT => observed == T && seq.get(pos_in_read + 1) == Some(&b'G'),
+            Strand::OB => {
+                observed == A
+                    && pos_in_read.checked_sub(1).and_then(|at| seq.get(at)) == Some(&b'C')
+            }
         };
         if is_evidence {
             let base = match strand {
                 Strand::OT => C,
                 Strand::OB => G,
             };
-            calls.insert(pos_in_ref, RastairCall::DeNovoCpg { methylated: Some(true), base });
+            calls.insert(pos_in_ref, de_novo(base));
             denovo_ref_pos = Some(pos_in_ref);
             break;
         }
@@ -1045,10 +1053,7 @@ fn golden_ot_forward_legacy_and_standard_agree() -> Result<()> {
     //   Read[2] = T → methylation evidence on OT
     // Ref pos 6103092 (read offset 14): methylated
     //   Read[14] = T → methylation evidence on OT
-    let calls = FxHashMap::from_iter([
-        (6103080, RastairCall::Cpg { base: C, methylated: Some(true) }),
-        (6103092, RastairCall::Cpg { base: C, methylated: Some(true) }),
-    ]);
+    let calls = FxHashMap::from_iter([(6103080, cpg(C)), (6103092, cpg(C))]);
 
     let ref_bases = FxHashMap::from_iter([(6103080, C), (6103081, G), (6103092, C), (6103093, G)]);
     let ref_lookup = |pos: u32| -> Option<Base> { ref_bases.get(&pos).copied() };
@@ -1118,10 +1123,7 @@ fn golden_denovo_legacy_and_standard_agree() -> Result<()> {
     // Make it a DeNovoCpg with CHG context:
     // OB context looks at ref[pos-1] and ref[pos-2] (complement perspective)
     // ref[pos-1]=T, ref[pos-2]=C → CHG (second base back is C)
-    let calls = FxHashMap::from_iter([(
-        6103081_u32,
-        RastairCall::DeNovoCpg { base: G, methylated: Some(true) },
-    )]);
+    let calls = FxHashMap::from_iter([(6103081_u32, de_novo(G))]);
     let ref_bases = FxHashMap::from_iter([
         (6103079_u32, C), // pos-2 → C → CHG
         (6103080, T),     // pos-1 → T (complement=A, not G, so not CpG)
@@ -1178,10 +1180,7 @@ fn denovo_all_contexts_both_strands() -> Result<()> {
 
     // OB de-novo CpG context: ref[pos-1]==C → CpG
     {
-        let calls = FxHashMap::from_iter([
-            (6103081_u32, RastairCall::DeNovoCpg { base: G, methylated: Some(true) }),
-            (6103093, RastairCall::DeNovoCpg { base: G, methylated: Some(false) }),
-        ]);
+        let calls = FxHashMap::from_iter([(6103081_u32, de_novo(G)), (6103093, de_novo(G))]);
         let ref_bases = FxHashMap::from_iter([
             (6103080_u32, C), // pos-1 for 6103081 → CpG
             (6103081, G),
@@ -1199,10 +1198,7 @@ fn denovo_all_contexts_both_strands() -> Result<()> {
 
     // OB de-novo CHG context: ref[pos-1]!=C, ref[pos-2]==C → CHG
     {
-        let calls = FxHashMap::from_iter([
-            (6103081_u32, RastairCall::DeNovoCpg { base: G, methylated: Some(true) }),
-            (6103093, RastairCall::DeNovoCpg { base: G, methylated: Some(false) }),
-        ]);
+        let calls = FxHashMap::from_iter([(6103081_u32, de_novo(G)), (6103093, de_novo(G))]);
         let ref_bases = FxHashMap::from_iter([
             (6103079_u32, C), // pos-2 for 6103081 → CHG
             (6103080, T),     // pos-1 ≠ C
@@ -1222,10 +1218,7 @@ fn denovo_all_contexts_both_strands() -> Result<()> {
 
     // OB de-novo CHH context: ref[pos-1]!=C, ref[pos-2]!=C → CHH
     {
-        let calls = FxHashMap::from_iter([
-            (6103081_u32, RastairCall::DeNovoCpg { base: G, methylated: Some(true) }),
-            (6103093, RastairCall::DeNovoCpg { base: G, methylated: Some(false) }),
-        ]);
+        let calls = FxHashMap::from_iter([(6103081_u32, de_novo(G)), (6103093, de_novo(G))]);
         let ref_bases = FxHashMap::from_iter([
             (6103079_u32, A), // pos-2 ≠ C
             (6103080, T),     // pos-1 ≠ C
@@ -1252,10 +1245,7 @@ fn denovo_all_contexts_both_strands() -> Result<()> {
 
     // OT de-novo CpG context: ref[pos+1]==G → CpG
     {
-        let calls = FxHashMap::from_iter([
-            (6103080_u32, RastairCall::DeNovoCpg { base: C, methylated: Some(true) }),
-            (6103092, RastairCall::DeNovoCpg { base: C, methylated: Some(true) }),
-        ]);
+        let calls = FxHashMap::from_iter([(6103080_u32, de_novo(C)), (6103092, de_novo(C))]);
         let ref_bases = FxHashMap::from_iter([
             (6103080_u32, C),
             (6103081, G), // pos+1 → CpG
@@ -1273,10 +1263,7 @@ fn denovo_all_contexts_both_strands() -> Result<()> {
 
     // OT de-novo CHG context: ref[pos+1]!=G, ref[pos+2]==G → CHG
     {
-        let calls = FxHashMap::from_iter([
-            (6103080_u32, RastairCall::DeNovoCpg { base: C, methylated: Some(true) }),
-            (6103092, RastairCall::DeNovoCpg { base: C, methylated: Some(true) }),
-        ]);
+        let calls = FxHashMap::from_iter([(6103080_u32, de_novo(C)), (6103092, de_novo(C))]);
         let ref_bases = FxHashMap::from_iter([
             (6103080_u32, C),
             (6103081, A), // pos+1 ≠ G
@@ -1296,10 +1283,7 @@ fn denovo_all_contexts_both_strands() -> Result<()> {
 
     // OT de-novo CHH context: ref[pos+1]!=G, ref[pos+2]!=G → CHH
     {
-        let calls = FxHashMap::from_iter([
-            (6103080_u32, RastairCall::DeNovoCpg { base: C, methylated: Some(true) }),
-            (6103092, RastairCall::DeNovoCpg { base: C, methylated: Some(true) }),
-        ]);
+        let calls = FxHashMap::from_iter([(6103080_u32, de_novo(C)), (6103092, de_novo(C))]);
         let ref_bases = FxHashMap::from_iter([
             (6103080_u32, C),
             (6103081, A), // pos+1 ≠ G
@@ -1343,14 +1327,12 @@ fn golden_indel_read_legacy_and_standard_agree() -> Result<()> {
     // Ref pos 6106229 (read offset 9): OT C side
     //   Read[9] = T → methylation evidence → methylated
     // Ref pos 6106300 (read offset 79): OT C side, AFTER the deletion
-    //   Read[79] = C → target base → unmethylated
+    //   Read[79] = C, the read's last base: its partner is past the read's
+    //   end, so the read does not show this CpG
     assert_eq!(Base::from(seq[9]), T, "read[9] should be T (methylation evidence)");
     assert_eq!(Base::from(seq[79]), C, "read[79] should be C (unmethylated, after deletion)");
 
-    let calls = FxHashMap::from_iter([
-        (6106229_u32, RastairCall::Cpg { base: C, methylated: Some(true) }),
-        (6106300, RastairCall::Cpg { base: C, methylated: Some(false) }),
-    ]);
+    let calls = FxHashMap::from_iter([(6106229_u32, cpg(C)), (6106300, cpg(C))]);
     let ref_bases =
         FxHashMap::from_iter([(6106229_u32, C), (6106230, G), (6106300, C), (6106301, G)]);
     let ref_lookup = |pos: u32| -> Option<Base> { ref_bases.get(&pos).copied() };
@@ -1363,8 +1345,8 @@ fn golden_indel_read_legacy_and_standard_agree() -> Result<()> {
     assert_eq!(xm_tag.len(), seq.len());
     let xm_annotations: Vec<(usize, char)> =
         xm_tag.chars().enumerate().filter(|(_, c)| *c != '.').collect();
-    // Position 9 = Z (methylated), position 79 = z (unmethylated, AFTER deletion)
-    assert_compact_debug_snapshot!(xm_annotations, @"[(9, 'Z'), (79, 'z')]");
+    // Position 9 = Z (methylated); 79 has no partner on the read
+    assert_compact_debug_snapshot!(xm_annotations, @"[(9, 'Z')]");
 
     // === Standard mode ===
     let mut standard_record = record.clone();
@@ -1421,15 +1403,9 @@ fn all_four_flags_consistent_annotations() -> Result<()> {
 
         // Build calls appropriate for this strand
         let calls = if strand == Strand::OT {
-            FxHashMap::from_iter([(
-                6103080_u32,
-                RastairCall::Cpg { base: C, methylated: Some(true) },
-            )])
+            FxHashMap::from_iter([(6103080_u32, cpg(C))])
         } else {
-            FxHashMap::from_iter([(
-                6103081_u32,
-                RastairCall::Cpg { base: G, methylated: Some(true) },
-            )])
+            FxHashMap::from_iter([(6103081_u32, cpg(G))])
         };
 
         // === Legacy ===

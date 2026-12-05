@@ -10,7 +10,7 @@
 //! only decides whether the position is a CpG site, and a CpG without a beta
 //! (`methylated: None`) is one too. Per-read methylation comes from the
 //! observed base alone: T at an OT C, A at an OB G
-//! ([`CpgSide::read_methylated`], which `per-read` shares).
+//! ([`CpgSide::read`], which `per-read` shares).
 //!
 //! **MM/ML and XM count different reads.** MM/ML only encode modifications at
 //! C bases of the stored SEQ, and of two mates overlapping a CpG only one has
@@ -53,7 +53,7 @@ use crate::{
         CliRegionInput, cli,
         file_helpers::{FastaReader, open_fasta},
     },
-    vcf::CpgSide,
+    vcf::{CpgOrigin, CpgRead, CpgSide},
 };
 use clap::{Parser, value_parser};
 use clio::ClioPath;
@@ -73,6 +73,7 @@ use seqair::{
 };
 use seqair_types::{Base, IupacBase, Pos0, QPos, SmallVec, Strand};
 use std::{
+    cell::OnceCell,
     fmt,
     io::{self, Write as _},
     num::NonZeroU8,
@@ -723,9 +724,7 @@ impl Worker {
         let pad = 2u64;
         let ref_start = span.start.saturating_sub(pad);
         let ref_seq = match &mut self.fasta {
-            Some(fasta)
-                if calls.values().any(|call| matches!(call, RastairCall::DeNovoCpg { .. })) =>
-            {
+            Some(fasta) if calls.values().any(|call| call.origin() == CpgOrigin::DeNovo) => {
                 let ref_end = span.end.saturating_add(pad).min(length);
                 fasta
                     .fetch_seq(&region.contig, ref_start, ref_end)
@@ -843,40 +842,62 @@ fn set_base(record: &mut RawBamRecord, qpos: QPos, base: Base) -> Result<()> {
     record.set_base(qpos, IupacBase::from(base)).wrap_err("failed to rewrite a methylated base")
 }
 
-/// Build per-read-position XM annotations for legacy mode.
-///
-/// For each position in the read that overlaps a CpG call (ref or de-novo),
-/// determines whether it's methylated and what the reference context is
-/// (CpG/CHG/CHH) so the XM tag uses the correct letter.
+/// A CpG position a read shows ([`RastairCall::read`]).
+struct CpgTag {
+    /// Index into the stored SEQ.
+    qpos: QPos,
+    /// The reference position.
+    pos: u32,
+    methylated: bool,
+    origin: CpgOrigin,
+}
+
+/// The CpG positions `record`, on `strand`, shows of `calls`; `seq` is its
+/// stored SEQ, decoded at the first call the read covers. Both modes tag
+/// these, so they tag the same bases.
+fn cpg_tags<'a>(
+    calls: &'a FxHashMap<u32, RastairCall>,
+    record: &'a RawBamRecord,
+    strand: Strand,
+    seq: &'a OnceCell<Vec<u8>>,
+) -> impl Iterator<Item = CpgTag> + 'a {
+    aligned_bases(record).filter_map(move |MatchPosition { qpos, rpos, .. }| {
+        let pos = rpos.as_u32();
+        let call = calls.get(&pos)?;
+        let seq = seq.get_or_init(|| decoded_seq(record));
+        let methylated = match call.read(strand, seq, qpos.as_usize(), record.qname(), pos)? {
+            CpgRead::Methylated => true,
+            CpgRead::Unmethylated => false,
+            CpgRead::OtherAllele => return None,
+        };
+        Some(CpgTag { qpos, pos, methylated, origin: call.origin() })
+    })
+}
+
+/// Build per-read-position XM annotations for legacy mode: the bases
+/// [`cpg_tags`] gives, with the reference context of a de-novo CpG (CpG,
+/// CHG or CHH) so the XM tag uses its letter.
 fn build_legacy_annotations(
     calls: &FxHashMap<u32, RastairCall>,
     record: &RawBamRecord,
     strand: Strand,
     ref_base: impl Fn(u32) -> Option<Base>,
 ) -> FxHashMap<usize, XmAnnotation> {
-    let mut annotations = FxHashMap::default();
-    let side = CpgSide::converted_on(strand);
-
-    for MatchPosition { qpos, rpos, .. } in aligned_bases(record) {
-        let pos_in_ref = rpos.as_u32();
-        let is_denovo = match calls.get(&pos_in_ref) {
-            Some(RastairCall::Cpg { .. }) => false,
-            Some(RastairCall::DeNovoCpg { .. }) => true,
-            _ => continue,
-        };
-
-        let Some(base) = record.base_at(qpos).map(IupacBase::to_base) else { continue };
-        if let Some(methylated) = side.read_methylated(base) {
-            let context = if is_denovo {
-                determine_context(pos_in_ref, strand, &ref_base)
-            } else {
-                MethylationContext::CpG
+    cpg_tags(calls, record, strand, &OnceCell::new())
+        .map(|CpgTag { qpos, pos, methylated, origin }| {
+            let context = match origin {
+                CpgOrigin::Original => MethylationContext::CpG,
+                CpgOrigin::DeNovo => determine_context(pos, strand, &ref_base),
             };
-            annotations.insert(qpos.as_usize(), XmAnnotation { methylated, context });
-        }
-    }
+            (qpos.as_usize(), XmAnnotation { methylated, context })
+        })
+        .collect()
+}
 
-    annotations
+fn decoded_seq(record: &RawBamRecord) -> Vec<u8> {
+    let mut seq = Vec::with_capacity(record.seq_len());
+    record.decode_seq_into(&mut seq);
+    seq
 }
 
 struct MethylatedInfo {
@@ -895,24 +916,18 @@ fn get_methylated_positions(
     // bases (T for OT at C, A for OB at G) are also defined in + strand terms,
     // and the aligned pairs index the stored SEQ. So we work entirely in stored
     // orientation — no reverse-complement needed.
-    let mut seq = Vec::with_capacity(record.seq_len());
-    record.decode_seq_into(&mut seq);
-    let mut methylated_positions = SmallVec::new();
-    let side = CpgSide::converted_on(strand);
-
-    for MatchPosition { qpos, rpos, .. } in aligned_bases(record) {
-        match calls.get(&rpos.as_u32()) {
-            Some(RastairCall::Cpg { .. } | RastairCall::DeNovoCpg { .. }) => {}
-            _ => continue,
-        }
-
-        let Some(base) = seq.get_mut(qpos.as_usize()) else { continue };
-        if side.read_methylated(Base::from(*base)) == Some(true) {
-            *base = *side.unmod_base();
-            methylated_positions.push(qpos);
+    let seq = OnceCell::new();
+    let methylated_positions: SmallVec<QPos, 10> = cpg_tags(calls, record, strand, &seq)
+        .filter(|tag| tag.methylated)
+        .map(|tag| tag.qpos)
+        .collect();
+    let mut seq = seq.into_inner().unwrap_or_else(|| decoded_seq(record));
+    let unmod_base = CpgSide::converted_on(strand).unmod_base();
+    for qpos in &methylated_positions {
+        if let Some(base) = seq.get_mut(qpos.as_usize()) {
+            *base = *unmod_base;
         }
     }
-
     MethylatedInfo { seq, methylated_positions }
 }
 
