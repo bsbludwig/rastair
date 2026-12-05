@@ -11,7 +11,7 @@ use super::haplotag::{INDEL_FLANK, PhasedSite};
 use crate::{
     bed::{
         rastair1::{CpgRow, VcfKeys as BedRowKeys, VcfRecord},
-        reader::{RastairBedReader, RastairCall},
+        reader::{RastairBedReader, RastairCall, calls_by_pos},
     },
     io::{formats::FromFileExtension as _, vcf_writer::VcfFormat},
     sequence::Region,
@@ -102,10 +102,16 @@ impl CallsReader {
         }
     }
 
-    /// The calls in `region`. `contig_len` bounds the reference an indel's
-    /// haplotypes are spelled with.
+    /// The calls in `region` and a base to either side, where the row of a
+    /// partner of a CpG in it is ([`calls_by_pos`]). `contig_len` bounds the
+    /// reference an indel's haplotypes are spelled with.
     pub(super) fn query(&mut self, region: &Region, contig_len: u64) -> Result<Calls> {
-        match self {
+        let region = Region {
+            contig: region.contig.clone(),
+            start: region.start.saturating_sub(1),
+            end: region.end.saturating_add(1).min(contig_len),
+        };
+        let Calls { by_pos, phased } = match self {
             Self::Bed(reader) => {
                 let region = region
                     .clone()
@@ -118,10 +124,11 @@ impl CallsReader {
                     .into_iter()
                     .map(|call| (call.pos, call.call))
                     .collect();
-                Ok(Calls { by_pos, phased: Vec::new() })
+                Calls { by_pos, phased: Vec::new() }
             }
-            Self::Vcf(calls) => calls.query(region, contig_len),
-        }
+            Self::Vcf(calls) => calls.query(&region, contig_len)?,
+        };
+        Ok(Calls { by_pos: calls_by_pos(by_pos), phased })
     }
 }
 
@@ -265,8 +272,37 @@ fn phased_site(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bam::haplotag::SiteAlleles;
+    use crate::{
+        bam::haplotag::SiteAlleles,
+        bed::reader::{ConvertedReads, CpgCall},
+    };
     use seqair_types::Base::{self, A, C, G};
+
+    /// A read whose last aligned base is a CpG's `C` (its `G` soft-clipped)
+    /// spans only the `C`, but the `G`'s row still settles the `C`'s side: a
+    /// `C/T` beside an `A/G` is not shared.
+    #[test]
+    fn a_query_reads_the_partner_row_past_its_end() -> Result<()> {
+        use std::io::Write as _;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("calls.bed.gz");
+        let level = bgzf::CompressionLevel::try_from(6).map_err(|e| eyre!("{e}"))?;
+        let mut bed = bgzf::Writer::new(std::fs::File::create(&path)?, level);
+        writeln!(bed, "chr1\t100\t101\t.\t0.40\t+\t6\t4\t10\t0\t20\tC/T\t40\t40\tREF")?;
+        writeln!(bed, "chr1\t101\t102\t.\t0.40\t-\t6\t4\t10\t0\t20\tA/G\t40\t40\tREF")?;
+        bed.finish().map_err(|e| eyre!("{e}"))?;
+        let tabix = std::process::Command::new("tabix").args(["-p", "bed"]).arg(&path).output()?;
+        color_eyre::eyre::ensure!(tabix.status.success(), "tabix failed");
+
+        let mut calls = CallsReader::open(&path, Path::new("unused.fa"))?;
+        let region = Region { contig: "chr1".into(), start: 90, end: 101 };
+        let calls = calls.query(&region, 1_000)?;
+        let Some(RastairCall::Cpg(c)) = calls.by_pos.get(&100) else {
+            color_eyre::eyre::bail!("no CpG at 100: {:?}", calls.by_pos)
+        };
+        assert_eq!(c.converted, ConvertedReads::Methylated);
+        Ok(())
+    }
 
     /// What `read` makes of each VCF data line (columns separated by
     /// spaces), with the record's 0-based position.
@@ -329,12 +365,17 @@ mod tests {
                 Ok(CpgRow::from_vcf(&keys.row, record)?.map(|row| RastairCall::new(&row)))
             },
         )?;
-        let calls: Vec<String> = calls.iter().map(|call| format!("{call:?}")).collect();
-        let cpg = |side: &str, origin: &str, converted: &str| {
-            format!(
-                "Some(Cpg(CpgCall {{ side: {side}, origin: {origin}, converted: {converted} }}))"
-            )
-        };
+        let calls: Vec<String> = calls
+            .iter()
+            .map(|call| match call {
+                Some(RastairCall::Cpg(CpgCall { side, origin, converted, .. })) => {
+                    format!("{side:?} {origin:?} {converted:?}")
+                }
+                other => format!("{other:?}"),
+            })
+            .collect();
+        let cpg =
+            |side: &str, origin: &str, converted: &str| format!("{side} {origin} {converted}");
         let shared = |beta: u16| format!("Shared {{ beta: BetaHundredths({beta}) }}");
         assert_eq!(
             calls,

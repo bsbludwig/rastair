@@ -7,6 +7,7 @@ use color_eyre::{
     eyre::{Context as _, ContextCompat as _, bail},
 };
 use noodles::{core::Region, tabix};
+use rustc_hash::FxHashMap;
 use seqair_types::{Base, Probability, SmallVec, SmolStr, Strand};
 use std::{fs::File, path::Path};
 use tracing::{instrument, warn};
@@ -141,6 +142,8 @@ pub struct CpgCall {
     /// The side the row's β is read on, by its strand column.
     pub side: CpgSide,
     pub origin: CpgOrigin,
+    /// The genotype's bases.
+    pub alleles: [Base; 2],
     pub converted: ConvertedReads,
 }
 
@@ -157,7 +160,8 @@ pub enum ConvertedReads {
     /// so a converted read is the CpG's with probability `β/(1 + β)`, which
     /// makes `m·β/(1 + β) = m − (m + u)/2` of them, the caller's methylated
     /// count. Which ones is drawn per read ([`drawn`]). A CpG no read shows
-    /// has β 0.
+    /// has β 0. A het the partner's position shares is not
+    /// ([`settle_partners`]).
     Shared { beta: BetaHundredths },
 }
 
@@ -195,7 +199,7 @@ impl RastairCall {
             ConvertedReads::Methylated
         };
         let origin = if row.de_novo { CpgOrigin::DeNovo } else { CpgOrigin::Original };
-        Self::Cpg(CpgCall { side, origin, converted })
+        Self::Cpg(CpgCall { side, origin, alleles, converted })
     }
 
     /// A reference CpG on `side` that no row describes.
@@ -203,6 +207,7 @@ impl RastairCall {
         Self::Cpg(CpgCall {
             side,
             origin: CpgOrigin::Original,
+            alleles: [side.unmod_base(); 2],
             converted: ConvertedReads::Methylated,
         })
     }
@@ -243,6 +248,57 @@ impl RastairCall {
             ) if !drawn(name, pos, *beta) => CpgRead::OtherAllele,
             (Self::Cpg(_), read) => read,
         })
+    }
+}
+
+/// The calls at their positions, the first of a position's, with
+/// [`settle_partners`] applied. `calls` must reach a base past the reads they
+/// are for, where a partner's row may be.
+pub(crate) fn calls_by_pos(
+    calls: impl IntoIterator<Item = (u32, RastairCall)>,
+) -> FxHashMap<u32, RastairCall> {
+    let mut by_pos = FxHashMap::default();
+    for (pos, call) in calls {
+        by_pos.entry(pos).or_insert(call);
+    }
+    settle_partners(&mut by_pos);
+    by_pos
+}
+
+/// A shared side is not where the partner's position is a het with the
+/// partner base as one allele: there the chromosome with the converted base
+/// has another base beside it (a `C/T` beside a `G/A` the caller writes as a
+/// CpG pairs `CG` and `TA`; paired `CA` and `TG`, it would be lost), so its
+/// reads do not look methylated, as the caller finds
+/// (`PileupMetrics::unconfounded`).
+// shortcut: a partner an insertion makes has no row here, so its side stays
+// shared; settle it once a row records such a partner.
+fn settle_partners(calls: &mut FxHashMap<u32, RastairCall>) {
+    let unshared: SmallVec<u32, 4> = calls
+        .iter()
+        .filter_map(|(&pos, call)| {
+            let RastairCall::Cpg(cpg @ CpgCall { converted: ConvertedReads::Shared { .. }, .. }) =
+                call
+            else {
+                return None;
+            };
+            let partner_pos = match cpg.side {
+                CpgSide::C => pos.checked_add(1)?,
+                CpgSide::G => pos.checked_sub(1)?,
+            };
+            let Some(RastairCall::Cpg(CpgCall { alleles: [first, second], .. })) =
+                calls.get(&partner_pos)
+            else {
+                return None;
+            };
+            let partner = cpg.side.adjacent_base();
+            (first != second && (*first == partner || *second == partner)).then_some(pos)
+        })
+        .collect();
+    for pos in unshared {
+        if let Some(RastairCall::Cpg(cpg)) = calls.get_mut(&pos) {
+            cpg.converted = ConvertedReads::Methylated;
+        }
     }
 }
 
@@ -455,6 +511,10 @@ mod tests {
                     CpgCall {
                         side: C,
                         origin: DeNovo,
+                        alleles: [
+                            C,
+                            C,
+                        ],
                         converted: Methylated,
                     },
                 ),
@@ -466,6 +526,10 @@ mod tests {
                     CpgCall {
                         side: C,
                         origin: Original,
+                        alleles: [
+                            C,
+                            C,
+                        ],
                         converted: Methylated,
                     },
                 ),
@@ -477,6 +541,10 @@ mod tests {
                     CpgCall {
                         side: G,
                         origin: Original,
+                        alleles: [
+                            G,
+                            G,
+                        ],
                         converted: Methylated,
                     },
                 ),
@@ -516,6 +584,37 @@ mod tests {
         // genotype here (a hom `G>A` next door loses a `C/C`'s CpG).
         assert_eq!(converted(call(".", "C/C")?), None);
         assert_eq!(converted(call(".", "T/T")?), None);
+        Ok(())
+    }
+
+    /// A het at a CpG's position whose partner's position is a het with the
+    /// partner base is not shared: the converted base's chromosome has the
+    /// other base beside it. Beside a homozygous partner, or none written, it
+    /// is.
+    #[test]
+    fn a_het_partner_unshares_a_side() -> Result<()> {
+        let row = |pos: u32, strand: &str, genotype: &str| -> Result<(u32, RastairCall)> {
+            let line = format!(
+                "chr19\t{pos}\t{}\t.\t0.25\t{strand}\t20\t0\t18\t0\t38\t{genotype}\t40\t40\tREF",
+                pos + 1
+            );
+            Ok((pos, SimpleRastairBedRecord::from_bed_line(&line)?.call))
+        };
+        let converted = |calls: &FxHashMap<u32, RastairCall>, pos: u32| match calls.get(&pos) {
+            Some(RastairCall::Cpg(cpg)) => Some(cpg.converted),
+            _ => None,
+        };
+        let shared = Some(ConvertedReads::Shared { beta: BetaHundredths(25) });
+        let methylated = Some(ConvertedReads::Methylated);
+
+        let calls = calls_by_pos([row(100, "+", "C/T")?, row(101, "-", "A/G")?]);
+        assert_eq!((converted(&calls, 100), converted(&calls, 101)), (methylated, methylated));
+        let calls = calls_by_pos([row(100, "+", "C/T")?, row(101, "-", "G/G")?]);
+        assert_eq!((converted(&calls, 100), converted(&calls, 101)), (shared, methylated));
+        let calls = calls_by_pos([row(100, "+", "C/C")?, row(101, "-", "A/G")?]);
+        assert_eq!((converted(&calls, 100), converted(&calls, 101)), (methylated, shared));
+        let calls = calls_by_pos([row(100, "+", "C/T")?]);
+        assert_eq!(converted(&calls, 100), shared);
         Ok(())
     }
 

@@ -2,7 +2,7 @@ use crate::utils::{MappingQuality, MappingQualityExt};
 use crate::{
     bed::{
         per_read::{BedReadsParams, PerRead},
-        reader::{RastairBedReader, RastairCall},
+        reader::{RastairBedReader, RastairCall, calls_by_pos},
     },
     call::variant_calling::{Pairing, ReadFlags},
     runtime::{
@@ -318,7 +318,7 @@ pub(crate) fn for_each_owned_record(
             .wrap_err("Failed to convert segment region for querying calls")
             .this_is_a_bug()?;
         let vec = calls_reader.query(&region).wrap_err("Failed to query calls BED file")?;
-        vec.into_iter().map(|record| (record.pos, record.call)).collect()
+        calls_by_pos(vec.into_iter().map(|record| (record.pos, record.call)))
     } else {
         FxHashMap::default()
     };

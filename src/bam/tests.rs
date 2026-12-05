@@ -114,9 +114,11 @@ fn cpg(base: Base) -> RastairCall {
 
 /// A de-novo CpG whose row's side is that of `base`.
 fn de_novo(base: Base) -> RastairCall {
+    let side = CpgSide::of_base(base).expect("a CpG base");
     RastairCall::Cpg(crate::bed::reader::CpgCall {
-        side: CpgSide::of_base(base).expect("a CpG base"),
+        side,
         origin: CpgOrigin::DeNovo,
+        alleles: [side.unmod_base(); 2],
         converted: crate::bed::reader::ConvertedReads::Methylated,
     })
 }
