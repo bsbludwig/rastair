@@ -952,6 +952,178 @@ fn an_unmethylated_cpg_keeps_its_tags() -> Result<()> {
     Ok(())
 }
 
+/// Per CpG row, the reads `bam legacy` tags add up to the row's counts, and
+/// `per-read`'s lists to the same: at a plain CpG, a de-novo one and one whose
+/// two positions are hets (`CG` and `TA`) exactly; at a het whose allele is the
+/// side's converted base the unmethylated count exactly, and the methylated
+/// one, which halves the side's reads, within the noise of the per-read draw.
+/// A lost CpG, by a homozygous SNV or by two hets (`CA` and `TG`), tags
+/// nothing.
+#[test]
+fn tags_add_up_to_the_calls() -> Result<()> {
+    use color_eyre::eyre::OptionExt as _;
+    use std::collections::BTreeMap;
+    use utils::scenario::{Hap, Scenario};
+    const PLAIN: usize = 450;
+    const HET_PAIR: usize = 580;
+    const SHARED: usize = 700;
+    const SPLIT_PAIR: usize = 820;
+    const DENOVO: usize = 950;
+    const LOST: usize = 1150;
+
+    let scenario = Scenario::new(1_600)
+        .reference_at(PLAIN, b"CG")
+        .reference_at(SHARED, b"CG")
+        .het(SHARED, b'T', Hap::Two)
+        .reference_at(DENOVO, b"TG")
+        .het(DENOVO, b'C', Hap::One)
+        .reference_at(LOST, b"CG")
+        .hom(LOST, b'T')
+        .reference_at(HET_PAIR, b"CG")
+        .het(HET_PAIR, b'T', Hap::Two)
+        .het(HET_PAIR + 1, b'A', Hap::Two)
+        .reference_at(SPLIT_PAIR, b"CG")
+        .het(SPLIT_PAIR, b'T', Hap::Two)
+        .het(SPLIT_PAIR + 1, b'A', Hap::One)
+        .tiled(0, 1_600, 10, 1)
+        .methylation_level(Hap::One, 0.7, 11)
+        .methylation_level(Hap::Two, 0.4, 13);
+    let dir = TempDir::new()?;
+    let fasta = scenario.write_fasta(dir.path())?;
+    let reads = dir.path().join("reads.bam");
+    scenario.write_bam(&reads)?;
+    let calls = dir.path().join("calls.bed.gz");
+    rastair()
+        .arg("call")
+        .arg("--fasta-file")
+        .arg(&fasta)
+        .arg(&reads)
+        .arg(scenario.region())
+        .arg("--bed")
+        .arg(&calls)
+        .silent()
+        .succeeds()?;
+    let mut text = String::new();
+    std::io::Read::read_to_string(
+        &mut rust_htslib::bgzf::Reader::from_path(&calls).wrap_err("open calls BED")?,
+        &mut text,
+    )?;
+    // Per position: strand, (mod, unmod), coverage, genotype.
+    let mut rows: BTreeMap<usize, (String, (usize, usize), usize, String)> = BTreeMap::new();
+    for line in text.lines().filter(|line| !line.starts_with('#')) {
+        let columns: Vec<&str> = line.split('\t').collect();
+        let column = |index: usize| {
+            columns.get(index).copied().ok_or_else(|| eyre!("BED row lacks column {index}: {line}"))
+        };
+        rows.insert(
+            column(1)?.parse()?,
+            (
+                column(5)?.to_owned(),
+                (column(7)?.parse()?, column(6)?.parse()?),
+                column(10)?.parse()?,
+                column(11)?.to_owned(),
+            ),
+        );
+    }
+
+    let legacy = dir.path().join("legacy.bam");
+    rastair()
+        .args(["bam", "legacy", "--fasta-file"])
+        .arg(&fasta)
+        .arg(&reads)
+        .arg(&calls)
+        .arg("--output")
+        .arg(&legacy)
+        .silent()
+        .succeeds()?;
+    let mut tagged: BTreeMap<usize, (usize, usize)> = BTreeMap::new();
+    // Per position, the reads showing the converted base beside the partner
+    // on the strand converting it: those a shared side draws from.
+    let mut converted: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut reader = bam::Reader::from_path(&legacy).wrap_err("open legacy BAM")?;
+    let mut record = bam::Record::new();
+    while let Some(result) = reader.read(&mut record) {
+        result?;
+        let Ok(bam::record::Aux::String(xm)) = record.aux(b"XM") else {
+            bail!("no XM on {}", record.pos())
+        };
+        let xm = xm.as_bytes().to_vec();
+        let seq = record.seq().as_bytes();
+        let top = record.is_first_in_template() != record.is_reverse();
+        for [in_read, in_ref] in record.aligned_pairs() {
+            let (at, pos) = (usize::try_from(in_read)?, usize::try_from(in_ref)?);
+            let (base, beside) = if top {
+                (b'T', at.checked_add(1).and_then(|i| seq.get(i)) == Some(&b'G'))
+            } else {
+                (b'A', at.checked_sub(1).and_then(|i| seq.get(i)) == Some(&b'C'))
+            };
+            if beside && seq.get(at) == Some(&base) {
+                *converted.entry(pos).or_default() += 1;
+            }
+            let counts = tagged.entry(pos).or_default();
+            match xm.get(at) {
+                Some(letter) if letter.is_ascii_uppercase() => counts.0 += 1,
+                Some(letter) if letter.is_ascii_lowercase() => counts.1 += 1,
+                _ => {}
+            }
+        }
+    }
+    tagged.retain(|_, counts| *counts != (0, 0));
+
+    let output = rastair()
+        .arg("per-read")
+        .arg("--fasta-file")
+        .arg(&fasta)
+        .arg(&reads)
+        .arg("--calls")
+        .arg(&calls)
+        .output()?;
+    ensure!(output.status.success(), "per-read failed: {}", output.stderr());
+    let mut listed: BTreeMap<usize, (usize, usize)> = BTreeMap::new();
+    for line in String::from_utf8(output.stdout)?.lines().filter(|line| !line.starts_with('#')) {
+        let columns: Vec<&str> = line.split('\t').collect();
+        let start: usize = columns.get(1).ok_or_eyre("no start")?.parse()?;
+        // Columns 11 to 15: mod_cpgs, unmod_cpgs, snp_cpgs, mod_denovos,
+        // unmod_denovos, as offsets from the read's start.
+        for (index, methylated) in [(11, true), (12, false), (14, true), (15, false)] {
+            let offsets = columns.get(index).copied().unwrap_or_default();
+            for offset in offsets.split(',').filter(|offset| !offset.is_empty()) {
+                let counts = listed.entry(start + offset.parse::<usize>()?).or_default();
+                if methylated { counts.0 += 1 } else { counts.1 += 1 }
+            }
+        }
+    }
+    ensure!(listed == tagged, "per-read lists {listed:?}, bam tags {tagged:?}");
+
+    for site in [PLAIN, HET_PAIR, SHARED, SPLIT_PAIR, DENOVO, LOST] {
+        for pos in [site, site + 1] {
+            let (strand, counts, _, genotype) =
+                rows.get(&pos).ok_or_else(|| eyre!("no BED row at {pos}:\n{text}"))?;
+            let tags = tagged.get(&pos).copied().unwrap_or_default();
+            let shared = pos == SHARED || pos == DENOVO;
+            match strand.as_str() {
+                "." => ensure!(tags == (0, 0), "lost CpG at {pos} tagged {tags:?}"),
+                _ if shared => {
+                    // Fixed by the read names: within three standard
+                    // deviations, √m/2 at most for m converted reads.
+                    let m = converted.get(&pos).copied().unwrap_or_default();
+                    let tolerance = (3 * m.isqrt()).div_ceil(2);
+                    ensure!(
+                        tags.1 == counts.1 && tags.0.abs_diff(counts.0) <= tolerance,
+                        "shared {genotype} at {pos}: tags {tags:?}, row {counts:?}"
+                    );
+                }
+                _ => ensure!(tags == *counts, "{genotype} at {pos}: tags {tags:?}, row {counts:?}"),
+            }
+        }
+    }
+    let rows_with_tags: Vec<usize> = tagged.keys().copied().collect();
+    let expected: Vec<usize> =
+        [PLAIN, HET_PAIR, SHARED, DENOVO].into_iter().flat_map(|site| [site, site + 1]).collect();
+    ensure!(rows_with_tags == expected, "tags at {rows_with_tags:?}, expected at {expected:?}");
+    Ok(())
+}
+
 /// `bam` streams the whole input, so every record comes out in input order,
 /// the unplaced unmapped reads at its end (`*` in `samtools idxstats`)
 /// included.
