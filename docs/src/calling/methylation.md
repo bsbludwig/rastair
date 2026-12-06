@@ -99,6 +99,18 @@ so the [pairwise counting](#both-positions-matter) already leaves them out.
 
 When a sample has lost a reference CpG, Rastair still writes both of its positions, with a missing `M5mC` and the `CPGlost` INFO flag.
 
+## CpGs and indels
+
+[Pairwise counting](#both-positions-matter) takes the partner base from the read itself, not from the reference, so it follows indels without special handling:
+
+- A read with a deletion at a CpG position has no base there and is not counted at that position.
+- At the other position, a read counts only if the base beside it in the read is the CpG partner.
+  Reads of an allele whose indel removes or separates the CpG are therefore left out, and the beta value comes from the reads of the allele that keeps the CpG.
+- A called insertion makes a de-novo CpG with the reference base beside it when it ends in `C` before a reference `G`, or starts with `G` after a reference `C`.
+  Inserted bases have no reference position, so only the reference position of such a CpG gets a beta value, and a CpG entirely inside an insertion is not reported.
+- A deletion that joins a `C` and a `G` across its gap makes no de-novo CpG.
+- A reference CpG removed by a homozygous deletion has no reads: it is written only under `--all`, with a missing `M5mC` and without the `CPGlost` flag, which only SNVs set.
+
 ## Beta value correction
 
 When a CpG also overlaps a heterozygous variant, then only the non-variant C/G bases are available for methylation. Where the variant allele is a T/A at a C/G position, respectively, this thus requires that we do not count the "genetic T/A alleles", but only the chemically converted T/A. Unfortunately, we do not know which ones are which, so rastair currently uses a simple heuristic: we assume a diploid genome, and thus half of all reads are expected to derive from the T/A allele, while the other half represents the C/G. We therefore only consider the _excess_ of T/A reads beyond half the reads observed as bona-fide "modified":

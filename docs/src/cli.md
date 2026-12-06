@@ -279,7 +279,7 @@ Only variants that pass all filters are written by default. Use `--all` to get a
 
    Note that VCF writing might use additional threads internally for compression. This can be overwritten with `--vcf-threads`.
 
-  Default value: `14`
+  Default value: `18`
   [env: `RASTAIR_THREADS`]
 
 
@@ -368,7 +368,7 @@ This will produce a bed file that list the methylation status of all CpGs in eve
 
    Note that VCF writing might use additional threads internally for compression. This can be overwritten with `--vcf-threads`.
 
-  Default value: `14`
+  Default value: `18`
 
 
 
@@ -422,7 +422,7 @@ Write modBAM with MM/ML tags as specified by the SAM 4.5 spec This will rewrite 
 
 * `-@`, `--threads <THREADS>` — Number of threads: `N - 1` rewrite records and `N` more compress the output, as `samtools view -@ N` does; three more read and inflate the input
 
-  Default value: `14`
+  Default value: `18`
 
 
 
@@ -461,7 +461,7 @@ Write BAM with "legacy" XR/XG/XM tags, compatible with tools like DRAGEN and Bis
 
 * `-@`, `--threads <THREADS>` — Number of threads: `N - 1` rewrite records and `N` more compress the output, as `samtools view -@ N` does; three more read and inflate the input
 
-  Default value: `14`
+  Default value: `18`
 
 
 
@@ -529,7 +529,7 @@ Convert between different file formats
 
 * `-@`, `--threads <TOTAL_THREADS>` — Total number of threads to use (e.g. for parallel compression)
 
-  Default value: `14`
+  Default value: `18`
   [env: `RASTAIR_THREADS`]
 
 
@@ -588,7 +588,7 @@ Prints the `--nOT` and `--nOB` arguments for `rastair call` that mask the read e
   Default value: `100000`
 * `-@`, `--threads <THREADS>` — Number of threads to use. Will use all available threads when not specified
 
-  Default value: `14`
+  Default value: `18`
 
 
 
