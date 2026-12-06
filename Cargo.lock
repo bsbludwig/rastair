@@ -578,9 +578,8 @@ dependencies = [
 
 [[package]]
 name = "compair"
-version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c42aa4923bfe7d24c382e521431c4e87559b1980832036cc456c7316e3fbc46e"
+version = "0.4.0"
+source = "git+https://github.com/Softleif/seqair.git?rev=df3a116c92e65875ecd7ebe2c51bcb3ac36ff08a#df3a116c92e65875ecd7ebe2c51bcb3ac36ff08a"
 dependencies = [
  "bytemuck",
  "fearless_simd",
@@ -827,7 +826,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -1273,7 +1272,7 @@ checksum = "3640c1c38b8e4e43584d8df18be5fc6b0aa314ce6ebf51b53313d4306cca8e46"
 dependencies = [
  "hermit-abi",
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -1792,7 +1791,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -2430,7 +2429,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.12.1",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -2499,14 +2498,13 @@ dependencies = [
 [[package]]
 name = "seqair-types"
 version = "0.4.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "58042bfccf0b29b5a470f4ec5aeb5fc1a2d2cb302dd54d9926112ca37dfa88bd"
+source = "git+https://github.com/Softleif/seqair.git?rev=df3a116c92e65875ecd7ebe2c51bcb3ac36ff08a#df3a116c92e65875ecd7ebe2c51bcb3ac36ff08a"
 dependencies = [
  "bytemuck",
  "fearless_simd",
  "fearless_simd_macros",
  "serde",
- "smallvec 2.0.0-beta.4",
+ "smallvec 2.0.0-rc.1",
  "smol_str",
  "thiserror 2.0.21",
  "winnow 1.0.5",
@@ -2629,19 +2627,12 @@ checksum = "149309498a5f7334b12ddae0cad8aba81ce785fe91755068867e017cf98fee46"
 
 [[package]]
 name = "smallvec"
-version = "2.0.0-beta.4"
+version = "2.0.0-rc.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d1a521aaffa9ff9b9f5c7f50a8eb60aebd11d6467d43684128d5552f6ce02003"
+checksum = "e3d021fcf0057090fef57c9807bd07e8fc22dfa0a6738ac1c3eff12ba580b500"
 dependencies = [
  "serde_core",
- "smallvec-macro",
 ]
-
-[[package]]
-name = "smallvec-macro"
-version = "0.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8aa3a1ebad7c7d912534fac818e45203fe094907e97806786285f8f440222e5a"
 
 [[package]]
 name = "smol_str"
@@ -2779,7 +2770,7 @@ dependencies = [
  "getrandom 0.4.3",
  "once_cell",
  "rustix 1.1.6",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -3381,7 +3372,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
