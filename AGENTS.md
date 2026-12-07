@@ -34,6 +34,7 @@ Area-specific knowledge lives in module doc comments; read the one for the code 
 | CpGs beside variants, β, read counts           | `src/call/process/denovo.rs`, `src/metrics/methylation.rs`      |
 | phasing                                        | `src/call/phasing.rs`, its `problem` and `solver` modules       |
 | measuring accuracy, comparing binaries         | `docs/measuring-accuracy.md`                                    |
+| indel accuracy experiments, what not to retry  | `docs/indel-accuracy-2026-12.md`                                |
 | readers, strand assignment                     | `src/sequence/readers.rs`, `docs/src/calling/strand-guesser.md` |
 | BAM rewriting, XM vs MM/ML, haplotype tags     | `src/bam.rs`, `src/bam/haplotag.rs`                             |
 | external tool tests                            | `tests/bam_external_tools.rs`, `Dockerfile.ci`                  |
