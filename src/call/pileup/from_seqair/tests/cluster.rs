@@ -483,7 +483,10 @@ fn a_fragment_is_its_mates_joined_where_they_overlap() {
     assert_eq!(
         placed,
         [
-            vec![(1000, 1014, seq(0..15), b"apart".to_vec()), (1030, 1049, seq(30..50), b"apart".to_vec())],
+            vec![
+                (1000, 1014, seq(0..15), b"apart".to_vec()),
+                (1030, 1049, seq(30..50), b"apart".to_vec())
+            ],
             vec![(1005, 1044, seq(5..45), b"before".to_vec())],
             vec![(1002, 1041, seq(2..42), b"inside".to_vec())],
             vec![(1000, 1039, seq(0..40), b"right".to_vec())],
@@ -507,8 +510,14 @@ fn kept_overlaps_score_both_mates_whole() {
     assert_eq!(
         placed,
         [
-            vec![(1002, 1041, seq(2..42), b"inside".to_vec()), (1012, 1031, seq(12..32), b"inside".to_vec())],
-            vec![(1000, 1019, seq(0..20), b"right".to_vec()), (1010, 1039, seq(10..40), b"right".to_vec())],
+            vec![
+                (1002, 1041, seq(2..42), b"inside".to_vec()),
+                (1012, 1031, seq(12..32), b"inside".to_vec())
+            ],
+            vec![
+                (1000, 1019, seq(0..20), b"right".to_vec()),
+                (1010, 1039, seq(10..40), b"right".to_vec())
+            ],
         ]
     );
 }
@@ -537,14 +546,20 @@ fn a_pair_is_joined_where_its_sequences_agree() {
     assert_eq!(joined(&[read_1(), misplaced]), (1000, 1042, seq(0..40)));
 
     let wrong = if seq(15..16) == [Base::A] { Base::C } else { Base::A };
-    let erroneous = |qual: u8| mate(b"pair", HAPLOTYPE_START + 10, 30, 147).with_qual(qual).with_base_at(5, wrong);
+    let erroneous = |qual: u8| {
+        mate(b"pair", HAPLOTYPE_START + 10, 30, 147).with_qual(qual).with_base_at(5, wrong)
+    };
     let mut unknown = seq(0..40);
     unknown[15] = Base::Unknown;
     assert_eq!(joined(&[read_1(), erroneous(40)]), (1000, 1039, unknown), "as good: neither");
     assert_eq!(joined(&[read_1(), erroneous(20)]), (1000, 1039, seq(0..40)), "worse: read 1's");
     let mut wrong_on_1 = seq(0..40);
     wrong_on_1[15] = wrong;
-    assert_eq!(joined(&[read_1().with_qual(20), erroneous(40)]), (1000, 1039, wrong_on_1), "better: read 2's");
+    assert_eq!(
+        joined(&[read_1().with_qual(20), erroneous(40)]),
+        (1000, 1039, wrong_on_1),
+        "better: read 2's"
+    );
 
     let inner = mate(b"pair", HAPLOTYPE_START + 10, 20, 99);
     let outer = mate(b"pair", HAPLOTYPE_START, 40, 147);

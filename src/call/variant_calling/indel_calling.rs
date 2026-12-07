@@ -280,16 +280,10 @@ mod tests {
         ];
         let cluster = Cluster::new(events.into_iter().collect()).expect("a cluster");
         // By haplotype: reference, insertion, deletion, both.
-        let both = ReadScores::new(
-            None,
-            MappingQuality::from_byte(60),
-            row4([-9.0, -4.5, -4.5, 0.0]),
-        );
-        let other = ReadScores::new(
-            None,
-            MappingQuality::from_byte(60),
-            row4([0.0, -0.3, -4.5, -4.5]),
-        );
+        let both =
+            ReadScores::new(None, MappingQuality::from_byte(60), row4([-9.0, -4.5, -4.5, 0.0]));
+        let other =
+            ReadScores::new(None, MappingQuality::from_byte(60), row4([0.0, -0.3, -4.5, -4.5]));
         let reads: Vec<_> = std::iter::repeat_n(both, 8).chain(std::iter::once(other)).collect();
         let scores = HaplotypeScores::new(cluster, reads.into()).expect("scores");
         let insertion = EventIdx::new(0).expect("event");

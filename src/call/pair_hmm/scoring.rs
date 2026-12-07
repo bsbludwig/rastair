@@ -283,8 +283,13 @@ fn prepare_with(
     let (haplotypes, slots) = if levels == CpgLevels::Profiled && substitutions_only {
         let anchors: SmallVec<usize, MAX_EVENTS> =
             cluster.events().iter().filter_map(window_anchor).collect();
-        let profiled =
-            with_profiled_cpgs(cluster.haplotypes(), &reference, &haplotypes, &anchors, &fragments)?;
+        let profiled = with_profiled_cpgs(
+            cluster.haplotypes(),
+            &reference,
+            &haplotypes,
+            &anchors,
+            &fragments,
+        )?;
         cluster.divergent_cpgs = profiled.masks;
         (profiled.kernel, profiled.slots)
     } else {
@@ -763,8 +768,10 @@ mod tests {
         let [reference, alt] =
             [HapIdx::REFERENCE, HapIdx::of_event(EventIdx::new(0).expect("event"))];
         let slots = [reference, alt].map(|hap| (hap, Levels::Shared));
-        let fragment =
-            fragment_of([mate_of(WINDOW, 0, 60, Strand::OT), mate_of(WINDOW, 3, 60, Strand::OT)], 1);
+        let fragment = fragment_of(
+            [mate_of(WINDOW, 0, 60, Strand::OT), mate_of(WINDOW, 3, 60, Strand::OT)],
+            1,
+        );
         let scored = |log10: [f64; 4]| {
             let scores = log10.map(Log10Likelihood::new);
             rows(&scores, &slots, std::slice::from_ref(&fragment)).expect("rows")
@@ -796,8 +803,9 @@ mod tests {
             anchor: pos0(u32::try_from(anchor).expect("fits")),
             allele: IndelAllele::Deletion(deleted.iter().map(|&b| Base::from(b)).collect()).into(),
         };
-        let events =
-            || [at(FIRST, &WINDOW[FIRST + 1..FIRST + 3]), at(SECOND, &WINDOW[SECOND + 1..SECOND + 2])];
+        let events = || {
+            [at(FIRST, &WINDOW[FIRST + 1..FIRST + 3]), at(SECOND, &WINDOW[SECOND + 1..SECOND + 2])]
+        };
         // The first mate ends before the second deletion, the second mate
         // starts after the first; the carrier's second mate sits two
         // bases earlier in its own coordinates.
@@ -808,7 +816,10 @@ mod tests {
         let id = |i: usize| u64::try_from(i).expect("fits");
         let fragments: Vec<_> = (0..8)
             .flat_map(|i| {
-                [fragment_of(mates(&both, 2, i), 1 + id(i)), fragment_of(mates(WINDOW, 0, i), 101 + id(i))]
+                [
+                    fragment_of(mates(&both, 2, i), 1 + id(i)),
+                    fragment_of(mates(WINDOW, 0, i), 101 + id(i)),
+                ]
             })
             .collect();
         let singles: Vec<_> = fragments
@@ -827,16 +838,30 @@ mod tests {
         let cis = HapPair::new(HapIdx::REFERENCE, HapIdx(u8::try_from(both).expect("fits")));
         let trans = HapPair::new(HapIdx::of_event(first), HapIdx::of_event(second));
         let pure = |scores: &HaplotypeScores, pair: HapPair| {
-            scores.verdict.pure_scores.iter().find(|(p, _)| *p == pair).map(|(_, s)| *s).expect("a pair")
+            scores
+                .verdict
+                .pure_scores
+                .iter()
+                .find(|(p, _)| *p == pair)
+                .map(|(_, s)| *s)
+                .expect("a pair")
         };
 
         let scratch = &mut HaplotypeScratch::default();
         let by_read = score(&window, Pos0::ZERO, events(), singles, scratch).expect("scores");
-        assert!((pure(&by_read, cis) - pure(&by_read, trans)).abs() < 0.01, "{:?}", by_read.verdict);
+        assert!(
+            (pure(&by_read, cis) - pure(&by_read, trans)).abs() < 0.01,
+            "{:?}",
+            by_read.verdict
+        );
 
         let by_fragment = score(&window, Pos0::ZERO, events(), fragments, scratch).expect("scores");
         assert_eq!(by_fragment.verdict.called_pair(), cis, "{:?}", by_fragment.verdict);
-        assert!(pure(&by_fragment, cis) - pure(&by_fragment, trans) > 2.0, "{:?}", by_fragment.verdict);
+        assert!(
+            pure(&by_fragment, cis) - pure(&by_fragment, trans) > 2.0,
+            "{:?}",
+            by_fragment.verdict
+        );
         assert_eq!(by_fragment.verdict.copies_of(first), 1);
         assert_eq!(by_fragment.verdict.copies_of(second), 1);
     }
