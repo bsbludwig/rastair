@@ -129,7 +129,8 @@ struct SpellingGroup {
 #[derive(Debug, Clone, Copy)]
 struct TwinVotes {
     position: TwinPosition,
-    /// Faithful-strand reads showing the key's base, and the twin.
+    /// Reads of either strand showing the key's base, which TAPS never
+    /// makes, and faithful-strand reads showing the twin.
     faithful: [u32; 2],
     /// Every read showing the key's base, and the twin, as read.
     literal: [u32; 2],
@@ -151,8 +152,8 @@ impl TwinVotes {
         }
     }
 
-    /// Whether the twin is spelled: by the faithful strand's majority, else
-    /// by every read's, so that a CpG no read of the faithful strand saw
+    /// Whether the twin is spelled: by the majority of the reads that tell
+    /// the two apart, else by every read's, so that a CpG they do not decide
     /// is spelled as it was read, as it would be without the pooling.
     fn twin_wins(&self) -> bool {
         let [kept, twin] = self.faithful;
@@ -180,12 +181,13 @@ impl IndelCounts {
 
     /// Observations counted by [`IndelAllele::cpg_spelling`], so the TG, CA
     /// and CG spellings of one inserted CpG are one allele. Each group is
-    /// spelled by the faithful strand's reads: at a twin position the twin
-    /// base wins when more faithful reads show it than the CpG's (OT reads
-    /// of a real TG are no vote, OB reads of it are). Without a faithful
-    /// majority (no faithful read, or a tie) every read's literal base
-    /// decides, so an insertion only OT reads carry is spelled as they read
-    /// it: a `T` before a `G` is far more often a `T` than a methylated `C`,
+    /// spelled by the reads that tell the CpG from its twin. A read showing
+    /// the CpG's own base is a vote for it on either strand, because TAPS
+    /// makes no `C` and no `G`; a read showing the twin is a vote only on the
+    /// faithful strand (OT reads of a real TG are no vote, OB reads of it
+    /// are). The twin wins with more votes. At a tie, which no vote at all
+    /// is, every read's literal base decides, so an insertion only OT reads
+    /// carry as TG is spelled as they read it: a `T` before a `G` is far more often a `T` than a methylated `C`,
     /// and the pooling must not invent CpGs. The grouping key and the vote
     /// sums do not depend on the order of the observations.
     pub(crate) fn aggregate(observations: &[IndelObservation], flanks: InsertionFlanks) -> Self {
@@ -215,7 +217,7 @@ impl IndelCounts {
                     }
                     _ => continue,
                 };
-                votes.record(twin, observed.strand == Some(position.faithful));
+                votes.record(twin, !twin || observed.strand == Some(position.faithful));
             }
         }
         let alleles = groups
@@ -424,5 +426,40 @@ mod tests {
         let forwards = counted(&[ot.clone(), ob.clone()], flanks);
         assert_eq!(forwards, [(allele, 2)]);
         assert_eq!(counted(&[ob, ot], flanks), forwards);
+    }
+
+    /// A read showing the CpG's own base proves it on either strand: five
+    /// OB reads of `GTTAT` after an anchor `C` outvote six methylated `ATTAT`
+    /// (chr12:101825699), and six OT reads of `..GTGC` before a reference `G`
+    /// outvote seven methylated `..GTGT` (chr12:2396505).
+    #[test]
+    fn an_unconverted_read_proves_the_cpg_on_either_strand() {
+        let after_c = InsertionFlanks { anchor: Base::C, after: Some(Base::T) };
+        let mut reads: Vec<_> = (0..6).map(|_| observed(b"ATTAT", Some(Strand::OB))).collect();
+        reads.extend((0..5).map(|_| observed(b"GTTAT", Some(Strand::OB))));
+        assert_eq!(counted(&reads, after_c), [(insertion(b"GTTAT"), 11)]);
+        let before_g = InsertionFlanks { anchor: Base::G, after: Some(Base::G) };
+        let mut reads: Vec<_> = (0..7).map(|_| observed(b"GGAATGTGT", Some(Strand::OT))).collect();
+        reads.extend((0..6).map(|_| observed(b"GGAATGTGC", Some(Strand::OT))));
+        assert_eq!(counted(&reads, before_g), [(insertion(b"GGAATGTGC"), 13)]);
+    }
+
+    /// The strand of a read showing the CpG's own base changes nothing: it
+    /// is the same vote on OT, on OB and unstranded.
+    #[hegel::test]
+    fn the_strand_of_an_unconverted_read_changes_nothing(tc: TestCase) {
+        let mut reads = Vec::new();
+        let mut unconverted_on_ob = Vec::new();
+        for strand in [Some(Strand::OT), Some(Strand::OB), None] {
+            for _ in 0..tc.draw(gs::integers::<usize>().min_value(0).max_value(6)) {
+                reads.push(observed(b"TG", strand));
+                unconverted_on_ob.push(observed(b"TG", strand));
+            }
+            for _ in 0..tc.draw(gs::integers::<usize>().min_value(0).max_value(6)) {
+                reads.push(observed(b"CG", strand));
+                unconverted_on_ob.push(observed(b"CG", Some(Strand::OB)));
+            }
+        }
+        assert_eq!(counted(&reads, PLAIN), counted(&unconverted_on_ob, PLAIN));
     }
 }
