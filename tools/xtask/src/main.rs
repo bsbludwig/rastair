@@ -287,10 +287,21 @@ fn generate_docs(serve: bool) -> Result<()> {
 }
 
 fn build_pgo_release(bam: &Path, fasta: &Path, range: &str, gpu: bool) -> Result<PathBuf> {
+    fn cargo_pgo() -> StdCommand {
+        if let Some(binary) = env::var_os("RASTAIR_CARGO_PGO") {
+            let mut command = StdCommand::new(binary);
+            command.arg("pgo");
+            command
+        } else {
+            let mut command = StdCommand::new("cargo");
+            command.arg("pgo");
+            command
+        }
+    }
+
     // Verify cargo-pgo is installed
     ensure!(
-        StdCommand::new("cargo")
-            .arg("pgo")
+        cargo_pgo()
             .arg("--version")
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
@@ -313,17 +324,37 @@ fn build_pgo_release(bam: &Path, fasta: &Path, range: &str, gpu: bool) -> Result
         "Failed to install llvm-tools-preview. Please install it manually with: rustup component add llvm-tools-preview"
     );
 
+    let metadata_output = StdCommand::new(env!("CARGO"))
+        .arg("metadata")
+        .arg("--format-version=1")
+        .arg("--no-deps")
+        .output()
+        .wrap_err("Failed to get cargo metadata")?;
+
+    let metadata: serde_json::Value = serde_json::from_slice(&metadata_output.stdout)
+        .wrap_err("Failed to parse cargo metadata")?;
+
+    let target_dir = PathBuf::from(
+        metadata["target_directory"]
+            .as_str()
+            .wrap_err("Failed to get target directory from metadata")?,
+    );
+    // LLVM's default filename is stable across runs, so --keep-profiles alone overwrites earlier passes.
+    let profile_path = target_dir.join("pgo-profiles/rastair_%m_%p.profraw");
+
     info!("Step 1/2: Generating profiles by running different scenarios...");
 
     macro_rules! cargo_pgo {
         () => {{
-            let mut cmd = StdCommand::new("cargo");
-            cmd.args(["pgo", "run", "--", "--"]);
+            let mut cmd = cargo_pgo();
+            cmd.args(["run", "--", "--"]);
+            cmd.env("LLVM_PROFILE_FILE", &profile_path);
             cmd
         }};
         (keep) => {{
-            let mut cmd = StdCommand::new("cargo");
-            cmd.args(["pgo", "run", "--keep-profiles", "--", "--"]);
+            let mut cmd = cargo_pgo();
+            cmd.args(["run", "--keep-profiles", "--", "--"]);
+            cmd.env("LLVM_PROFILE_FILE", &profile_path);
             cmd
         }};
     }
@@ -390,6 +421,7 @@ fn build_pgo_release(bam: &Path, fasta: &Path, range: &str, gpu: bool) -> Result
             .wrap_err("Failed to create temporary BCF file")?;
         cargo_pgo!(keep)
             .arg("call")
+            .arg("--gpu")
             .arg(bam)
             .arg("-r")
             .arg(fasta)
@@ -399,12 +431,12 @@ fn build_pgo_release(bam: &Path, fasta: &Path, range: &str, gpu: bool) -> Result
             .arg(tmp_bcf.path())
             .stdout(std::process::Stdio::null())
             .is_success()
-            .wrap_err("Failed to generate profile 2 (BCF output)")?;
+            .wrap_err("Failed to generate profile 4 (GPU BCF output)")?;
     }
 
     info!("Step 2/2: Building PGO-optimized binary...");
-    let mut optimize_cmd = StdCommand::new("cargo");
-    optimize_cmd.arg("pgo").arg("optimize").arg("build").arg("--");
+    let mut optimize_cmd = cargo_pgo();
+    optimize_cmd.arg("optimize").arg("build").arg("--");
     let optimize_output = optimize_cmd.output().wrap_err("Failed to build PGO-optimized binary")?;
 
     if !optimize_output.status.success() {
@@ -427,24 +459,8 @@ fn build_pgo_release(bam: &Path, fasta: &Path, range: &str, gpu: bool) -> Result
         .and_then(|line| line.strip_prefix("host: "))
         .wrap_err("Failed to extract host triple from rustc -vV")?;
 
-    // Get the target directory from cargo metadata
-    let metadata_output = StdCommand::new(env!("CARGO"))
-        .arg("metadata")
-        .arg("--format-version=1")
-        .arg("--no-deps")
-        .output()
-        .wrap_err("Failed to get cargo metadata")?;
-
-    let metadata: serde_json::Value = serde_json::from_slice(&metadata_output.stdout)
-        .wrap_err("Failed to parse cargo metadata")?;
-
-    let target_dir = metadata["target_directory"]
-        .as_str()
-        .wrap_err("Failed to get target directory from metadata")?;
-
     // The optimized binary is in target/<target-triple>/release/rastair
-    let optimized_binary =
-        PathBuf::from(target_dir).join(host_triple).join("release").join("rastair");
+    let optimized_binary = target_dir.join(host_triple).join("release").join("rastair");
 
     ensure!(
         optimized_binary.exists(),
