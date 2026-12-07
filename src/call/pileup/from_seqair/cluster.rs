@@ -307,12 +307,15 @@ impl<'store> PlacedRead<'store> {
     /// The bases the pair-HMM scores, with their qualities: this read's, and
     /// its mate's joined on where the pair overlaps.
     pub(super) fn bases_and_quals(&self) -> Option<(Vec<Base>, Vec<BaseQuality>)> {
-        let own = (self.rec.seq().get(self.bases.clone())?, self.rec.qual().get(self.bases.clone())?);
+        let own =
+            (self.rec.seq().get(self.bases.clone())?, self.rec.qual().get(self.bases.clone())?);
         let Some(joined) = &self.joined else {
             return Some((own.0.iter().map(|b| b.to_base()).collect(), own.1.to_vec()));
         };
         let (other, other_quals) = (joined.rec.seq(), joined.rec.qual());
-        let part = |range: &Range<usize>| Some((other.get(range.clone())?, other_quals.get(range.clone())?));
+        let part = |range: &Range<usize>| {
+            Some((other.get(range.clone())?, other_quals.get(range.clone())?))
+        };
         let (head, tail) = (part(&joined.head)?, part(&joined.tail)?);
         let at = |i: usize| {
             let j = usize::try_from(i64::try_from(i).ok()? - joined.shift).ok()?;
@@ -327,11 +330,13 @@ impl<'store> PlacedRead<'store> {
         quals.extend_from_slice(head.1);
         for (i, (&base, &qual)) in own.0.iter().zip(own.1).enumerate() {
             let (base, qual) = match at(i) {
-                Some((&mate_base, &mate_qual)) if mate_base != base => match mate_qual.get().cmp(&qual.get()) {
-                    Ordering::Greater => (mate_base.to_base(), mate_qual),
-                    Ordering::Less => (base.to_base(), qual),
-                    Ordering::Equal => (Base::Unknown, qual),
-                },
+                Some((&mate_base, &mate_qual)) if mate_base != base => {
+                    match mate_qual.get().cmp(&qual.get()) {
+                        Ordering::Greater => (mate_base.to_base(), mate_qual),
+                        Ordering::Less => (base.to_base(), qual),
+                        Ordering::Equal => (Base::Unknown, qual),
+                    }
+                }
                 _ => (base.to_base(), qual),
             };
             bases.push(base);
@@ -401,8 +406,11 @@ impl<'store> PlacedRead<'store> {
                 .count();
             Some((mismatches, overlap))
         };
-        let agreed = (estimate.saturating_sub(SHIFT_SEARCH)..=estimate.saturating_add(SHIFT_SEARCH))
-            .filter_map(|shift| disagreement(shift).map(|(mismatches, overlap)| (mismatches, overlap, shift)))
+        let agreed = (estimate.saturating_sub(SHIFT_SEARCH)
+            ..=estimate.saturating_add(SHIFT_SEARCH))
+            .filter_map(|shift| {
+                disagreement(shift).map(|(mismatches, overlap)| (mismatches, overlap, shift))
+            })
             .min_by_key(|&(mismatches, _, shift)| (mismatches, (shift - estimate).abs()))
             .filter(|&(mismatches, overlap, _)| {
                 f64::from(u32::try_from(mismatches).unwrap_or(u32::MAX))
@@ -413,7 +421,8 @@ impl<'store> PlacedRead<'store> {
             return furthest(self, second);
         };
         let stored = |from: i64, to: i64| -> Range<usize> {
-            let at = |i: i64| usize::try_from(i).map_or(second.bases.start, |i| second.bases.start + i);
+            let at =
+                |i: i64| usize::try_from(i).map_or(second.bases.start, |i| second.bases.start + i);
             if to > from { at(from)..at(to) } else { 0..0 }
         };
         let head = stored(0, -shift);
@@ -424,8 +433,13 @@ impl<'store> PlacedRead<'store> {
         // The added bases are placed by the shift, not by read 2's alignment;
         // its own span still bounds the window, in case they hold a deletion.
         let offset = |by: usize| Offset::new(i64::try_from(by).unwrap_or(i64::MAX));
-        self.start = self.start.checked_sub_offset(offset(head.len())).unwrap_or(self.start).min(second.start);
-        self.end = self.end.checked_add_offset(offset(tail.len())).unwrap_or(self.end).max(second.end);
+        self.start = self
+            .start
+            .checked_sub_offset(offset(head.len()))
+            .unwrap_or(self.start)
+            .min(second.start);
+        self.end =
+            self.end.checked_add_offset(offset(tail.len())).unwrap_or(self.end).max(second.end);
         self.joined = Some(Joined { rec: second.rec, shift, head, tail, bases: second.bases });
         std::iter::once(self).collect()
     }
@@ -448,7 +462,9 @@ impl<'store> PlacedFragment<'store> {
         let strands_agree = reads.first().map(|r| r.strand) == reads.get(1).map(|r| r.strand);
         if reads.len() != 2 || !strands_agree {
             if reads.len() > 1 {
-                trace!("Mates of different strands, or over two: the one reaching further is scored");
+                trace!(
+                    "Mates of different strands, or over two: the one reaching further is scored"
+                );
                 let furthest = reads.into_iter().max_by_key(|read| read.end);
                 return Self { reads: furthest.into_iter().collect() };
             }

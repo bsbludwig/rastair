@@ -110,7 +110,9 @@ use std::num::NonZeroU8;
 mod scoring;
 #[cfg(test)]
 pub use scoring::score;
-pub use scoring::{HaplotypeFragment, HaplotypeRead, HaplotypeScratch, MAX_MATES, Prepared, prepare};
+pub use scoring::{
+    HaplotypeFragment, HaplotypeRead, HaplotypeScratch, MAX_MATES, Prepared, prepare,
+};
 
 /// Events, indels and substitutions, a cluster scores at most: every subset of them is a
 /// haplotype, so this bounds the alignments per read at `2^MAX_EVENTS`.
