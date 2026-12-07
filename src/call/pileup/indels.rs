@@ -195,7 +195,8 @@ impl IndelCounts {
             let index = match groups.iter().position(|g| g.key == key) {
                 Some(i) => i,
                 None => {
-                    let votes = key.twin_positions(flanks).into_iter().map(TwinVotes::new).collect();
+                    let votes =
+                        key.twin_positions(flanks).into_iter().map(TwinVotes::new).collect();
                     groups.push(SpellingGroup { key, total: 0, votes });
                     groups.len() - 1
                 }
@@ -207,7 +208,9 @@ impl IndelCounts {
                 let position = votes.position;
                 let twin = match literal.get(position.index) {
                     Some(base) if *base == position.twin => true,
-                    Some(base) if Some(*base) == group.key.inserted().get(position.index).copied() => {
+                    Some(base)
+                        if Some(*base) == group.key.inserted().get(position.index).copied() =>
+                    {
                         false
                     }
                     _ => continue,
@@ -285,7 +288,10 @@ mod tests {
     /// An anchor `A` followed by a reference `T`: no CpG across the flanks.
     const PLAIN: InsertionFlanks = InsertionFlanks { anchor: Base::A, after: Some(Base::T) };
 
-    fn counted(observations: &[IndelObservation], flanks: InsertionFlanks) -> Vec<(IndelAllele, u32)> {
+    fn counted(
+        observations: &[IndelObservation],
+        flanks: InsertionFlanks,
+    ) -> Vec<(IndelAllele, u32)> {
         IndelCounts::aggregate(observations, flanks)
             .alleles
             .into_iter()
@@ -378,7 +384,9 @@ mod tests {
         let at = |i: usize| bases.get(i).copied();
         (0..bases.len())
             .map(|i| match at(i) {
-                Some(Base::G) if i.checked_sub(1).map_or(Some(flanks.anchor), at) == Some(Base::C) => {
+                Some(Base::G)
+                    if i.checked_sub(1).map_or(Some(flanks.anchor), at) == Some(Base::C) =>
+                {
                     Base::A
                 }
                 Some(b) => b,

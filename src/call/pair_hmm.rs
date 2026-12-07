@@ -838,19 +838,28 @@ impl Verdict {
         // `RASTAIR_LOG=rastair::pair_hmm::verdict=debug rastair call -l <locus>`.
         if tracing::enabled!(target: "rastair::pair_hmm::verdict", tracing::Level::DEBUG) {
             let haplotypes = haplotypes.len();
-            let events: Vec<String> =
-                cluster.events.iter().map(|event| format!("{}:{:?}", event.anchor, event.allele)).collect();
+            let events: Vec<String> = cluster
+                .events
+                .iter()
+                .map(|event| format!("{}:{:?}", event.anchor, event.allele))
+                .collect();
             let mut ranked: Vec<&Account> = accounts.iter().collect();
             ranked.sort_by(|a, b| b.log10.total_cmp(&a.log10));
             let top: Vec<String> = ranked
                 .iter()
                 .take(6)
-                .map(|account| format!("{:?}{:?}={:.2}", account.pair, account.artefact, account.log10))
+                .map(|account| {
+                    format!("{:?}{:?}={:.2}", account.pair, account.artefact, account.log10)
+                })
                 .collect();
             tracing::debug!(target: "rastair::pair_hmm::verdict", ?events, best = ?best, ?margins, ?top, "verdict");
             for (read, mismap) in reads {
-                let row: Vec<String> =
-                    read.log10_alone.iter().take(haplotypes).map(|log10| format!("{log10:.2}")).collect();
+                let row: Vec<String> = read
+                    .log10_alone
+                    .iter()
+                    .take(haplotypes)
+                    .map(|log10| format!("{log10:.2}"))
+                    .collect();
                 tracing::debug!(
                     target: "rastair::pair_hmm::verdict",
                     fragment = ?read.fragment,
@@ -1472,11 +1481,8 @@ mod tests {
         assert!(!cluster.shares_cpgs(first, reference));
         assert!(cluster.shares_cpgs(reference, both));
 
-        let mut read = ReadScores::new(
-            None,
-            MappingQuality::from_byte(60),
-            row4([-1.0, -2.0, -3.0, -4.0]),
-        );
+        let mut read =
+            ReadScores::new(None, MappingQuality::from_byte(60), row4([-1.0, -2.0, -3.0, -4.0]));
         read.log10_doubled = row4([-1.0, -0.5, -1.5, -2.5]);
         let beside = |h, p| read.log10_beside(&cluster, h, p);
         assert_eq!(beside(both, first), -4.0);

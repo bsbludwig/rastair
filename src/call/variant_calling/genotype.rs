@@ -441,16 +441,10 @@ mod tests {
         ];
         let cluster = Cluster::new(events.into_iter().collect()).expect("a cluster");
         // By haplotype: reference, deletion, SNV, both.
-        let both = ReadScores::new(
-            None,
-            MappingQuality::from_byte(60),
-            row4([-9.0, -4.5, -9.0, 0.0]),
-        );
-        let other = ReadScores::new(
-            None,
-            MappingQuality::from_byte(60),
-            row4([0.0, -4.5, 0.0, -4.5]),
-        );
+        let both =
+            ReadScores::new(None, MappingQuality::from_byte(60), row4([-9.0, -4.5, -9.0, 0.0]));
+        let other =
+            ReadScores::new(None, MappingQuality::from_byte(60), row4([0.0, -4.5, 0.0, -4.5]));
         let reads: Vec<_> = std::iter::repeat_n(both, 6).chain(std::iter::once(other)).collect();
         site.snv_scores =
             Some(Arc::new(HaplotypeScores::new(cluster, reads.into()).expect("scores")));
