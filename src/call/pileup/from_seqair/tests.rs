@@ -33,15 +33,21 @@ use seqair::reader::{ResolveTid, Tid};
 use seqair_types::{BamFlags, Pos0};
 use seqair_types::{Base, SmallVec, Strand};
 use std::num::NonZeroU32;
-use std::{ops::Range, rc::Rc};
+use std::{cmp::Ordering, ops::Range, rc::Rc};
 
 mod cluster;
 mod column;
 
+/// Contig `n` of two: the test reads are on 0, and a read's mate may be
+/// on 1, where nothing links it.
+fn tid(n: u32) -> Tid {
+    n.resolve_tid(&BamHeader::synthetic(2, 1_000)).unwrap()
+}
+
 /// The only reference the test reads are on; mates are only linked when
 /// both records name the same one.
 fn tid0() -> Tid {
-    0u32.resolve_tid(&BamHeader::synthetic(1, 1_000)).unwrap()
+    tid(0)
 }
 
 /// A mate on the test reference at `pos`; a negative `pos` means no mate position.
@@ -103,6 +109,8 @@ struct TestRead {
     mapq: u8,
     cigar: Vec<CigarOp>,
     mate_pos: i32,
+    /// The contig the mate is on, by [`tid`].
+    mate_tid: u32,
 }
 
 impl TestRead {
@@ -117,6 +125,7 @@ impl TestRead {
             mapq: 60,
             cigar: vec![CigarOp::new(CigarOpType::Match, len as u32)],
             mate_pos: -1,
+            mate_tid: 0,
         }
     }
 
@@ -147,31 +156,42 @@ impl TestRead {
 }
 
 /// Push `reads` as one mate pair per qname, wire up the mate fields, and
-/// link — what `Readers::pileup` does for a real fetch.
+/// link — what `Readers::pileup` does for a real fetch. A read's mate is the
+/// other primary record of its name; a secondary or supplementary record
+/// names the primary one of the other read as its mate, as aligners write.
 fn store_of(reads: &[TestRead], params: &PileupMappingParams) -> RecordStore<RastairReadExtras> {
     let mut extras = TestExtras::new(params);
     let mut store = RecordStore::<RastairReadExtras>::new();
-    for read in reads {
+    let primary = |read: &TestRead| read.flags & 0x900 == 0;
+    let read_number = |read: &TestRead| read.flags & 0xc0;
+    for (i, read) in reads.iter().enumerate() {
         let mate_pos = reads
             .iter()
-            .find(|other| other.qname == read.qname && other.pos != read.pos)
-            .map_or(read.mate_pos, |other| other.pos as i32);
+            .enumerate()
+            .find(|&(j, other)| {
+                other.qname == read.qname
+                    && j != i
+                    && primary(other)
+                    && (primary(read) || read_number(other) != read_number(read))
+            })
+            .map_or(read.mate_pos, |(_, other)| other.pos as i32);
         let end = read.pos + read.ref_span().max(1) - 1;
+        let (matching_bases, indel_bases) = seqair::bam::cigar::calc_matches_indels(&read.cigar);
         store
             .push_fields(
                 Pos0::new(read.pos).unwrap(),
                 Pos0::new(end).unwrap(),
                 BamFlags::from(read.flags),
                 MappingQuality::from_byte(read.mapq),
-                read.bases.len() as u32,
-                0,
+                matching_bases,
+                indel_bases,
                 &read.qname,
                 &read.cigar,
                 &iupac(&read.bases),
                 &read.quals,
                 &[],
                 Some(tid0()),
-                mate_at(mate_pos),
+                MateFields { tid: Some(tid(read.mate_tid)), ..mate_at(mate_pos) },
                 &mut extras,
             )
             .unwrap();
@@ -182,9 +202,10 @@ fn store_of(reads: &[TestRead], params: &PileupMappingParams) -> RecordStore<Ras
 }
 
 /// The overlapping-pair rule by read name: group the column's surviving
-/// alignments by qname and, on the second one, drop whichever
-/// `resolve_pair` chose. An independent oracle — it reaches the answer by
-/// matching names, which is exactly what the mate links do not do.
+/// alignments by qname and, on the second one, keep one of two agreeing
+/// mates, else the base of higher quality, read 1's on a tie. An
+/// independent oracle: it pairs reads by matching names, which the mate
+/// links do not do.
 fn kept_by_name_collector(
     column: &PileupColumn<'_, RastairReadExtras>,
     params: &PileupMappingParams,
@@ -220,7 +241,13 @@ fn kept_by_name_collector(
             Some(&(_, other)) => {
                 let this_base = view.base();
                 let other_base = alignments[other].base();
-                if this_base == other_base || view.flags.is_second_in_template() {
+                let quality = |view: &AlignmentView<'_, '_, RastairReadExtras>| view.qual()?.get();
+                let this_loses = match quality(view).cmp(&quality(&alignments[other])) {
+                    Ordering::Less => true,
+                    Ordering::Greater => false,
+                    Ordering::Equal => view.flags.is_second_in_template(),
+                };
+                if this_base == other_base || this_loses {
                     removed.push(idx);
                 } else {
                     removed.push(other);
@@ -409,6 +436,7 @@ fn inserting_read(qname: &[u8], flags: u16, inserted: &[u8]) -> TestRead {
             CigarOp::new(CigarOpType::Match, 25),
         ],
         mate_pos: -1,
+        mate_tid: 0,
     }
 }
 

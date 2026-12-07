@@ -15,7 +15,14 @@ Rastair builds a local haplotype for every combination of candidates one allele 
 Every read covering the cluster is then aligned to each haplotype by a pairHMM that takes into a account the possibility of chemical conversion when calculating the probability of a read given a haplotype.
 We also discount gaps inside tandem repeats within a read, where polymerase slippage makes them more common.
 Both reads of a pair are scored together, as one fragment: they come from one molecule, so a haplotype has to explain both, and a pair whose reads each cover one of two candidates says which allele carries both.
-Where the two reads overlap they are joined into one read, at the shift where their sequences agree, so each base of the molecule counts once and a repeat tract that a read ends in is still seen whole: where the reads disagree the base with the higher quality is taken, or neither when they are equal; `--keep-overlapping-reads` scores both reads whole instead.
+Where the two reads overlap, Rastair first registers them against each other from their bases: it finds the offset at which the two sequences agree best, and refuses when the bases fit another offset about as well, as inside a tandem repeat (a unit of up to 64 bases) whose flanks the overlap does not reach, where the length of the tract between the reads cannot be known.
+Two reads whose aligned bases run at least 12 bases past each other's start face outward and are not joined either.
+A registered pair is joined into one read, so each base of the molecule counts once and a repeat tract that one read ends in is still seen whole through the other; bases past a read's partner's start, adapter in a pair whose fragment is shorter than a read, are left out.
+In a pair whose reverse read was trimmed at its 5' end before alignment the forward read's genomic bases past it are left out as well.
+A joined read that none of the cluster's haplotypes can explain, such as one carrying an indel that is not a candidate, is left out of the cluster with its pair.
+A base both reads show is scored at a quality that combines theirs: where they agree, the sum of the two qualities plus 5 (two independent errors would have to agree on one of three wrong bases), but no higher than Q38, the rate at which both reads of a pair agree on a wrong base in our TAPS libraries, and never lower than the better read's own; where they disagree, the base with the higher quality at the difference of the two qualities, or neither when they are equal.
+A pair that does not register is scored as the read reaching further, or as two reads when they share no base.
+`--keep-overlapping-reads` scores both reads whole instead.
 Only reads with a mapping quality of at least the `call` minimum and a known strand are used.
 
 Near the cluster, positions where at least five reads show a non-reference base that TAPS conversion cannot explain, most likely a SNV, match any base in every haplotype, so that such a SNV does not count against the reads carrying it.

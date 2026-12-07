@@ -10,13 +10,20 @@
 //! score into its array.
 //!
 //! The kernel aligns reads; what is scored is a [`HaplotypeFragment`], the
-//! mates one molecule produced (mates that overlap arrive joined into one
-//! read, see `from_seqair::cluster`). Each mate is its own kernel row with
-//! its own band, and `rows` sums the mates' log likelihoods per haplotype,
-//! which is the fragment's likelihood under that haplotype: both mates came
-//! from the same one. A pair's likelihood then draws the whole fragment from
-//! one of its haplotypes, so a fragment whose mates each cover one event
-//! links them.
+//! mates one molecule produced (mates that register arrive joined into one
+//! read, [`Mates::Joined`], see `from_seqair::cluster`). Each mate is its own
+//! kernel row with its own band, and `rows` sums the mates' log likelihoods
+//! per haplotype, which is the fragment's likelihood under that haplotype:
+//! both mates came from the same one. A pair's likelihood then draws the
+//! whole fragment from one of its haplotypes, so a fragment whose mates each
+//! cover one event links them. A row outside the band on every haplotype is
+//! left out of its fragment, which a fragment of one joined read loses
+//! whole; joined rows left out are counted on the thread that scores them
+//! ([`take_unexplained_joined_rows`]).
+//!
+//! The CpG profile (`Conversions::at`) reads a row's base at a window index
+//! from the row's offset, its own indels ignored; a joined read's bases are
+//! read where their mates' alignments place them ([`Placement`]).
 
 use super::{
     Allele, Cluster, Event, HapIdx, HaplotypeScores, MAX_EVENTS, MAX_HAPLOTYPES, ReadScores,
@@ -30,7 +37,7 @@ use compair::{
     Read, TapsEmission, Workspace,
 };
 use seqair_types::{Base, BaseQuality, MappingQuality, Pos0, SmallVec, Strand};
-use std::borrow::Cow;
+use std::{borrow::Cow, cell::Cell};
 
 /// GATK's conservative PCR indel model, but with the gap-open quality in a
 /// tandem repeat floored at Q20 rather than Q10: the library's PCR stutter
@@ -47,7 +54,7 @@ const PCR_INDEL_MODEL: PcrIndelModel = PcrIndelModel {
 const GAP_EXTEND_QUAL: BaseQuality = BaseQuality::from_byte(10);
 
 /// What a base without a quality (`0xff` in BAM) is scored at.
-const MISSING_QUAL: BaseQuality = BaseQuality::from_byte(20);
+pub const MISSING_QUAL: BaseQuality = BaseQuality::from_byte(20);
 
 /// The methylation level every CpG is scored at: one half makes a converted
 /// and an unconverted read of a CpG cost the same, so the level cancels out
@@ -90,6 +97,43 @@ pub struct HaplotypeRead {
     read: Read,
     /// Window index the read's first base is expected at.
     offset: i32,
+    mates: Mates,
+}
+
+/// Which reads of a pair one kernel row reads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Mates {
+    /// One read, placed from its first base.
+    One,
+    /// Two overlapping mates joined into one read, placed from its first base
+    /// as the forward mate is, and its bases where the mates' alignments put
+    /// them, sorted by window index.
+    Joined { placements: Vec<Placement>, indels: MateIndels },
+}
+
+/// Whether either mate of a pair has an insertion or deletion in its CIGAR.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MateIndels {
+    Gapless,
+    Indel,
+}
+
+impl MateIndels {
+    fn slot(self) -> usize {
+        match self {
+            Self::Gapless => 0,
+            Self::Indel => 1,
+        }
+    }
+}
+
+/// A joined read's base at a window index, as the alignment of a mate that
+/// reads it puts it there. Bases a mate aligns as inserted or clipped have
+/// none from that mate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Placement {
+    pub window: i32,
+    pub index: usize,
 }
 
 impl HaplotypeRead {
@@ -110,14 +154,36 @@ impl HaplotypeRead {
         };
         let read =
             Read::with_pcr_indel_model(bases, &quals, &PCR_INDEL_MODEL, GAP_EXTEND_QUAL, strand)?;
-        Ok(Self { read, offset })
+        Ok(Self { read, offset, mates: Mates::One })
     }
 
-    /// The base at window index `q`, if the read reaches it; its own indels
-    /// are ignored, as the column's count ignores them.
-    fn base_at(&self, q: i64) -> Option<Base> {
-        let i = usize::try_from(q - i64::from(self.offset)).ok()?;
-        self.read.bases().get(i).copied()
+    /// This read as two mates joined, its bases at `placements`.
+    #[must_use]
+    pub fn joined(self, mut placements: Vec<Placement>, indels: MateIndels) -> Self {
+        placements.sort_unstable();
+        placements.dedup();
+        Self { mates: Mates::Joined { placements, indels }, ..self }
+    }
+
+    /// The base at window index `q`, if the read reaches it. A single read's
+    /// own indels are ignored, as the column's count ignores them. A joined
+    /// read's is the base its mates' alignments put at `q`, none where they
+    /// put different bases there (a mate aligned without the molecule's
+    /// indel misplaces the bases past it).
+    pub(crate) fn base_at(&self, q: i64) -> Option<Base> {
+        let bases = self.read.bases();
+        let Mates::Joined { placements, .. } = &self.mates else {
+            let i = usize::try_from(q - i64::from(self.offset)).ok()?;
+            return bases.get(i).copied();
+        };
+        let q = i32::try_from(q).ok()?;
+        let first = placements.partition_point(|p| p.window < q);
+        let mut at = placements.get(first..)?.iter().take_while(|p| p.window == q);
+        let index = at.next()?.index;
+        if at.next().is_some() {
+            return None;
+        }
+        bases.get(index).copied()
     }
 }
 
@@ -145,6 +211,7 @@ impl HaplotypeFragment {
     }
 
     /// A fragment of one read: a read without a mate over the cluster.
+    #[cfg(test)]
     #[must_use]
     pub fn single(read: HaplotypeRead, fragment: Option<FragmentId>, mapq: MappingQuality) -> Self {
         Self::new(std::iter::once(read).collect(), fragment, mapq)
@@ -283,8 +350,13 @@ fn prepare_with(
     let (haplotypes, slots) = if levels == CpgLevels::Profiled && substitutions_only {
         let anchors: SmallVec<usize, MAX_EVENTS> =
             cluster.events().iter().filter_map(window_anchor).collect();
-        let profiled =
-            with_profiled_cpgs(cluster.haplotypes(), &reference, &haplotypes, &anchors, &fragments)?;
+        let profiled = with_profiled_cpgs(
+            cluster.haplotypes(),
+            &reference,
+            &haplotypes,
+            &anchors,
+            &fragments,
+        )?;
         cluster.divergent_cpgs = profiled.masks;
         (profiled.kernel, profiled.slots)
     } else {
@@ -618,43 +690,78 @@ fn rows(
         return None;
     }
     let mut rows = scores.chunks_exact(haplotypes);
-    Some(
-        fragments
-            .iter()
-            .filter_map(|fragment| {
-                let mut scores = ReadScores::new(
-                    fragment.fragment,
-                    fragment.mapq,
-                    [f32::NEG_INFINITY; MAX_HAPLOTYPES],
-                );
-                let mut summed = 0usize;
-                for row in rows.by_ref().take(fragment.mates.len()) {
-                    if !row.iter().any(|l| l.get().is_finite()) {
-                        continue;
+    let mut unexplained_joined = [0u64; 2];
+    let scored = fragments
+        .iter()
+        .filter_map(|fragment| {
+            let mut scores = ReadScores::new(
+                fragment.fragment,
+                fragment.mapq,
+                [f32::NEG_INFINITY; MAX_HAPLOTYPES],
+            );
+            let mut summed = 0usize;
+            // The mates first: `zip` would take a row past the last mate.
+            for (mate, row) in fragment.mates.iter().zip(rows.by_ref()) {
+                if !row.iter().any(|l| l.get().is_finite()) {
+                    if let Mates::Joined { indels, .. } = mate.mates
+                        && let Some(count) = unexplained_joined.get_mut(indels.slot())
+                    {
+                        *count += 1;
                     }
-                    for (&(hap, levels), l) in slots.iter().zip(row) {
-                        let l = l.get() as f32;
-                        // The first mate sets the slot; the others add to it.
-                        let set = |log10: &mut [f32; MAX_HAPLOTYPES]| {
-                            if let Some(slot) = log10.get_mut(hap.index()) {
-                                *slot = if summed == 0 { l } else { *slot + l };
-                            }
-                        };
-                        match levels {
-                            Levels::Shared => {
-                                set(&mut scores.log10_alone);
-                                set(&mut scores.log10_doubled);
-                            }
-                            Levels::Alone => set(&mut scores.log10_alone),
-                            Levels::Doubled => set(&mut scores.log10_doubled),
-                        }
-                    }
-                    summed += 1;
+                    continue;
                 }
-                (summed > 0).then_some(scores)
-            })
-            .collect(),
-    )
+                for (&(hap, levels), l) in slots.iter().zip(row) {
+                    let l = l.get() as f32;
+                    // The first mate sets the slot; the others add to it.
+                    let set = |log10: &mut [f32; MAX_HAPLOTYPES]| {
+                        if let Some(slot) = log10.get_mut(hap.index()) {
+                            *slot = if summed == 0 { l } else { *slot + l };
+                        }
+                    };
+                    match levels {
+                        Levels::Shared => {
+                            set(&mut scores.log10_alone);
+                            set(&mut scores.log10_doubled);
+                        }
+                        Levels::Alone => set(&mut scores.log10_alone),
+                        Levels::Doubled => set(&mut scores.log10_doubled),
+                    }
+                }
+                summed += 1;
+            }
+            (summed > 0).then_some(scores)
+        })
+        .collect();
+    UNEXPLAINED_JOINED_ROWS.with(|counts| {
+        let mut sum = counts.get();
+        for (total, n) in sum.iter_mut().zip(unexplained_joined) {
+            *total += n;
+        }
+        counts.set(sum);
+    });
+    Some(scored)
+}
+
+thread_local! {
+    /// Joined rows `rows` left out on this thread because no haplotype
+    /// explains them, by [`MateIndels::slot`], since they were last taken.
+    static UNEXPLAINED_JOINED_ROWS: Cell<[u64; 2]> = const { Cell::new([0; 2]) };
+}
+
+/// The joined rows no haplotype explained on this thread since the last
+/// call, by [`MateIndels::slot`]: a joined read whose mates do not fit one
+/// haplotype's band, whose fragment is then dropped from the cluster. The
+/// thread that scores a cluster, on the CPU or settling a GPU launch, is
+/// the worker that reports its pairs.
+pub fn take_unexplained_joined_rows() -> [u64; 2] {
+    UNEXPLAINED_JOINED_ROWS.take()
+}
+
+/// How many joined rows of pairs `indels` no haplotype explained on this
+/// thread and are not yet taken.
+#[cfg(test)]
+pub fn unexplained_joined_rows(indels: MateIndels) -> u64 {
+    UNEXPLAINED_JOINED_ROWS.get().get(indels.slot()).copied().unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -763,8 +870,10 @@ mod tests {
         let [reference, alt] =
             [HapIdx::REFERENCE, HapIdx::of_event(EventIdx::new(0).expect("event"))];
         let slots = [reference, alt].map(|hap| (hap, Levels::Shared));
-        let fragment =
-            fragment_of([mate_of(WINDOW, 0, 60, Strand::OT), mate_of(WINDOW, 3, 60, Strand::OT)], 1);
+        let fragment = fragment_of(
+            [mate_of(WINDOW, 0, 60, Strand::OT), mate_of(WINDOW, 3, 60, Strand::OT)],
+            1,
+        );
         let scored = |log10: [f64; 4]| {
             let scores = log10.map(Log10Likelihood::new);
             rows(&scores, &slots, std::slice::from_ref(&fragment)).expect("rows")
@@ -775,6 +884,49 @@ mod tests {
         let both = scored([-1.0, -2.0, -3.0, -5.0]);
         assert_eq!((both[0].log10_alone(reference), both[0].log10_alone(alt)), (-4.0, -7.0));
         assert!(scored([f64::NEG_INFINITY; 4]).is_empty());
+    }
+
+    /// A joined row outside the band on every haplotype is left out and
+    /// counted: the fragment loses the whole joined read.
+    #[test]
+    fn an_unexplained_joined_row_is_counted() {
+        let slots = [HapIdx::REFERENCE, HapIdx::of_event(EventIdx::new(0).expect("event"))]
+            .map(|hap| (hap, Levels::Shared));
+        let joined = mate_of(WINDOW, 0, 60, Strand::OT).joined(Vec::new(), MateIndels::Indel);
+        let fragments =
+            [fragment_of([joined], 1), fragment_of([mate_of(WINDOW, 3, 60, Strand::OT)], 2)];
+        let before = unexplained_joined_rows(MateIndels::Indel);
+        let scores = [f64::NEG_INFINITY, f64::NEG_INFINITY, -1.0, -2.0].map(Log10Likelihood::new);
+        let rows = rows(&scores, &slots, &fragments).expect("rows");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].fragment, FragmentId::new(2));
+        assert_eq!(unexplained_joined_rows(MateIndels::Indel), before + 1);
+    }
+
+    /// A joined read's base sits where its placements put it, none where no
+    /// placement reaches or two put different bases.
+    #[test]
+    fn a_joined_reads_bases_sit_at_their_placements() {
+        let read = mate_of(WINDOW, 0, 20, Strand::OT);
+        let at = |window: i32, index: usize| Placement { window, index };
+        let mut placements: Vec<Placement> =
+            (0..12).map(|i| at(i32::try_from(i).expect("fits"), i)).collect();
+        placements.extend((12..20).map(|i| at(i32::try_from(i + 5).expect("fits"), i)));
+        placements.extend([at(17, 12), at(30, 3), at(30, 4)]);
+        let read = read.joined(placements, MateIndels::Gapless);
+        let bases: Vec<Base> = WINDOW[..20].iter().map(|&b| Base::from(b)).collect();
+        for q in 0..12 {
+            assert_eq!(read.base_at(q), Some(bases[usize::try_from(q).expect("fits")]));
+        }
+        for q in 12..17 {
+            assert_eq!(read.base_at(q), None, "window index {q}");
+        }
+        for (i, q) in (12..20).zip(17..25) {
+            assert_eq!(read.base_at(q), Some(bases[i]), "window index {q}");
+        }
+        assert_eq!(read.base_at(25), None);
+        assert_eq!(read.base_at(30), None, "two bases placed at one index");
+        assert_eq!(mate_of(WINDOW, 4, 20, Strand::OT).base_at(23), Some(Base::from(WINDOW[23])));
     }
 
     /// Two deletions 13 bp apart on one chromosome, the other the reference,
@@ -796,8 +948,9 @@ mod tests {
             anchor: pos0(u32::try_from(anchor).expect("fits")),
             allele: IndelAllele::Deletion(deleted.iter().map(|&b| Base::from(b)).collect()).into(),
         };
-        let events =
-            || [at(FIRST, &WINDOW[FIRST + 1..FIRST + 3]), at(SECOND, &WINDOW[SECOND + 1..SECOND + 2])];
+        let events = || {
+            [at(FIRST, &WINDOW[FIRST + 1..FIRST + 3]), at(SECOND, &WINDOW[SECOND + 1..SECOND + 2])]
+        };
         // The first mate ends before the second deletion, the second mate
         // starts after the first; the carrier's second mate sits two
         // bases earlier in its own coordinates.
@@ -808,7 +961,10 @@ mod tests {
         let id = |i: usize| u64::try_from(i).expect("fits");
         let fragments: Vec<_> = (0..8)
             .flat_map(|i| {
-                [fragment_of(mates(&both, 2, i), 1 + id(i)), fragment_of(mates(WINDOW, 0, i), 101 + id(i))]
+                [
+                    fragment_of(mates(&both, 2, i), 1 + id(i)),
+                    fragment_of(mates(WINDOW, 0, i), 101 + id(i)),
+                ]
             })
             .collect();
         let singles: Vec<_> = fragments
@@ -827,16 +983,30 @@ mod tests {
         let cis = HapPair::new(HapIdx::REFERENCE, HapIdx(u8::try_from(both).expect("fits")));
         let trans = HapPair::new(HapIdx::of_event(first), HapIdx::of_event(second));
         let pure = |scores: &HaplotypeScores, pair: HapPair| {
-            scores.verdict.pure_scores.iter().find(|(p, _)| *p == pair).map(|(_, s)| *s).expect("a pair")
+            scores
+                .verdict
+                .pure_scores
+                .iter()
+                .find(|(p, _)| *p == pair)
+                .map(|(_, s)| *s)
+                .expect("a pair")
         };
 
         let scratch = &mut HaplotypeScratch::default();
         let by_read = score(&window, Pos0::ZERO, events(), singles, scratch).expect("scores");
-        assert!((pure(&by_read, cis) - pure(&by_read, trans)).abs() < 0.01, "{:?}", by_read.verdict);
+        assert!(
+            (pure(&by_read, cis) - pure(&by_read, trans)).abs() < 0.01,
+            "{:?}",
+            by_read.verdict
+        );
 
         let by_fragment = score(&window, Pos0::ZERO, events(), fragments, scratch).expect("scores");
         assert_eq!(by_fragment.verdict.called_pair(), cis, "{:?}", by_fragment.verdict);
-        assert!(pure(&by_fragment, cis) - pure(&by_fragment, trans) > 2.0, "{:?}", by_fragment.verdict);
+        assert!(
+            pure(&by_fragment, cis) - pure(&by_fragment, trans) > 2.0,
+            "{:?}",
+            by_fragment.verdict
+        );
         assert_eq!(by_fragment.verdict.copies_of(first), 1);
         assert_eq!(by_fragment.verdict.copies_of(second), 1);
     }
@@ -1274,5 +1444,54 @@ mod tests {
             .map(|hap| (hap, Levels::Shared));
         assert!(rows(&scores, &slots, &reads).is_none());
         assert_eq!(rows(&[scores[0]; 4], &slots, &reads).map(|r| r.len()), Some(2));
+    }
+
+    /// Two mates anywhere on the window, each copied off the reference or
+    /// the deletion haplotype, on either strand, scored against an indel.
+    #[derive(Debug)]
+    struct TwoMates {
+        mates: [HaplotypeRead; 2],
+        allele: IndelAllele,
+    }
+
+    #[hegel::composite]
+    fn two_mates(tc: &hegel::TestCase) -> TwoMates {
+        use hegel::generators as gs;
+        let alt = alt_window(1);
+        let mate = || {
+            let haplotype: &[u8] = if tc.draw(gs::booleans()) { WINDOW } else { &alt };
+            let start = tc.draw(gs::integers::<usize>().max_value(haplotype.len() - 1));
+            let len = tc.draw(gs::integers::<usize>().min_value(1).max_value(90));
+            let strand = tc.draw(gs::sampled_from([Strand::OT, Strand::OB].as_slice()));
+            mate_of(haplotype, start, len, strand)
+        };
+        let mates = [mate(), mate()];
+        let allele = tc.draw(gs::sampled_from(
+            [deletion(1), deletion(2), insertion("T"), insertion("TT")].as_slice(),
+        ));
+        TwoMates { mates, allele }
+    }
+
+    /// A fragment of two mates scores the sum of the two scored apart, under
+    /// every haplotype; a mate no haplotype explains adds nothing, and with
+    /// neither left the fragment has no row.
+    #[hegel::test(test_cases = crate::pinned::cases(1000))]
+    fn a_fragment_scores_the_sum_of_its_mates_apart(tc: hegel::TestCase) {
+        let TwoMates { mates: [a, b], allele } = tc.draw(two_mates());
+        let apart = [fragment_of([a.clone()], 1), fragment_of([b.clone()], 2)];
+        let apart = indels(std::slice::from_ref(&allele), &apart).expect("scores");
+        let together = indels(&[allele], &[fragment_of([a, b], 3)]).expect("scores");
+        let haplotypes = [HapIdx::REFERENCE, HapIdx::of_event(EventIdx::new(0).expect("event"))];
+        let expected: Option<Vec<f32>> = (!apart.reads.is_empty()).then(|| {
+            haplotypes
+                .iter()
+                .map(|&hap| apart.reads.iter().map(|r| r.log10_alone(hap)).sum())
+                .collect()
+        });
+        let scored: Option<Vec<f32>> = together
+            .reads
+            .first()
+            .map(|r| haplotypes.iter().map(|&hap| r.log10_alone(hap)).collect());
+        assert_eq!(scored, expected);
     }
 }

@@ -12,20 +12,57 @@
 //!   masks. Without it a nearby SNV absent from every haplotype is charged to
 //!   the reads carrying it, and a stray indel allele that absorbs the mismatch
 //!   gets the credit.
-//! - The reads are not the column's counted ones: both mates of a pair as one
-//!   [`HaplotypeFragment`]. Where the mates overlap they are one read, read 1
-//!   and then read 2's bases outside it, joined at the shift where the two
-//!   sequences agree, the better-quality base where they disagree
-//!   ([`PlacedRead::join`]), so the molecule is scored once
-//!   and a tract that a mate's end falls in is counted whole, which two reads
-//!   with free ends cannot do; apart, they are two reads of one fragment.
+//! - The reads are not the column's counted ones: both mates of a pair over
+//!   the cluster as one [`HaplotypeFragment`], as seqair's
+//!   `RecordStore::register_mate` relates them in read space
+//!   ([`PlacedRead::pair`]):
+//!
+//!   | registration | scored as |
+//!   |---|---|
+//!   | `Registered` | one read joined at the registered offset, adapter left out |
+//!   | `Apart` | two reads of one fragment |
+//!   | any other | the mate reaching further, or two reads if they share no base |
+//!
+//!   A joined read ([`Joined`]) is the forward mate's scored bases and then
+//!   the reverse mate's past them, so the molecule is scored once and a tract
+//!   that a mate's end falls in is counted whole, which two reads with free
+//!   ends cannot do. A base both mates read takes [`joined_base`]'s quality:
+//!   agreeing mates add their evidence up to the agreed-error bound, Q38,
+//!   disagreeing ones keep the odds between them. Registration takes the
+//!   offset whose bases score best, at least 12 (agreements less three per
+//!   disagreement), when no other offset stands beside it: a rival scoring
+//!   8 or more, an offset the alignments imply, or a tandem copy of up to 64
+//!   bases at the overlap, each dismissed only when the reads hold at least
+//!   12 more evidence for the best over the positions both pair. Inside a
+//!   repeat whose flanks the overlap does not reach a copy more or fewer
+//!   fits as well, and a join would invent the tract's length. A best offset
+//!   under which a mate's aligned bases read at least 12 past the other's
+//!   5' end makes the pair `Outward`. Adapter is what lies past the other
+//!   mate's 5' end (`Registration::template`); a reverse mate whose 5' end a
+//!   pipeline trimmed before alignment makes the forward mate's genomic
+//!   bases past it look like adapter, and they are left out. The kernel places the joined
+//!   read from the forward mate's first scored base; the CpG profile reads
+//!   each of its bases where a mate's alignment puts it
+//!   ([`pair_hmm::Placement`]), none where the two mates' alignments put
+//!   different bases, so an indel either mate's CIGAR spells moves no base.
+//!   A base a mate aligned without the molecule's indel is misplaced as that
+//!   alignment misplaces it. A pair whose scored bases leave a gap on the
+//!   segment (each mate's clips run off it) is its further mate.
 //!   `--keep-overlapping-reads` scores both mates whole instead, as the
-//!   columns then count them. MAPQ at least the
-//!   column minimum, a known strand, soft clips included where the segment's
-//!   reference reaches them, from the store seqair loaded under
-//!   `--max-coverage`, with no further thinning. Mates guessed onto
-//!   different strands cannot share one haplotype's score; the mate reaching
-//!   further stands for such a fragment.
+//!   columns then count them. Mates guessed onto different strands cannot
+//!   share one haplotype's score; the mate reaching further stands for such a
+//!   fragment.
+//! - Reads: MAPQ at least the column minimum, a known strand, soft clips
+//!   included where the segment's reference reaches them, from the store
+//!   seqair loaded under `--max-coverage`, with no further thinning. A mate
+//!   that does not reach the cluster is not in its fragment.
+//! - `RASTAIR_LOG=rastair::call::pileup::from_seqair=debug` logs, after each
+//!   sub-segment, the run's pairs at clusters by outcome ([`PairCounts`]: a
+//!   pair counts once per cluster it reaches), split by whether a mate has an
+//!   indel in its CIGAR, and the joined rows no haplotype explained
+//!   (`pair_hmm::take_unexplained_joined_rows`), split the same way: such a
+//!   fragment is dropped from the cluster, not scored as its further mate.
+//!   Lines come from every worker: take the largest value of each field.
 
 use super::{ClusterPass, ColumnScratch, gpu};
 use crate::call::pileup::indels::Scored;
@@ -33,19 +70,29 @@ use crate::{
     call::{
         pair_hmm::{
             self, Event, HaplotypeFragment, HaplotypeRead, HaplotypeScores, MAX_EVENTS, MAX_MATES,
-            Prepared,
+            MateIndels, Placement, Prepared,
         },
         phasing::FragmentId,
         process::PileupMappingParams,
     },
     metrics::PileupMetrics,
     sequence::{RastairReadExtras, Segment},
+    utils::MappingQualityExt,
     vcf::CpgSide,
 };
-use seqair::bam::{RecordIdx, RecordRef, record_store::RecordStore};
-use seqair_types::{Base, BaseQuality, MappingQuality, Offset, Pos0, SmallVec, Strand};
-use std::{cmp::Ordering, ops::Range, sync::Arc};
-use tracing::{trace, warn};
+use seqair::bam::{
+    MateRegistration, RecordIdx, RecordRef, Registration, RegistrationParams, UnpairedReason,
+    record_store::RecordStore,
+};
+use seqair_types::{Base, BaseQuality, IupacBase, MappingQuality, Offset, Pos0, SmallVec, Strand};
+use std::{
+    ops::Range,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering::Relaxed},
+    },
+};
+use tracing::{debug, trace, warn};
 
 /// Score `events` of a cluster of neighbouring columns (`indices` into
 /// `pileups`) together, against the reads `spanning` the cluster, and give
@@ -61,7 +108,7 @@ pub(crate) fn score_cluster(
     context: &ClusterContext<'_>,
     scratch: &mut ColumnScratch,
 ) {
-    let prepared = prepare_cluster(context, spanning, events);
+    let prepared = prepare_cluster(context, spanning, events, &mut scratch.pairs);
     let prepared = match (prepared, gpu::batch(&mut scratch.gpu, context.params.gpu)) {
         (Some(prepared), Some(batch)) => {
             match batch.push(indices, pass, prepared, pileups, &mut scratch.haplotypes) {
@@ -77,11 +124,12 @@ pub(crate) fn score_cluster(
 
 /// Scores the clusters [`score_cluster`] queued for the GPU; without a
 /// GPU, nothing is queued. `pileups` must be the slice the clusters were
-/// queued against.
+/// queued against. Reports the pairs' outcomes so far.
 pub(crate) fn flush_clusters(pileups: &mut [PileupMetrics], scratch: &mut ColumnScratch) {
     if let Some(batch) = scratch.gpu.as_mut() {
         batch.flush(pileups, &mut scratch.haplotypes);
     }
+    scratch.pairs.report();
 }
 
 pub(super) fn assign_scores(
@@ -189,7 +237,7 @@ pub(super) fn haplotype_scores(
     events: SmallVec<Event, MAX_EVENTS>,
     scratch: &mut crate::call::pair_hmm::HaplotypeScratch,
 ) -> Option<HaplotypeScores> {
-    prepare_cluster(context, spanning, events)?.align(scratch)
+    prepare_cluster(context, spanning, events, &mut PairCounts::default())?.align(scratch)
 }
 
 /// [`haplotype_scores`] up to the alignment.
@@ -197,6 +245,7 @@ fn prepare_cluster(
     context: &ClusterContext<'_>,
     spanning: impl Iterator<Item = RecordIdx>,
     events: SmallVec<Event, MAX_EVENTS>,
+    counts: &mut PairCounts,
 ) -> Option<Prepared> {
     if events.is_empty() {
         return None;
@@ -208,7 +257,7 @@ fn prepare_cluster(
         .filter(|event| event.allele.as_indel().is_none())
         .map(|event| event.anchor)
         .collect();
-    let fragments = spanning_reads(store, spanning, segment, params.keep_overlapping_reads);
+    let fragments = spanning_reads(store, spanning, segment, Overlaps::of(params), counts);
     let placed = || fragments.iter().flat_map(|fragment| fragment.reads.iter());
     let window_start = placed().map(|r| r.start).min()?;
     let window_end = placed().map(|r| r.end).max()?;
@@ -236,44 +285,94 @@ fn prepare_cluster(
     )
 }
 
+/// How a cluster scores the two mates of a pair that overlap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Overlaps {
+    /// Joined into one read where registration places them.
+    Join,
+    /// Both mates whole, as the columns count them under
+    /// `--keep-overlapping-reads`.
+    ScoreBoth,
+}
+
+impl Overlaps {
+    fn of(params: &PileupMappingParams) -> Self {
+        if params.keep_overlapping_reads { Self::ScoreBoth } else { Self::Join }
+    }
+}
+
 /// A read spanning the column, placed on the genome: where its first and last
 /// scored bases sit, and which of its stored bases are scored, with its
-/// mate's bases joined on where the pair overlaps.
+/// reverse mate's bases joined on where the pair overlaps.
+#[derive(Clone)]
 pub(super) struct PlacedRead<'store> {
     pub(super) rec: RecordRef<'store, RastairReadExtras>,
     strand: Strand,
     pub(super) start: Pos0,
     pub(super) end: Pos0,
     pub(super) bases: Range<usize>,
-    joined: Option<Joined<'store>>,
-    /// The lower of the mates' once joined: a pair is mismapped when either is.
+    pub(super) joined: Option<Joined<'store>>,
+    /// The lower of the mates' once joined, an unavailable one read as
+    /// unique (`or_unique`): a pair is mismapped when either is.
     mapq: MappingQuality,
 }
 
-/// Read 2 joined onto read 1 where the pair overlaps: its bases before read
-/// 1's first base and after its last are added, and where both mates read a
-/// base and disagree the better-quality one is taken, or neither when they
-/// are as good. The pair is one molecule, and one sequence counts a tract
+/// The reverse mate of a registered pair joined onto the forward mate, the
+/// read it belongs to. The joined read is the forward mate's scored bases up
+/// to its adapter, then the reverse mate's past them; where both read a base,
+/// [`joined_base`]. The pair is one molecule, and one sequence counts a tract
 /// that a mate's end falls in whole, which two reads with free ends cannot.
-struct Joined<'store> {
+#[derive(Clone)]
+pub(super) struct Joined<'store> {
     rec: RecordRef<'store, RastairReadExtras>,
-    /// Read 1's base that read 2's first stored base sits on.
-    shift: i64,
-    /// Read 2's stored bases, as [`PlacedRead::bases`].
+    /// `rec`'s base `k` is the template base the forward mate's `k + offset`
+    /// reads ([`Registration::offset`]).
+    offset: i64,
+    /// `rec`'s scored bases, without its adapter or any before the forward
+    /// mate's first scored base.
     bases: Range<usize>,
-    head: Range<usize>,
-    tail: Range<usize>,
+    /// Where the joined read ends, in the forward mate's query coordinates.
+    end: usize,
 }
 
-/// Shifts tried either side of the aligner's for where read 2 starts on
-/// read 1: an indel one mate's alignment places and the other's does not
-/// moves it by the indel's length.
-const SHIFT_SEARCH: i64 = 8;
-/// The fewest bases two mates must share to be joined.
-const MIN_OVERLAP: i64 = 10;
-/// The share of shared bases that may disagree, sequencing error on either
-/// mate, for the mates to be joined.
-const MAX_DISAGREEMENT: f64 = 0.1;
+/// The quality at or above which both mates of a pair read the same wrong
+/// base: on the reference library (NA12878 TAPS, chr12:30-32 Mb), mates
+/// agreeing on a base the reference names wrong where both call it at Q40,
+/// 1.5e-4. The molecule's own errors (PCR, damage) are read the same by both
+/// mates, so two agreeing reads are no surer than this however good each is.
+const AGREED_ERROR_QUAL: u8 = 38;
+
+/// The highest quality SAM can store; a joined base is never above it.
+const MAX_QUAL: u8 = 93;
+
+/// One template base both mates read, as the joined read scores it, from
+/// each mate's base and quality. With `q_hi >= q_lo` the two qualities:
+///
+/// - The bases agree: `min(q_hi + q_lo + 5, max(q_hi, AGREED_ERROR_QUAL))`.
+///   Two independent errors that agree have chance `e_hi * e_lo / 3`, Phred
+///   `q_hi + q_lo + 4.8`; both mates also read the molecule's own errors,
+///   which bound the pair at [`AGREED_ERROR_QUAL`]. The better mate's quality
+///   is a floor, so a joined base is never held below what one read claims.
+/// - The bases disagree: the better mate's base at `q_hi - q_lo`, the
+///   posterior odds of the two; an unknown base when the qualities are equal.
+/// - One mate's base is unknown: the other mate's base and quality.
+///
+/// A quality BAM does not store (`0xff`) counts as the kernel scores it,
+/// [`pair_hmm::MISSING_QUAL`]; every quality is capped at [`MAX_QUAL`].
+pub(super) fn joined_base(a: (Base, BaseQuality), b: (Base, BaseQuality)) -> (Base, BaseQuality) {
+    let qual = |q: BaseQuality| q.get().unwrap_or(pair_hmm::MISSING_QUAL.as_byte()).min(MAX_QUAL);
+    let (a, b) = ((a.0, qual(a.1)), (b.0, qual(b.1)));
+    let ((hi, q_hi), (lo, q_lo)) = if a.1 >= b.1 { (a, b) } else { (b, a) };
+    let (base, q) = match (hi, lo) {
+        (Base::Unknown, Base::Unknown) => (Base::Unknown, q_hi),
+        (Base::Unknown, known) => (known, q_lo),
+        (known, Base::Unknown) => (known, q_hi),
+        _ if hi == lo => (hi, (q_hi + q_lo + 5).min(q_hi.max(AGREED_ERROR_QUAL))),
+        _ if q_hi == q_lo => (Base::Unknown, q_hi),
+        _ => (hi, q_hi - q_lo),
+    };
+    (base, BaseQuality::from_byte(q.min(MAX_QUAL)))
+}
 
 impl<'store> PlacedRead<'store> {
     /// Soft clips are scored when the segment's reference reaches them, since
@@ -305,129 +404,174 @@ impl<'store> PlacedRead<'store> {
     }
 
     /// The bases the pair-HMM scores, with their qualities: this read's, and
-    /// its mate's joined on where the pair overlaps.
+    /// its reverse mate's joined on where the pair overlaps.
     pub(super) fn bases_and_quals(&self) -> Option<(Vec<Base>, Vec<BaseQuality>)> {
-        let own = (self.rec.seq().get(self.bases.clone())?, self.rec.qual().get(self.bases.clone())?);
+        let (seq, qual) = (self.rec.seq(), self.rec.qual());
         let Some(joined) = &self.joined else {
-            return Some((own.0.iter().map(|b| b.to_base()).collect(), own.1.to_vec()));
+            let (seq, qual) = (seq.get(self.bases.clone())?, qual.get(self.bases.clone())?);
+            return Some((seq.iter().map(|b| b.to_base()).collect(), qual.to_vec()));
         };
-        let (other, other_quals) = (joined.rec.seq(), joined.rec.qual());
-        let part = |range: &Range<usize>| Some((other.get(range.clone())?, other_quals.get(range.clone())?));
-        let (head, tail) = (part(&joined.head)?, part(&joined.tail)?);
-        let at = |i: usize| {
-            let j = usize::try_from(i64::try_from(i).ok()? - joined.shift).ok()?;
-            let j = joined.bases.start.checked_add(j)?;
-            // Read 2's bases outside its own range are not its; the join
-            // placed only those between head and tail on read 1.
-            (joined.bases.contains(&j)).then(|| other.get(j).zip(other_quals.get(j)))?
+        let (mate_seq, mate_qual) = (joined.rec.seq(), joined.rec.qual());
+        let read = |seq: &[IupacBase], qual: &[BaseQuality], range: &Range<usize>, i: usize| {
+            range.contains(&i).then(|| Some((seq.get(i)?.to_base(), *qual.get(i)?))).flatten()
         };
-        let mut bases = Vec::with_capacity(head.0.len() + own.0.len() + tail.0.len());
-        let mut quals = Vec::with_capacity(bases.capacity());
-        bases.extend(head.0.iter().map(|b| b.to_base()));
-        quals.extend_from_slice(head.1);
-        for (i, (&base, &qual)) in own.0.iter().zip(own.1).enumerate() {
-            let (base, qual) = match at(i) {
-                Some((&mate_base, &mate_qual)) if mate_base != base => match mate_qual.get().cmp(&qual.get()) {
-                    Ordering::Greater => (mate_base.to_base(), mate_qual),
-                    Ordering::Less => (base.to_base(), qual),
-                    Ordering::Equal => (Base::Unknown, qual),
-                },
-                _ => (base.to_base(), qual),
+        let len = joined.end.checked_sub(self.bases.start)?;
+        let (mut bases, mut quals) = (Vec::with_capacity(len), Vec::with_capacity(len));
+        for i in self.bases.start..joined.end {
+            let forward = read(seq, qual, &self.bases, i);
+            let k = i64::try_from(i).ok()?.checked_sub(joined.offset);
+            let reverse = k
+                .and_then(|k| usize::try_from(k).ok())
+                .and_then(|k| read(mate_seq, mate_qual, &joined.bases, k));
+            let (base, quality) = match (forward, reverse) {
+                (Some(forward), Some(reverse)) => joined_base(forward, reverse),
+                (Some(one), None) | (None, Some(one)) => one,
+                (None, None) => return None,
             };
             bases.push(base);
-            quals.push(qual);
+            quals.push(quality);
         }
-        bases.extend(tail.0.iter().map(|b| b.to_base()));
-        quals.extend_from_slice(tail.1);
         Some((bases, quals))
     }
 
-    fn haplotype_read(&self, window_start: Pos0) -> Option<HaplotypeRead> {
+    pub(super) fn haplotype_read(&self, window_start: Pos0) -> Option<HaplotypeRead> {
         let (bases, quals) = self.bases_and_quals()?;
-        HaplotypeRead::new(
+        let in_window = |pos: Pos0| i32::try_from((pos - window_start).get()).ok();
+        let read = HaplotypeRead::new(
             &bases,
             &quals,
-            i32::try_from((self.start - window_start).get()).ok().filter(|&offset| offset >= 0)?,
+            in_window(self.start).filter(|&offset| offset >= 0)?,
             self.strand,
         )
         .inspect_err(|error| warn!(%error, pos = %self.start, "Read not scored by the pair-HMM"))
-        .ok()
+        .ok()?;
+        let Some(joined) = &self.joined else { return Some(read) };
+        let placements = self.placements(joined, window_start)?;
+        let indels = if self.rec.indel_bases > 0 || joined.rec.indel_bases > 0 {
+            MateIndels::Indel
+        } else {
+            MateIndels::Gapless
+        };
+        Some(read.joined(placements, indels))
     }
 
-    /// This read, read 1, with `second`, read 2, joined on where they
-    /// overlap, as one sequence: read 2's bases before read 1 and after it,
-    /// and the better-quality base where they disagree, at
-    /// the shift where the two sequences agree best, tried
-    /// [`SHIFT_SEARCH`] bases either side of the aligner's. The aligner's own
-    /// coordinates are not trusted at the junction: a mate's end is where it
-    /// spells an indel as mismatches or a clip, and joining there would put
-    /// an indel into the molecule that is not in it. Both, apart, when the
-    /// mates are disjoint; the mate reaching further alone when no shift
-    /// makes them agree.
-    fn join(mut self, second: PlacedRead<'store>) -> SmallVec<PlacedRead<'store>, MAX_MATES> {
-        let apart = second.start.as_u64() > self.end.as_u64().saturating_add(1)
-            || second.end.as_u64().saturating_add(1) < self.start.as_u64();
-        if apart {
-            return [self, second].into_iter().collect();
-        }
-        let furthest = |a: Self, b: Self| -> SmallVec<Self, MAX_MATES> {
-            [a, b].into_iter().max_by_key(|read| read.end).into_iter().collect()
+    /// Where each mate's alignment puts the joined read's bases it reads, as
+    /// window indices from `window_start`.
+    fn placements(&self, joined: &Joined<'store>, window_start: Pos0) -> Option<Vec<Placement>> {
+        let aligned = |rec: RecordRef<'store, RastairReadExtras>| {
+            rec.slim()
+                .aligned_pairs(rec.store())
+                .inspect_err(|error| warn!(?error, "A joined mate's CIGAR could not be read"))
+                .ok()
         };
-        let (Some(own), Some(other)) =
-            (self.rec.seq().get(self.bases.clone()), second.rec.seq().get(second.bases.clone()))
-        else {
-            return furthest(self, second);
-        };
-        let len = |bases: &[seqair_types::IupacBase]| i64::try_from(bases.len()).unwrap_or(0);
-        let (len1, len2) = (len(own), len(other));
-        let signed = |pos: Pos0| i64::try_from(pos.as_u64()).unwrap_or(i64::MAX);
-        let estimate = signed(second.start).saturating_sub(signed(self.start));
-        // Where read 2's first base sits on read 1, and how many shared
-        // bases disagree there.
-        let disagreement = |shift: i64| {
-            let (from, to) = (shift.max(0), (shift.saturating_add(len2)).min(len1));
-            let overlap = to - from;
-            if overlap < MIN_OVERLAP {
-                return None;
+        let in_window = |pos: Pos0| i32::try_from((pos - window_start).get()).ok();
+        let mut placements = Vec::with_capacity(joined.end.saturating_sub(self.bases.start));
+        for pair in aligned(self.rec)?.matches_only() {
+            let i = pair.qpos.as_usize();
+            if self.bases.contains(&i) {
+                let index = i - self.bases.start;
+                placements.push(Placement { window: in_window(pair.rpos)?, index });
             }
-            let base = |bases: &[seqair_types::IupacBase], i: i64| {
-                usize::try_from(i).ok().and_then(|i| bases.get(i)).map(|b| b.to_base())
-            };
-            let mismatches = (from..to)
-                .filter(|&i| {
-                    let (a, b) = (base(own, i), base(other, i - shift));
-                    a.zip(b).is_none_or(|(a, b)| a != b || a == Base::Unknown)
-                })
-                .count();
-            Some((mismatches, overlap))
-        };
-        let agreed = (estimate.saturating_sub(SHIFT_SEARCH)..=estimate.saturating_add(SHIFT_SEARCH))
-            .filter_map(|shift| disagreement(shift).map(|(mismatches, overlap)| (mismatches, overlap, shift)))
-            .min_by_key(|&(mismatches, _, shift)| (mismatches, (shift - estimate).abs()))
-            .filter(|&(mismatches, overlap, _)| {
-                f64::from(u32::try_from(mismatches).unwrap_or(u32::MAX))
-                    <= MAX_DISAGREEMENT * f64::from(u32::try_from(overlap).unwrap_or(u32::MAX))
-            });
-        let Some((_, _, shift)) = agreed else {
-            trace!(pos = %self.start, "Mates do not agree where they overlap: the one reaching further is scored");
-            return furthest(self, second);
-        };
-        let stored = |from: i64, to: i64| -> Range<usize> {
-            let at = |i: i64| usize::try_from(i).map_or(second.bases.start, |i| second.bases.start + i);
-            if to > from { at(from)..at(to) } else { 0..0 }
-        };
-        let head = stored(0, -shift);
-        let tail = stored(len1 - shift, len2);
-        if second.mapq.as_byte() < self.mapq.as_byte() {
-            self.mapq = second.mapq;
         }
-        // The added bases are placed by the shift, not by read 2's alignment;
-        // its own span still bounds the window, in case they hold a deletion.
-        let offset = |by: usize| Offset::new(i64::try_from(by).unwrap_or(i64::MAX));
-        self.start = self.start.checked_sub_offset(offset(head.len())).unwrap_or(self.start).min(second.start);
-        self.end = self.end.checked_add_offset(offset(tail.len())).unwrap_or(self.end).max(second.end);
-        self.joined = Some(Joined { rec: second.rec, shift, head, tail, bases: second.bases });
-        std::iter::once(self).collect()
+        for pair in aligned(joined.rec)?.matches_only() {
+            let k = pair.qpos.as_usize();
+            if joined.bases.contains(&k) {
+                let i = usize::try_from(i64::try_from(k).ok()?.checked_add(joined.offset)?).ok()?;
+                let index = i.checked_sub(self.bases.start)?;
+                placements.push(Placement { window: in_window(pair.rpos)?, index });
+            }
+        }
+        Some(placements)
+    }
+
+    /// The pair `self` and `mate` as the pair-HMM scores it, by how
+    /// [`RecordStore::register_mate`] relates them: joined into one read at
+    /// the registered offset, two reads when they are apart, and when their
+    /// overlap cannot be registered (in a repeat, too short to check, or
+    /// disagreeing) the mate reaching further if their placed spans share a
+    /// base, else both.
+    fn pair(self, mate: Self, counts: &mut PairCounts) -> SmallVec<Self, MAX_MATES> {
+        let store = self.rec.store();
+        let params = RegistrationParams::default();
+        let registration = store.register_mate(self.rec.idx(), &params);
+        let indels = mate_indels(&self, &mate);
+        let both = |a: Self, b: Self| -> SmallVec<Self, MAX_MATES> { [a, b].into_iter().collect() };
+        let furthest = |a: Self, b: Self| -> SmallVec<Self, MAX_MATES> {
+            std::iter::once(further(a, b)).collect()
+        };
+        let refused = |a: Self, b: Self, outcome| {
+            let apart = b.start > a.end || b.end < a.start;
+            (outcome, if apart { both(a, b) } else { furthest(a, b) })
+        };
+        let (outcome, reads) = match &registration {
+            MateRegistration::Registered(registration) => {
+                let (forward, reverse) = if self.rec.idx() == registration.forward() {
+                    (&self, &mate)
+                } else {
+                    (&mate, &self)
+                };
+                match forward.joined_with(reverse, registration) {
+                    Some(joined) => (PairOutcome::Joined, std::iter::once(joined).collect()),
+                    None => (PairOutcome::Unplaced, furthest(self, mate)),
+                }
+            }
+            MateRegistration::Apart => (PairOutcome::Apart, both(self, mate)),
+            MateRegistration::Ambiguous => refused(self, mate, PairOutcome::Ambiguous),
+            MateRegistration::TooShort => refused(self, mate, PairOutcome::TooShort),
+            MateRegistration::Inconsistent => refused(self, mate, PairOutcome::Inconsistent),
+            MateRegistration::Outward => refused(self, mate, PairOutcome::Outward),
+            MateRegistration::Unpaired(UnpairedReason::SameStrand) => {
+                refused(self, mate, PairOutcome::SameStrand)
+            }
+            MateRegistration::Unpaired(UnpairedReason::HardClipped) => {
+                refused(self, mate, PairOutcome::HardClipped)
+            }
+            MateRegistration::Unpaired(_) => refused(self, mate, PairOutcome::Unpaired),
+        };
+        counts.add(outcome, indels);
+        reads
+    }
+
+    /// This read, the forward mate of `registration`, with `reverse` joined
+    /// on: the forward mate's scored bases without its adapter, then the
+    /// reverse mate's scored bases past them, also without adapter. Placed
+    /// from where the forward mate's scored bases start. `None` when the two
+    /// leave a gap, as a mate whose clips run off the segment can.
+    fn joined_with(&self, reverse: &Self, registration: &Registration) -> Option<Self> {
+        let offset = registration.offset();
+        let template = |read: &Self| registration.template(read.rec.idx());
+        let forward_bases = self.bases.start..self.bases.end.min(template(self)?.end.as_usize());
+        if forward_bases.is_empty() {
+            return None;
+        }
+        // Reverse index of the forward mate's first scored base.
+        let first = i64::try_from(forward_bases.start).ok()?.checked_sub(offset)?;
+        let reverse_start = reverse
+            .bases
+            .start
+            .max(template(reverse)?.start.as_usize())
+            .max(usize::try_from(first).unwrap_or(0));
+        let reverse_bases = reverse_start..reverse.bases.end;
+        let in_forward =
+            |k: usize| usize::try_from(i64::try_from(k).ok()?.checked_add(offset)?).ok();
+        let end = if reverse_bases.is_empty() {
+            forward_bases.end
+        } else if in_forward(reverse_bases.start)? > forward_bases.end {
+            trace!(pos = %self.start, "Registered mates leave a gap on the segment");
+            return None;
+        } else {
+            forward_bases.end.max(in_forward(reverse_bases.end)?)
+        };
+        let adapter = Offset::new(i64::try_from(self.bases.end - forward_bases.end).ok()?);
+        let forward_last = self.end.checked_sub_offset(adapter)?;
+        let mapq = [self.mapq, reverse.mapq].into_iter().min_by_key(|mapq| mapq.or_unique())?;
+        Some(Self {
+            end: if end > forward_bases.end { forward_last.max(reverse.end) } else { forward_last },
+            bases: forward_bases,
+            joined: Some(Joined { rec: reverse.rec, offset, bases: reverse_bases, end }),
+            mapq,
+            ..self.clone()
+        })
     }
 }
 
@@ -438,31 +582,38 @@ pub(super) struct PlacedFragment<'store> {
 }
 
 impl<'store> PlacedFragment<'store> {
-    /// The reads of one fragment as the pair-HMM scores them: a pair joined
-    /// where it overlaps ([`PlacedRead::join`]), so every base of the
-    /// molecule is scored once, as the columns count it, unless
-    /// `keep_overlap`. Mates of different strands, which a motif guess can
-    /// give, cannot share one haplotype's score: the mate reaching further
-    /// stands for the fragment.
-    fn of(reads: SmallVec<PlacedRead<'store>, MAX_MATES>, keep_overlap: bool) -> Self {
+    /// The reads of one fragment as the pair-HMM scores them: a pair as
+    /// [`PlacedRead::pair`] relates it, so every base of the molecule is
+    /// scored once, unless overlaps are scored both. Mates of different
+    /// strands, which a motif guess can give, cannot share one haplotype's
+    /// score: the mate reaching further stands for the fragment.
+    fn of(
+        reads: SmallVec<PlacedRead<'store>, MAX_MATES>,
+        overlaps: Overlaps,
+        counts: &mut PairCounts,
+    ) -> Self {
         let strands_agree = reads.first().map(|r| r.strand) == reads.get(1).map(|r| r.strand);
         if reads.len() != 2 || !strands_agree {
             if reads.len() > 1 {
-                trace!("Mates of different strands, or over two: the one reaching further is scored");
-                let furthest = reads.into_iter().max_by_key(|read| read.end);
+                trace!(
+                    "Mates of different strands, or over two: the one reaching further is scored"
+                );
+                if let [a, b] = reads.as_ref() {
+                    counts.add(PairOutcome::Strands, mate_indels(a, b));
+                }
+                let furthest = reads.into_iter().reduce(further);
                 return Self { reads: furthest.into_iter().collect() };
             }
             return Self { reads };
         }
-        if keep_overlap {
+        if overlaps == Overlaps::ScoreBoth {
             return Self { reads };
         }
         let mut reads = reads.into_iter();
         let (Some(a), Some(b)) = (reads.next(), reads.next()) else {
             return Self { reads: SmallVec::new() };
         };
-        let (first, second) = if a.rec.flags.is_second_in_template() { (b, a) } else { (a, b) };
-        Self { reads: first.join(second) }
+        Self { reads: a.pair(b, counts) }
     }
 
     /// The fragment as the kernel scores it: its mates placed on the window,
@@ -475,8 +626,174 @@ impl<'store> PlacedFragment<'store> {
             return None;
         }
         let first = self.reads.first()?;
-        let mapq = self.reads.iter().map(|read| read.mapq).min_by_key(|mapq| mapq.as_byte())?;
+        let mapq = self.reads.iter().map(|read| read.mapq).min_by_key(|mapq| mapq.or_unique())?;
         Some(HaplotypeFragment::new(mates, first.rec.qname_hash().map(FragmentId::of), mapq))
+    }
+}
+
+/// `a` and `b`, the one reaching further first. Of two ending together the
+/// one starting earlier, which contains the other; of two placed on one span
+/// `a`: the reads come ordered by store index, so the earlier-placed one.
+fn by_reach<'store>(
+    a: PlacedRead<'store>,
+    b: PlacedRead<'store>,
+) -> (PlacedRead<'store>, PlacedRead<'store>) {
+    if (b.end, std::cmp::Reverse(b.start)) > (a.end, std::cmp::Reverse(a.start)) {
+        (b, a)
+    } else {
+        (a, b)
+    }
+}
+
+/// The read of `a` and `b` reaching further ([`by_reach`]).
+fn further<'store>(a: PlacedRead<'store>, b: PlacedRead<'store>) -> PlacedRead<'store> {
+    by_reach(a, b).0
+}
+
+/// Whether either of `a` and `b` has an insertion or deletion in its CIGAR.
+fn mate_indels(a: &PlacedRead<'_>, b: &PlacedRead<'_>) -> MateIndels {
+    if a.rec.indel_bases > 0 || b.rec.indel_bases > 0 {
+        MateIndels::Indel
+    } else {
+        MateIndels::Gapless
+    }
+}
+
+/// What became of the two mates of a pair at a cluster.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PairOutcome {
+    /// Registered and joined into one read.
+    Joined,
+    /// Registered, but the mates' scored bases leave a gap on the segment:
+    /// the mate reaching further.
+    Unplaced,
+    /// Apart: two reads.
+    Apart,
+    /// Not registered, for this reason; the mate reaching further when their
+    /// placed spans share a base, else both.
+    Ambiguous,
+    TooShort,
+    Inconsistent,
+    Outward,
+    SameStrand,
+    HardClipped,
+    /// Another reason the store gives for not registering them.
+    Unpaired,
+    /// Mates on different strands: the mate reaching further.
+    Strands,
+}
+
+impl PairOutcome {
+    /// Every outcome, each at its [`slot`](Self::slot).
+    pub(super) const ALL: [Self; 11] = [
+        Self::Joined,
+        Self::Unplaced,
+        Self::Apart,
+        Self::Ambiguous,
+        Self::TooShort,
+        Self::Inconsistent,
+        Self::Outward,
+        Self::SameStrand,
+        Self::HardClipped,
+        Self::Unpaired,
+        Self::Strands,
+    ];
+
+    /// Where this outcome is counted, its index in [`ALL`](Self::ALL).
+    pub(super) fn slot(self) -> usize {
+        match self {
+            Self::Joined => 0,
+            Self::Unplaced => 1,
+            Self::Apart => 2,
+            Self::Ambiguous => 3,
+            Self::TooShort => 4,
+            Self::Inconsistent => 5,
+            Self::Outward => 6,
+            Self::SameStrand => 7,
+            Self::HardClipped => 8,
+            Self::Unpaired => 9,
+            Self::Strands => 10,
+        }
+    }
+}
+
+/// Pairs at clusters by [`PairOutcome`], with and without an indel in a
+/// CIGAR: a worker's since its last [`PairCounts::report`]. A pair counts
+/// once at every cluster it reaches.
+#[derive(Debug, Default)]
+pub(super) struct PairCounts([[u64; PairOutcome::ALL.len()]; 2]);
+
+/// [`PairCounts`] in this process.
+static PAIR_TOTALS: [[AtomicU64; PairOutcome::ALL.len()]; 2] =
+    [const { [const { AtomicU64::new(0) }; PairOutcome::ALL.len()] }; 2];
+
+/// The joined rows no haplotype explained in this process, as the workers
+/// take them ([`pair_hmm::take_unexplained_joined_rows`]), by
+/// [`MateIndels`].
+static UNEXPLAINED_TOTALS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+impl PairCounts {
+    fn add(&mut self, outcome: PairOutcome, indels: MateIndels) {
+        let row = match indels {
+            MateIndels::Gapless => 0,
+            MateIndels::Indel => 1,
+        };
+        if let Some(count) = self.0.get_mut(row).and_then(|row| row.get_mut(outcome.slot())) {
+            *count += 1;
+        }
+    }
+
+    /// Adds these counts to the run's and logs the run's so far, with the
+    /// joined rows no haplotype explained, at debug level.
+    fn report(&mut self) {
+        let unexplained = pair_hmm::take_unexplained_joined_rows();
+        let unexplained: [u64; 2] = std::array::from_fn(|i| {
+            let n = unexplained.get(i).copied().unwrap_or(0);
+            UNEXPLAINED_TOTALS.get(i).map_or(0, |total| total.fetch_add(n, Relaxed) + n)
+        });
+        let counts = std::mem::take(&mut self.0);
+        if counts.iter().flatten().all(|&n| n == 0) {
+            return;
+        }
+        for ((indels, unexplained_joined_rows), (counts, totals)) in
+            [MateIndels::Gapless, MateIndels::Indel]
+                .into_iter()
+                .zip(unexplained)
+                .zip(counts.iter().zip(&PAIR_TOTALS))
+        {
+            let [
+                joined,
+                unplaced,
+                apart,
+                ambiguous,
+                too_short,
+                inconsistent,
+                outward,
+                same_strand,
+                hard_clipped,
+                unpaired,
+                strands,
+            ] = std::array::from_fn(|i| {
+                let n = counts.get(i).copied().unwrap_or(0);
+                totals.get(i).map_or(0, |total| total.fetch_add(n, Relaxed) + n)
+            });
+            debug!(
+                ?indels,
+                joined,
+                unplaced,
+                apart,
+                ambiguous,
+                too_short,
+                inconsistent,
+                outward,
+                same_strand,
+                hard_clipped,
+                unpaired,
+                strands,
+                unexplained_joined_rows,
+                "Pair-HMM pairs at clusters by outcome (running totals)"
+            );
+        }
     }
 }
 
@@ -489,7 +806,8 @@ pub(super) fn spanning_reads<'store>(
     store: &'store RecordStore<RastairReadExtras>,
     spanning: impl Iterator<Item = RecordIdx>,
     segment: &Segment,
-    keep_overlap: bool,
+    overlaps: Overlaps,
+    counts: &mut PairCounts,
 ) -> Vec<PlacedFragment<'store>> {
     let mut reads: Vec<PlacedRead<'store>> = spanning
         .filter_map(|idx| store.record(idx))
@@ -505,7 +823,7 @@ pub(super) fn spanning_reads<'store>(
         while let Some(mate) = reads.next_if(|next| next.rec.fragment_idx() == fragment) {
             mates.push(mate);
         }
-        fragments.push(PlacedFragment::of(mates, keep_overlap));
+        fragments.push(PlacedFragment::of(mates, overlaps, counts));
     }
     fragments
 }
