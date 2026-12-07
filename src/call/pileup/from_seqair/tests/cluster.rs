@@ -342,8 +342,47 @@ fn clipped_read(qname: &[u8], pos: u32, lead: u32, aligned: u32, trail: u32) -> 
     }
 }
 
-/// Each read the pair-HMM would score at `pos` of [`HAPLOTYPE_SEQ`] placed
-/// at `start`: its placed span, the stored bases it scores, and its name.
+/// A placed read: its placed span, the bases it scores, and its name.
+type Placed = (u64, u64, Vec<Base>, Vec<u8>);
+
+/// Each read the pair-HMM would score over `first..=last` of
+/// [`HAPLOTYPE_SEQ`] placed at `start`, fragment by fragment, by name.
+fn placed_fragments_over(
+    reads: &[TestRead],
+    start: u32,
+    (first, last): (u32, u32),
+    keep_overlap: bool,
+) -> Vec<Vec<Placed>> {
+    let seg = segment_at(u64::from(start), HAPLOTYPE_SEQ);
+    let params = PileupMappingParams::default();
+    let store = store_of(reads, &params);
+    let end = start + u32::try_from(HAPLOTYPE_SEQ.len()).unwrap() - 1;
+    let mut engine = PileupEngine::new(store.prepare_for_pileup().input, span(start, end));
+    let mut placed = Vec::new();
+    while let Some(col) = engine.pileups() {
+        if col.pos().as_u64() == u64::from(first) {
+            let spanning = col.records_overlapping(col.pos(), pos0(last));
+            placed = spanning_reads(col.store(), spanning, &seg, keep_overlap)
+                .iter()
+                .map(|fragment| {
+                    fragment
+                        .reads
+                        .iter()
+                        .map(|r| {
+                            let (bases, _) = r.bases_and_quals().expect("bases");
+                            (r.start.as_u64(), r.end.as_u64(), bases, r.rec.qname().to_vec())
+                        })
+                        .collect::<Vec<Placed>>()
+                })
+                .collect();
+        }
+    }
+    placed.sort_by(|a, b| a.first().map(|r| &r.3).cmp(&b.first().map(|r| &r.3)));
+    placed
+}
+
+/// Each read the pair-HMM would score at `pos`, as its placed span, the
+/// stored bases it scores and its name, for reads without a mate.
 fn placed_reads_at(
     reads: &[TestRead],
     start: u32,
@@ -358,8 +397,9 @@ fn placed_reads_at(
     while let Some(col) = engine.pileups() {
         if col.pos().as_u64() == u64::from(pos) {
             let here = col.pos();
-            placed = spanning_reads(col.store(), col.records_overlapping(here, here), &seg)
+            placed = spanning_reads(col.store(), col.records_overlapping(here, here), &seg, false)
                 .iter()
+                .flat_map(|fragment| fragment.reads.iter())
                 .map(|r| {
                     (r.start.as_u64(), r.end.as_u64(), r.bases.clone(), r.rec.qname().to_vec())
                 })
@@ -367,6 +407,11 @@ fn placed_reads_at(
         }
     }
     placed
+}
+
+/// `range` of [`HAPLOTYPE_SEQ`] as bases.
+fn seq(range: Range<usize>) -> Vec<Base> {
+    HAPLOTYPE_SEQ[range].iter().map(|&b| Base::from(b)).collect()
 }
 
 /// A soft clip the segment's reference reaches is scored with the read,
@@ -410,29 +455,124 @@ fn a_clip_before_the_contig_start_leaves_the_aligned_bases() {
     assert_eq!(placed_reads_at(&[lead], 0, 5), [(1, 20, 3..23, b"lead".to_vec())]);
 }
 
-/// One read per fragment, whichever mate reaches further, and a read
-/// without a mate is its own fragment.
+/// A read of a pair at `pos`, `len` long, with `flags`.
+fn mate(qname: &[u8], pos: u32, len: u32, flags: u16) -> TestRead {
+    TestRead { flags, ..clipped_read(qname, pos, 0, len, 0) }
+}
+
+/// Both mates of a pair are one fragment. Where they overlap they are one
+/// read, read 1's bases and then read 2's beyond them on whichever side it
+/// reaches past, and read 1 alone when it covers read 2; apart, they are
+/// two reads of the fragment; a read without a mate is its own fragment.
 #[test]
-fn a_fragment_is_scored_once_from_the_mate_reaching_further() {
-    let mate = |qname: &[u8], pos: u32, len: u32, flags: u16| TestRead {
-        flags,
-        ..clipped_read(qname, pos, 0, len, 0)
-    };
+fn a_fragment_is_its_mates_joined_where_they_overlap() {
     let reads = [
         mate(b"right", HAPLOTYPE_START, 20, 99),
         mate(b"right", HAPLOTYPE_START + 10, 30, 147),
-        mate(b"left", HAPLOTYPE_START + 2, 40, 99),
-        mate(b"left", HAPLOTYPE_START + 12, 20, 147),
+        mate(b"inside", HAPLOTYPE_START + 2, 40, 99),
+        mate(b"inside", HAPLOTYPE_START + 12, 20, 147),
+        mate(b"before", HAPLOTYPE_START + 15, 30, 83),
+        mate(b"before", HAPLOTYPE_START + 5, 20, 163),
+        mate(b"apart", HAPLOTYPE_START, 15, 99),
+        mate(b"apart", HAPLOTYPE_START + 30, 20, 147),
         mate(b"solo", HAPLOTYPE_START + 5, 20, 0),
     ];
-    let mut placed = placed_reads_at(&reads, HAPLOTYPE_START, HAPLOTYPE_START + 15);
-    placed.sort_by(|a, b| a.3.cmp(&b.3));
+    let over = (HAPLOTYPE_START + 10, HAPLOTYPE_START + 35);
+    let placed = placed_fragments_over(&reads, HAPLOTYPE_START, over, false);
     assert_eq!(
         placed,
         [
-            (1002, 1041, 0..40, b"left".to_vec()),
-            (1010, 1039, 0..30, b"right".to_vec()),
-            (1005, 1024, 0..20, b"solo".to_vec()),
+            vec![(1000, 1014, seq(0..15), b"apart".to_vec()), (1030, 1049, seq(30..50), b"apart".to_vec())],
+            vec![(1005, 1044, seq(5..45), b"before".to_vec())],
+            vec![(1002, 1041, seq(2..42), b"inside".to_vec())],
+            vec![(1000, 1039, seq(0..40), b"right".to_vec())],
+            vec![(1005, 1024, seq(5..25), b"solo".to_vec())],
         ]
     );
+}
+
+/// Under `--keep-overlapping-reads` both mates are scored whole, as the
+/// columns count them.
+#[test]
+fn kept_overlaps_score_both_mates_whole() {
+    let reads = [
+        mate(b"right", HAPLOTYPE_START, 20, 99),
+        mate(b"right", HAPLOTYPE_START + 10, 30, 147),
+        mate(b"inside", HAPLOTYPE_START + 2, 40, 99),
+        mate(b"inside", HAPLOTYPE_START + 12, 20, 147),
+    ];
+    let at = (HAPLOTYPE_START + 15, HAPLOTYPE_START + 15);
+    let placed = placed_fragments_over(&reads, HAPLOTYPE_START, at, true);
+    assert_eq!(
+        placed,
+        [
+            vec![(1002, 1041, seq(2..42), b"inside".to_vec()), (1012, 1031, seq(12..32), b"inside".to_vec())],
+            vec![(1000, 1019, seq(0..20), b"right".to_vec()), (1010, 1039, seq(10..40), b"right".to_vec())],
+        ]
+    );
+}
+
+/// A pair is joined at the shift where its sequences agree, not where the
+/// aligner put read 2: a misplaced read 2 still joins without a gap,
+/// sequencing errors in the overlap are tolerated (the better-quality base
+/// wins, neither when they are as good), a
+/// read 2 reaching past read 1 on both sides adds bases on both, and mates
+/// whose sequences never agree are not joined: the one reaching further is
+/// scored.
+#[test]
+fn a_pair_is_joined_where_its_sequences_agree() {
+    let joined = |reads: &[TestRead]| {
+        let at = (HAPLOTYPE_START + 15, HAPLOTYPE_START + 15);
+        let mut placed = placed_fragments_over(reads, HAPLOTYPE_START, at, false);
+        assert_eq!(placed.len(), 1, "one fragment");
+        assert_eq!(placed[0].len(), 1, "one read");
+        let (start, end, bases, _) = placed.remove(0).remove(0);
+        (start, end, bases)
+    };
+    let read_1 = || mate(b"pair", HAPLOTYPE_START, 20, 99);
+
+    let mut misplaced = mate(b"pair", HAPLOTYPE_START + 10, 30, 147);
+    misplaced.pos = HAPLOTYPE_START + 13;
+    assert_eq!(joined(&[read_1(), misplaced]), (1000, 1042, seq(0..40)));
+
+    let wrong = if seq(15..16) == [Base::A] { Base::C } else { Base::A };
+    let erroneous = |qual: u8| mate(b"pair", HAPLOTYPE_START + 10, 30, 147).with_qual(qual).with_base_at(5, wrong);
+    let mut unknown = seq(0..40);
+    unknown[15] = Base::Unknown;
+    assert_eq!(joined(&[read_1(), erroneous(40)]), (1000, 1039, unknown), "as good: neither");
+    assert_eq!(joined(&[read_1(), erroneous(20)]), (1000, 1039, seq(0..40)), "worse: read 1's");
+    let mut wrong_on_1 = seq(0..40);
+    wrong_on_1[15] = wrong;
+    assert_eq!(joined(&[read_1().with_qual(20), erroneous(40)]), (1000, 1039, wrong_on_1), "better: read 2's");
+
+    let inner = mate(b"pair", HAPLOTYPE_START + 10, 20, 99);
+    let outer = mate(b"pair", HAPLOTYPE_START, 40, 147);
+    assert_eq!(joined(&[inner, outer]), (1000, 1039, seq(0..40)));
+
+    let mut stranger = mate(b"pair", HAPLOTYPE_START + 10, 30, 147);
+    stranger.bases = vec![Base::A; 30];
+    assert_eq!(joined(&[read_1(), stranger]), (1010, 1039, vec![Base::A; 30]));
+}
+
+/// A pair is one row of the scores, named by its qname, at the lower of its
+/// mates' MAPQ.
+#[test]
+fn a_pair_is_one_row_at_its_lower_mapq() {
+    let reads: Vec<TestRead> = (0..4)
+        .flat_map(|i| {
+            let name = format!("pair{i}");
+            [
+                haplotype_read(name.as_bytes(), HAPLOTYPE_START + i, 30, 99).with_mapq(60),
+                haplotype_read(name.as_bytes(), HAPLOTYPE_START + 20 + i, 30, 147).with_mapq(30),
+            ]
+        })
+        .collect();
+    let scores = deletion_scores(&reads, WindowMask::default()).expect("scores");
+    assert_eq!(scores.reads().len(), 4);
+    let mut ids: Vec<_> = scores.reads().iter().map(|r| r.fragment).collect();
+    ids.sort_unstable();
+    let mut expected: Vec<_> = (0..4).map(|i| fragment_of(format!("pair{i}").as_bytes())).collect();
+    expected.sort_unstable();
+    assert_eq!(ids, expected);
+    assert!(scores.reads().iter().all(|r| r.mapq == MappingQuality::from_byte(30)));
 }
