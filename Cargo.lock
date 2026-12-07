@@ -579,7 +579,8 @@ dependencies = [
 [[package]]
 name = "compair"
 version = "0.4.0"
-source = "git+https://github.com/Softleif/seqair.git?rev=df3a116c92e65875ecd7ebe2c51bcb3ac36ff08a#df3a116c92e65875ecd7ebe2c51bcb3ac36ff08a"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ee6408b22dc2802607f78e69372012ad579b8951c4a09b088b88bad3aca69e97"
 dependencies = [
  "bytemuck",
  "fearless_simd",
@@ -826,7 +827,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1272,7 +1273,7 @@ checksum = "3640c1c38b8e4e43584d8df18be5fc6b0aa314ce6ebf51b53313d4306cca8e46"
 dependencies = [
  "hermit-abi",
  "libc",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1791,7 +1792,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2429,7 +2430,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.12.1",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2473,9 +2474,9 @@ checksum = "1bc711410fbe7399f390ca1c3b60ad0f53f80e95c5eb935e52268a0e2cd49acc"
 
 [[package]]
 name = "seqair"
-version = "0.11.1"
+version = "0.11.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "11fba505f4843112ecd1a46ac23b3da6d2c2384d18a1f1956775c636e285b69a"
+checksum = "64270875ace06ccc98ddcb15b6b08eb463eb34c14e059ef366f5cacc42dbc18d"
 dependencies = [
  "bytemuck",
  "bz2ngrs",
@@ -2498,7 +2499,8 @@ dependencies = [
 [[package]]
 name = "seqair-types"
 version = "0.4.2"
-source = "git+https://github.com/Softleif/seqair.git?rev=df3a116c92e65875ecd7ebe2c51bcb3ac36ff08a#df3a116c92e65875ecd7ebe2c51bcb3ac36ff08a"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "58042bfccf0b29b5a470f4ec5aeb5fc1a2d2cb302dd54d9926112ca37dfa88bd"
 dependencies = [
  "bytemuck",
  "fearless_simd",
@@ -2770,7 +2772,7 @@ dependencies = [
  "getrandom 0.4.3",
  "once_cell",
  "rustix 1.1.6",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3372,7 +3374,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
