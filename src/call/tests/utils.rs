@@ -110,8 +110,11 @@ pub(crate) fn create_pileups(
 
 /// The read lines of `pileups!` columns as the pair-HMM sees reads: read `i`
 /// is the `i`-th read of every column, placed at the segment's start.
-pub(crate) fn read_lines(pileups: &[Pileup]) -> Vec<crate::call::pair_hmm::HaplotypeRead> {
-    use crate::call::{pair_hmm::HaplotypeRead, phasing::FragmentId};
+pub(crate) fn read_lines(pileups: &[Pileup]) -> Vec<crate::call::pair_hmm::HaplotypeFragment> {
+    use crate::call::{
+        pair_hmm::{HaplotypeFragment, HaplotypeRead},
+        phasing::FragmentId,
+    };
     use seqair_types::BaseQuality;
 
     let Some(first) = pileups.first() else { return Vec::new() };
@@ -122,7 +125,8 @@ pub(crate) fn read_lines(pileups: &[Pileup]) -> Vec<crate::call::pair_hmm::Haplo
             let quals: Vec<BaseQuality> =
                 reads.iter().map(|r| BaseQuality::from_byte(r.qual)).collect();
             let fragment = FragmentId::new(i as u64 + 1);
-            HaplotypeRead::new(&bases, &quals, 0, reads[0].strand, fragment, reads[0].mapq).ok()
+            let read = HaplotypeRead::new(&bases, &quals, 0, reads[0].strand).ok()?;
+            Some(HaplotypeFragment::single(read, fragment, reads[0].mapq))
         })
         .collect()
 }
@@ -133,7 +137,7 @@ pub(crate) fn read_lines(pileups: &[Pileup]) -> Vec<crate::call::pair_hmm::Haplo
 /// fixture's called alts carry the engine's genotype.
 pub(crate) fn score_snv_lines(
     columns: &mut [PileupMetrics],
-    reads: &[crate::call::pair_hmm::HaplotypeRead],
+    reads: &[crate::call::pair_hmm::HaplotypeFragment],
     segment: &Segment,
 ) {
     use crate::call::{

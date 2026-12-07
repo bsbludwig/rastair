@@ -5,9 +5,11 @@
 //! indel and SNV columns are aligned by a TAPS-aware pair-HMM against the
 //! reference window and against the window with every compatible subset of
 //! the cluster's [`Event`]s applied. `PileupMetrics` keeps no reads, so what
-//! is stored is one row of log10 likelihoods per read, with the [`Verdict`]
-//! they add up to: the diploid pair of haplotypes and each event's [`Margin`]
-//! of presence. The scoring is compair's; the stored scores are plain data.
+//! is stored is one row of log10 likelihoods per fragment (both mates of a
+//! pair, one molecule, summed under each haplotype: `scoring`), with the
+//! [`Verdict`] they add up to: the diploid pair of haplotypes and each
+//! event's [`Margin`] of presence. The scoring is compair's; the stored
+//! scores are plain data.
 //!
 //! **Haplotypes are subsets of events.** [`HapIdx`] is a bitmask over
 //! [`EventIdx`]; [`Cluster::new`] keeps the subsets one chromosome can carry
@@ -39,7 +41,9 @@
 //! pure pairs, low when it is not the best pair; the phasing gate reads it.
 //! No record writes it: a record's `GQ` is over its own alleles.
 //!
-//! **A read's likelihood under a pair** ([`ReadScores`]):
+//! **A fragment's likelihood under a pair** ([`ReadScores`], one per
+//! fragment; "read" below is a fragment, drawn whole from one haplotype of
+//! the pair, so a fragment whose mates each cover one event links them):
 //!
 //! - Each read is mixed with its mismapping chance `10^(-MAPQ/10)`, explained
 //!   by its best haplotype (`Mismap`), so a stray low-MAPQ read costs any pair
@@ -106,7 +110,7 @@ use std::num::NonZeroU8;
 mod scoring;
 #[cfg(test)]
 pub use scoring::score;
-pub use scoring::{HaplotypeRead, HaplotypeScratch, Prepared, prepare};
+pub use scoring::{HaplotypeFragment, HaplotypeRead, HaplotypeScratch, MAX_MATES, Prepared, prepare};
 
 /// Events, indels and substitutions, a cluster scores at most: every subset of them is a
 /// haplotype, so this bounds the alignments per read at `2^MAX_EVENTS`.
@@ -369,11 +373,13 @@ impl HapPair {
     }
 }
 
-/// One read's likelihood under each of a cluster's haplotypes.
+/// One fragment's likelihood under each of a cluster's haplotypes: its
+/// mates' summed, since one molecule produced them.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ReadScores {
     /// `None` for a read without a qname.
     pub fragment: Option<FragmentId>,
+    /// The lower of the mates'.
     pub mapq: MappingQuality,
     /// `log10 P(read | haplotype)` by [`HapIdx::index`]; `-inf` for a subset
     /// that is not a haplotype, or that the read's band misses. At a
@@ -551,7 +557,7 @@ impl HaplotypeScores {
         Some(Self { cluster, reads, verdict })
     }
 
-    /// Only reads that at least one haplotype can explain.
+    /// Only fragments that at least one haplotype can explain.
     #[must_use]
     pub fn reads(&self) -> &[ReadScores] {
         &self.reads
