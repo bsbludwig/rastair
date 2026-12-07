@@ -11,7 +11,8 @@
 //!
 //! The kernel aligns reads; what is scored is a [`HaplotypeFragment`], the
 //! mates one molecule produced (mates that register arrive joined into one
-//! read, [`Mates::Joined`], see `from_seqair::cluster`). Each mate is its own
+//! read, [`Mates::Joined`], cut into two rows where it is longer than either
+//! mate, see `from_seqair::cluster`). Each mate is its own
 //! kernel row with its own band, and `rows` sums the mates' log likelihoods
 //! per haplotype, which is the fragment's likelihood under that haplotype:
 //! both mates came from the same one. A pair's likelihood then draws the

@@ -23,34 +23,37 @@
 //!   | `Apart` | two reads of one fragment |
 //!   | any other | the mate reaching further, or two reads if they share no base |
 //!
-//!   A joined read ([`Joined`]) is the forward mate's scored bases and then
-//!   the reverse mate's past them, so the molecule is scored once and a tract
-//!   that a mate's end falls in is counted whole, which two reads with free
-//!   ends cannot do. A base both mates read takes [`joined_base`]'s quality:
-//!   agreeing mates add their evidence up to the agreed-error bound, Q38,
-//!   disagreeing ones keep the odds between them. Registration takes the
+//!   A joined read ([`Joined`]) is the forward mate's scored bases and then the
+//!   reverse mate's past them, so the molecule is scored once and a tract that
+//!   a mate's end falls in is counted whole, which two reads with free ends
+//!   cannot do. A joined read longer than either mate goes to the kernel as two
+//!   rows ([`PlacedRead::haplotype_rows`]), cut at the overlap's edge further
+//!   from the cluster's events: on the GPU a launch takes as long as its
+//!   longest row, and on chr12 at 26x uncut joined rows took 55 % more GPU time
+//!   for 6 % more cells. A base both mates read takes [`joined_base`]'s
+//!   quality: agreeing mates add their evidence up to the agreed-error bound,
+//!   Q38, disagreeing ones keep the odds between them. Registration takes the
 //!   offset whose bases score best, at least 12 (agreements less three per
-//!   disagreement), when no other offset stands beside it: a rival scoring
-//!   8 or more, an offset the alignments imply, or a tandem copy of up to 64
-//!   bases at the overlap, each dismissed only when the reads hold at least
-//!   12 more evidence for the best over the positions both pair. Inside a
-//!   repeat whose flanks the overlap does not reach a copy more or fewer
-//!   fits as well, and a join would invent the tract's length. A best offset
-//!   under which a mate's aligned bases read at least 12 past the other's
-//!   5' end makes the pair `Outward`. Adapter is what lies past the other
-//!   mate's 5' end (`Registration::template`); a reverse mate whose 5' end a
-//!   pipeline trimmed before alignment makes the forward mate's genomic
-//!   bases past it look like adapter, and they are left out. The kernel places the joined
-//!   read from the forward mate's first scored base; the CpG profile reads
-//!   each of its bases where a mate's alignment puts it
-//!   ([`pair_hmm::Placement`]), none where the two mates' alignments put
-//!   different bases, so an indel either mate's CIGAR spells moves no base.
-//!   A base a mate aligned without the molecule's indel is misplaced as that
-//!   alignment misplaces it. A pair whose scored bases leave a gap on the
-//!   segment (each mate's clips run off it) is its further mate.
-//!   `--keep-overlapping-reads` scores both mates whole instead, as the
-//!   columns then count them. Mates guessed onto different strands cannot
-//!   share one haplotype's score; the mate reaching further stands for such a
+//!   disagreement), when no other offset stands beside it: a rival scoring 8 or
+//!   more, an offset the alignments imply, or a tandem copy of up to 64 bases
+//!   at the overlap, each dismissed only when the reads hold at least 12 more
+//!   evidence for the best over the positions both pair. Inside a repeat whose
+//!   flanks the overlap does not reach a copy more or fewer fits as well, and a
+//!   join would invent the tract's length. A best offset under which a mate's
+//!   aligned bases read at least 12 past the other's 5' end makes the pair
+//!   `Outward`. Adapter is what lies past the other mate's 5' end
+//!   (`Registration::template`); a reverse mate whose 5' end a pipeline trimmed
+//!   before alignment makes the forward mate's genomic bases past it look like
+//!   adapter, and they are left out. The kernel places the joined read from the
+//!   forward mate's first scored base; the CpG profile reads each of its bases
+//!   where a mate's alignment puts it ([`pair_hmm::Placement`]), none where the
+//!   two mates' alignments put different bases, so an indel either mate's CIGAR
+//!   spells moves no base. A base a mate aligned without the molecule's indel
+//!   is misplaced as that alignment misplaces it. A pair whose scored bases
+//!   leave a gap on the segment (each mate's clips run off it) is its further
+//!   mate. `--keep-overlapping-reads` scores both mates whole instead, as the
+//!   columns then count them. Mates guessed onto different strands cannot share
+//!   one haplotype's score; the mate reaching further stands for such a
 //!   fragment.
 //! - Reads: MAPQ at least the column minimum, a known strand, soft clips
 //!   included where the segment's reference reaches them, from the store
@@ -65,7 +68,7 @@
 //!   Lines come from every worker: take the largest value of each field.
 
 use super::{ClusterPass, ColumnScratch, gpu};
-use crate::call::pileup::indels::Scored;
+use crate::call::pileup::indels::{IndelAllele, Scored};
 use crate::{
     call::{
         pair_hmm::{
@@ -86,7 +89,8 @@ use seqair::bam::{
 };
 use seqair_types::{Base, BaseQuality, IupacBase, MappingQuality, Offset, Pos0, SmallVec, Strand};
 use std::{
-    ops::Range,
+    cmp::Ordering,
+    ops::{Range, RangeInclusive},
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering::Relaxed},
@@ -274,8 +278,17 @@ fn prepare_cluster(
             if masked { Base::Unknown } else { Base::from(b) }
         })
         .collect();
-    let fragments: Vec<_> =
-        fragments.iter().filter_map(|fragment| fragment.haplotype_fragment(window_start)).collect();
+    let in_window = |pos: Pos0| i32::try_from((pos - window_start).get()).ok();
+    let reach = |event: &Event| {
+        let len = event.allele.as_indel().map_or(0, IndelAllele::len);
+        event.anchor.checked_add_offset(Offset::new(i64::try_from(len).ok()?))
+    };
+    let focus = in_window(events.iter().map(|event| event.anchor).min()?)?
+        ..=in_window(events.iter().filter_map(reach).max()?)?;
+    let fragments: Vec<_> = fragments
+        .iter()
+        .filter_map(|fragment| fragment.haplotype_fragment(window_start, &focus))
+        .collect();
     pair_hmm::prepare(
         &window,
         window_start,
@@ -434,25 +447,96 @@ impl<'store> PlacedRead<'store> {
         Some((bases, quals))
     }
 
+    /// The kernel rows of this read: one, or two for a joined read longer
+    /// than either mate, so that no row is longer than a read; on the GPU a
+    /// launch takes as long as its longest row. The cut is where one mate's
+    /// bases end or the other's start, whichever lies further from `focus`,
+    /// the window span of the cluster's events: the overlap, scored at the
+    /// joined qualities, goes to the row beside the events, and a tract there
+    /// stays in one row where a mate holds it whole. Edges as far from the
+    /// events leave the read whole, so that a strand's mirror is cut as the
+    /// strand is.
+    pub(super) fn haplotype_rows(
+        &self,
+        window_start: Pos0,
+        focus: &RangeInclusive<i32>,
+    ) -> SmallVec<HaplotypeRead, MAX_MATES> {
+        self.rows(window_start, Some(focus)).unwrap_or_default()
+    }
+
+    /// This read as one kernel row, joined mates uncut.
+    #[cfg(test)]
     pub(super) fn haplotype_read(&self, window_start: Pos0) -> Option<HaplotypeRead> {
+        self.rows(window_start, None)?.into_iter().next()
+    }
+
+    /// [`Self::haplotype_rows`], a joined read cut only with a `focus`.
+    fn rows(
+        &self,
+        window_start: Pos0,
+        focus: Option<&RangeInclusive<i32>>,
+    ) -> Option<SmallVec<HaplotypeRead, MAX_MATES>> {
         let (bases, quals) = self.bases_and_quals()?;
         let in_window = |pos: Pos0| i32::try_from((pos - window_start).get()).ok();
-        let read = HaplotypeRead::new(
-            &bases,
-            &quals,
-            in_window(self.start).filter(|&offset| offset >= 0)?,
-            self.strand,
-        )
-        .inspect_err(|error| warn!(%error, pos = %self.start, "Read not scored by the pair-HMM"))
-        .ok()?;
-        let Some(joined) = &self.joined else { return Some(read) };
+        let offset = in_window(self.start).filter(|&offset| offset >= 0)?;
+        let row = |range: Range<usize>, offset: i32| {
+            HaplotypeRead::new(bases.get(range.clone())?, quals.get(range)?, offset, self.strand)
+                .inspect_err(
+                    |error| warn!(%error, pos = %self.start, "Read not scored by the pair-HMM"),
+                )
+                .ok()
+        };
+        let Some(joined) = &self.joined else {
+            return Some(row(0..bases.len(), offset).into_iter().collect());
+        };
         let placements = self.placements(joined, window_start)?;
         let indels = if self.rec.indel_bases > 0 || joined.rec.indel_bases > 0 {
             MateIndels::Indel
         } else {
             MateIndels::Gapless
         };
-        Some(read.joined(placements, indels))
+        let part = |range: Range<usize>, offset: i32| {
+            let placements = placements
+                .iter()
+                .filter(|p| range.contains(&p.index))
+                .map(|p| Placement { window: p.window, index: p.index - range.start })
+                .collect();
+            Some(row(range, offset)?.joined(placements, indels))
+        };
+        let len = bases.len();
+        let Some(focus) = focus.filter(|_| len > self.bases.len().max(joined.bases.len())) else {
+            return Some(part(0..len, offset).into_iter().collect());
+        };
+        // Where the base at joined index `cut` sits: as the first base a mate
+        // places at or past it, less the bases between.
+        let starts_at = |cut: usize| {
+            let placed = placements.iter().filter(|p| p.index >= cut).min_by_key(|p| p.index);
+            placed.map_or(offset.checked_add(i32::try_from(cut).ok()?), |p| {
+                p.window.checked_sub(i32::try_from(p.index - cut).ok()?)
+            })
+        };
+        // Twice the distance from the cut, between window indices `at - 1`
+        // and `at`, to the focus: the same for a cut and its strand mirror.
+        let distance =
+            |at: i32| (2 * focus.start() - 2 * at + 1).max(2 * at - 1 - 2 * focus.end()).max(0);
+        let forward_end = self.bases.len();
+        let reverse_start =
+            usize::try_from(i64::try_from(joined.bases.start).ok()?.checked_add(joined.offset)?)
+                .ok()?
+                .checked_sub(self.bases.start)?;
+        let cuts = [forward_end, reverse_start]
+            .map(|cut| (0 < cut && cut < len).then(|| Some((cut, starts_at(cut)?))).flatten());
+        let (cut, at) = match cuts {
+            [Some(a), Some(b)] => match distance(a.1).cmp(&distance(b.1)) {
+                Ordering::Greater => a,
+                Ordering::Less => b,
+                // Neither edge is the one beside the events.
+                Ordering::Equal => return Some(part(0..len, offset).into_iter().collect()),
+            },
+            [Some(cut), None] | [None, Some(cut)] => cut,
+            [None, None] => return Some(part(0..len, offset).into_iter().collect()),
+        };
+        Some([part(0..cut, offset), part(cut..len, at)].into_iter().flatten().collect())
     }
 
     /// Where each mate's alignment puts the joined read's bases it reads, as
@@ -632,9 +716,13 @@ impl<'store> PlacedFragment<'store> {
     /// The fragment as the kernel scores it: its mates placed on the window,
     /// named by the qname hash, at the lower of its mates' MAPQ. `None` when
     /// no mate can be placed.
-    fn haplotype_fragment(&self, window_start: Pos0) -> Option<HaplotypeFragment> {
+    fn haplotype_fragment(
+        &self,
+        window_start: Pos0,
+        focus: &RangeInclusive<i32>,
+    ) -> Option<HaplotypeFragment> {
         let mates: SmallVec<HaplotypeRead, MAX_MATES> =
-            self.reads.iter().filter_map(|read| read.haplotype_read(window_start)).collect();
+            self.reads.iter().flat_map(|read| read.haplotype_rows(window_start, focus)).collect();
         if mates.is_empty() {
             return None;
         }

@@ -1662,6 +1662,60 @@ fn a_registered_pair_is_one_read_of_its_molecule(tc: hegel::TestCase) {
     assert_eq!(placed, [vec![(u64::from(first), u64::from(last), bases, b"pair".to_vec())]]);
 }
 
+/// A registered pair longer than either mate goes to the kernel as two rows
+/// of the joined read, cut where the forward mate's bases end or the reverse
+/// mate's start, whichever lies further from the events; one row where both
+/// lie as far, or a mate reads the whole molecule.
+#[hegel::test(test_cases = crate::pinned::cases(1000))]
+fn a_joined_read_longer_than_its_mates_is_cut_into_two_rows(tc: hegel::TestCase) {
+    use hegel::generators as gs;
+    let pair = tc.draw(overlapping_pair());
+    tc.assume(matches!(registration_on(UNIQUE, &pair.reads), MateRegistration::Registered(_)));
+    let first =
+        tc.draw(gs::integers::<i32>().min_value(0).max_value(i32::try_from(UNIQUE.len()).unwrap()));
+    let focus = first..=first + tc.draw(gs::integers::<i32>().min_value(0).max_value(20));
+    let placed = placed_with(UNIQUE, &pair.reads, pair.span(), Overlaps::Join, |r| {
+        r.haplotype_rows(pos0(HAPLOTYPE_START), &focus)
+    });
+    let (bases, quals) = pair.joined();
+    let offset = i32::try_from(pair.from).unwrap();
+    let at = |cut: usize| offset + i32::try_from(cut).unwrap();
+    let row = |range: Range<usize>| {
+        let placements = range
+            .clone()
+            .map(|index| pair_hmm::Placement { window: at(index), index: index - range.start })
+            .collect();
+        HaplotypeRead::new(
+            &bases[range.clone()],
+            &quals[range.clone()],
+            at(range.start),
+            pair.strand,
+        )
+        .expect("a read")
+        .joined(placements, pair_hmm::MateIndels::Gapless)
+    };
+    let (forward_end, reverse_start) = (pair.forward.len(), pair.len - pair.reverse.len());
+    let expected: Vec<HaplotypeRead> = if forward_end == pair.len || reverse_start == 0 {
+        vec![row(0..pair.len)]
+    } else {
+        // The cut lies between window indices `at(cut) - 1` and `at(cut)`.
+        let distance = |cut: usize| {
+            let edge = f64::from(at(cut)) - 0.5;
+            (f64::from(*focus.start()) - edge).max(edge - f64::from(*focus.end())).max(0.0)
+        };
+        let (forward, reverse) = (distance(forward_end), distance(reverse_start));
+        if forward == reverse {
+            vec![row(0..pair.len)]
+        } else {
+            let cut = if forward > reverse { forward_end } else { reverse_start };
+            vec![row(0..cut), row(cut..pair.len)]
+        }
+    };
+    assert_eq!(placed.len(), 1, "one fragment");
+    assert_eq!(placed[0].len(), 1, "one joined read");
+    assert_eq!(&placed[0][0][..], expected.as_slice());
+}
+
 /// The qualities of a registered pair's joined read: each mate's own where
 /// it alone reads a base, [`joined_base`]'s where both do.
 #[hegel::test(test_cases = crate::pinned::cases(1000))]
@@ -2412,12 +2466,13 @@ impl IndelPair {
     }
 }
 
-/// A joined read is dropped and counted once in `unexplained_joined_rows`,
-/// under whether either mate's CIGAR has an indel, exactly when it is more
-/// than half a band longer than its window ([`IndelPair::joined_excess`]);
-/// otherwise it is scored and not counted. Pairs cut from a molecule with an
-/// indel of up to 40 bases, scored against an SNV at the forward mate's
-/// first base.
+/// Each kernel row of a joined read that no haplotype explains is dropped
+/// and counted once in `unexplained_joined_rows`, under whether either
+/// mate's CIGAR has an indel; the fragment is scored while a row is left. A
+/// joined read the kernel gets as one row is dropped exactly when it is more
+/// than half a band longer than its window ([`IndelPair::joined_excess`]).
+/// Pairs cut from a molecule with an indel of up to 40 bases, scored against
+/// an SNV at the forward mate's first base.
 #[hegel::test(test_cases = crate::pinned::cases(1000))]
 fn an_unexplained_joined_read_is_counted_and_dropped(tc: hegel::TestCase) {
     let pair = tc.draw(indel_pair(40));
@@ -2443,13 +2498,21 @@ fn an_unexplained_joined_read_is_counted_and_dropped(tc: hegel::TestCase) {
     let before = counted();
     let scores = scores_on(&pair.reference, &pair.reads, events, pair.over);
     let after = counted();
-    let rows = scores.map_or(0, |scores| scores.reads().len());
-    let mut expected = [0, 0];
-    if dropped {
-        expected[usize::from(indels == pair_hmm::MateIndels::Indel)] = 1;
+    let scored = scores.map_or(0, |scores| scores.reads().len());
+    let built: usize = placed_with(&pair.reference, &pair.reads, pair.over, Overlaps::Join, |r| {
+        r.haplotype_rows(pos0(HAPLOTYPE_START), &(0..=0)).len()
+    })
+    .into_iter()
+    .flatten()
+    .sum();
+    let slot = usize::from(indels == pair_hmm::MateIndels::Indel);
+    let counted = [after[0] - before[0], after[1] - before[1]];
+    assert_eq!(counted[1 - slot], 0, "counted under the other class");
+    let dropped_rows = usize::try_from(counted[slot]).unwrap();
+    assert_eq!(scored, usize::from(dropped_rows < built), "{dropped_rows} of {built} rows dropped");
+    if built == 1 {
+        assert_eq!(dropped_rows, usize::from(dropped), "excess {}", pair.joined_excess());
     }
-    assert_eq!(rows, usize::from(!dropped), "excess {}", pair.joined_excess());
-    assert_eq!([after[0] - before[0], after[1] - before[1]], expected);
 }
 
 /// Why a mate of a pair is not scored with it.
