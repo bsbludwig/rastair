@@ -555,6 +555,8 @@ pub(crate) struct ColumnScratch {
     /// `None` until the first cluster, and after it when the pair-HMM is
     /// scored on the CPU.
     pub(super) gpu: Option<super::gpu::Batch>,
+    /// The cluster pairs' outcomes since the last flush.
+    pub(super) pairs: super::cluster::PairCounts,
 }
 
 impl ColumnScratch {

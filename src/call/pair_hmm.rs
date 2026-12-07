@@ -108,11 +108,12 @@ use seqair_types::{Base, MappingQuality, Phred, Pos0, SmallVec};
 use std::num::NonZeroU8;
 
 mod scoring;
-#[cfg(test)]
-pub use scoring::score;
 pub use scoring::{
-    HaplotypeFragment, HaplotypeRead, HaplotypeScratch, MAX_MATES, Prepared, prepare,
+    HaplotypeFragment, HaplotypeRead, HaplotypeScratch, MAX_MATES, MateIndels, Placement, Prepared,
+    prepare, take_unexplained_joined_rows,
 };
+#[cfg(test)]
+pub use scoring::{score, unexplained_joined_rows};
 
 /// Events, indels and substitutions, a cluster scores at most: every subset of them is a
 /// haplotype, so this bounds the alignments per read at `2^MAX_EVENTS`.

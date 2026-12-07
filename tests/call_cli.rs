@@ -1707,6 +1707,97 @@ fn the_pair_hmm_calls_two_events_of_one_cluster() -> Result<()> {
     Ok(())
 }
 
+/// Every indel record of `vcf`: position, REF, ALT, FILTER and GT.
+fn indel_records(vcf: &str) -> Vec<(usize, &str, &str, &str, &str)> {
+    vcf.lines()
+        .filter(|line| !line.starts_with('#'))
+        .filter_map(|line| {
+            let columns: Vec<&str> = line.split('\t').collect();
+            let (reference, alt) = (*columns.get(3)?, *columns.get(4)?);
+            (reference.len() > 1 || alt.len() > 1).then_some((
+                columns.get(1)?.parse::<usize>().ok()?,
+                reference,
+                alt,
+                *columns.get(6)?,
+                format_field(line, "GT")?,
+            ))
+        })
+        .collect()
+}
+
+/// The two clusters of `the_pair_hmm_calls_two_events_of_one_cluster` read
+/// by pairs whose mates overlap by 60 bases, each event inside the overlap:
+/// overlapping mates change no call and invent no indel. A guard, not a test
+/// of joining: the mate reaching further alone gives the same calls; the
+/// join itself is tested in `from_seqair::tests::cluster`.
+#[test]
+fn overlapping_mates_leave_the_calls_of_one_cluster_alone() -> Result<()> {
+    use utils::scenario::{Hap, Scenario};
+    const FIRST: usize = 150;
+    const SECOND: usize = FIRST + 13;
+    const DELETION: usize = 400;
+    const INSERTION: usize = DELETION + 10;
+    let mut scenario = Scenario::new(1000)
+        .reference_at(FIRST, b"CTAG")
+        .reference_at(SECOND, b"AGTC")
+        .reference_at(DELETION, b"AGTC")
+        .reference_at(INSERTION, b"AT");
+    for hap in [Hap::One, Hap::Two] {
+        scenario = scenario.deletion(FIRST, 2, hap).deletion(SECOND, 2, hap);
+    }
+    let mut scenario =
+        scenario.deletion(DELETION, 2, Hap::One).insertion(INSERTION, b"GG", Hap::Two);
+    for left in [90, 100, 110] {
+        scenario = scenario.balanced(left, left + 40, 2);
+    }
+    for left in [345, 355, 365] {
+        scenario = scenario.balanced(left, left + 40, 2);
+    }
+
+    let vcf = call_scenario(&scenario, &[])?;
+    assert_eq!(
+        indel_records(&vcf),
+        [
+            (FIRST + 1, "CTA", "C", "PASS", "1/1"),
+            (SECOND + 1, "AGT", "A", "PASS", "1/1"),
+            (DELETION + 1, "AGT", "A", "PASS", "0|1"),
+            (INSERTION + 1, "A", "AGG", "PASS", "1|0"),
+        ],
+        "{vcf}"
+    );
+    Ok(())
+}
+
+/// A het two-base insertion in a twelve-base `A` run, read by pairs whose
+/// mates overlap: some overlap across the whole run, some from unique
+/// sequence before it into the run, where read 1 ends. The insertion is
+/// called het and no deletion is spelled, which a join that took the
+/// run's length from a shift would do. A guard against invented indels,
+/// not a test of joining: the mate reaching further alone, read 2 reading
+/// the run whole, gives the same call.
+#[test]
+fn overlapping_mates_in_a_run_invent_no_deletion() -> Result<()> {
+    use utils::scenario::{Hap, Scenario};
+    const RUN: usize = 300;
+    let mut scenario = Scenario::new(700)
+        .reference_at(RUN - 1, b"C")
+        .reference_at(RUN, &[b'A'; 12])
+        .reference_at(RUN + 12, b"G")
+        .insertion(RUN - 1, b"AA", Hap::One);
+    // Spanning: the overlap runs from before the tract to after it.
+    for left in [220, 230, 240] {
+        scenario = scenario.balanced(left, left + 50, 2);
+    }
+    // Read 1 ends in the run.
+    for (left, right) in [(205, 290), (208, 292)] {
+        scenario = scenario.balanced(left, right, 2);
+    }
+
+    let vcf = call_scenario(&scenario, &[])?;
+    assert_eq!(indel_records(&vcf), [(RUN, "C", "CAA", "PASS", "0/1")], "{vcf}");
+    Ok(())
+}
+
 /// SNV events never change an indel call: the scenario of
 /// `the_pair_hmm_calls_two_events_of_one_cluster` with het SNVs inside both
 /// clusters gives byte-identical indel records with `--snv-engine` on and
