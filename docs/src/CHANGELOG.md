@@ -6,6 +6,7 @@ This is the changelog for Rastair 2.
 
 Calling:
 
+- Where two overlapping mates show different bases at a position, the base of higher quality is counted; read 1's only when the qualities are equal. Read 1's base was counted whatever its quality.
 - Pileups are read by [seqair](https://github.com/Softleif/seqair) instead of htslib.
   Along with some other changes, this should be another great performance improvement for Rastair.
 - `call` calls indels in every run, with a TAPS-aware pair-HMM instead of the ML model; `--experimental-indels` is gone, and the bundled model no longer contains indel models.

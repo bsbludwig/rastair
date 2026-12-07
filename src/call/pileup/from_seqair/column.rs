@@ -53,7 +53,7 @@ use seqair_types::{Base, Offset, Pos0, QPos, SmallVec, Strand, SumOfSquares};
 
 /// The distance from a column to its neighbour.
 const ONE_BASE: Offset = Offset::new(1);
-use std::rc::Rc;
+use std::{cmp::Ordering, rc::Rc};
 use tracing::{instrument, warn};
 
 /// One column's reads, accumulated but not yet reduced to a [`PileupMetrics`].
@@ -184,6 +184,7 @@ impl ColumnDraft {
                     column,
                     &view,
                     base,
+                    baseq,
                     params,
                     reference_base,
                     &draft.context,
@@ -469,14 +470,20 @@ enum Overlap {
 /// Called once per read inside an overlap, in column order. The left mate
 /// (lower record index) is always seen first, so it is the one that decides:
 /// it looks its mate up in the column, applies the overlap rule — drop the
-/// second-in-template read, or the later one when both show the same base —
+/// later one when both show the same base, else the base of lower quality,
+/// the second-in-template read's when the qualities are equal —
 /// and, when it wins, records the mate for the `mate_drops` check the right
 /// mate then hits. Deciding at the left mate keeps every kept read
 /// accumulating in column order.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the read, its base and quality, and the column around it"
+)]
 fn drops_overlapping_mate(
     column: &PileupColumn<'_, RastairReadExtras>,
     view: &AlignmentView<'_, '_, RastairReadExtras>,
     base: Base,
+    baseq: u8,
     params: &PileupMappingParams,
     reference_base: Base,
     context: &SequenceContext,
@@ -502,14 +509,19 @@ fn drops_overlapping_mate(
     let Some(mate) = scratch.mates.resolve(column, slot, params, reference_base, context) else {
         return Overlap::Keep;
     };
-    let Some(Observed { base: mate_base, .. }) = mate.observed else {
+    let Some(Observed { base: mate_base, baseq: mate_baseq, .. }) = mate.observed else {
         return Overlap::Keep;
     };
 
-    // A pair counts once: by read 1's base when the bases disagree, by the
-    // earlier read when they agree.
-    let disagree = base != mate_base;
-    if disagree && !mate.second_in_template {
+    // A pair counts once: by the earlier read when the bases agree; when
+    // they disagree by the base of higher quality, which is the likelier
+    // one, and by read 1's when the qualities are equal.
+    let mate_wins = match mate_baseq.cmp(&baseq) {
+        Ordering::Greater => true,
+        Ordering::Less => false,
+        Ordering::Equal => !mate.second_in_template,
+    };
+    if base != mate_base && mate_wins {
         return Overlap::Drop;
     }
     if let Err(slot) = scratch.mate_drops.binary_search(&mate_idx) {

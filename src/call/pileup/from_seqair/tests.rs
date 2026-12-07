@@ -33,7 +33,7 @@ use seqair::reader::{ResolveTid, Tid};
 use seqair_types::{BamFlags, Pos0};
 use seqair_types::{Base, SmallVec, Strand};
 use std::num::NonZeroU32;
-use std::{ops::Range, rc::Rc};
+use std::{cmp::Ordering, ops::Range, rc::Rc};
 
 mod cluster;
 mod column;
@@ -202,9 +202,10 @@ fn store_of(reads: &[TestRead], params: &PileupMappingParams) -> RecordStore<Ras
 }
 
 /// The overlapping-pair rule by read name: group the column's surviving
-/// alignments by qname and, on the second one, drop whichever
-/// `resolve_pair` chose. An independent oracle — it reaches the answer by
-/// matching names, which is exactly what the mate links do not do.
+/// alignments by qname and, on the second one, keep one of two agreeing
+/// mates, else the base of higher quality, read 1's on a tie. An
+/// independent oracle: it pairs reads by matching names, which the mate
+/// links do not do.
 fn kept_by_name_collector(
     column: &PileupColumn<'_, RastairReadExtras>,
     params: &PileupMappingParams,
@@ -240,7 +241,13 @@ fn kept_by_name_collector(
             Some(&(_, other)) => {
                 let this_base = view.base();
                 let other_base = alignments[other].base();
-                if this_base == other_base || view.flags.is_second_in_template() {
+                let quality = |view: &AlignmentView<'_, '_, RastairReadExtras>| view.qual()?.get();
+                let this_loses = match quality(view).cmp(&quality(&alignments[other])) {
+                    Ordering::Less => true,
+                    Ordering::Greater => false,
+                    Ordering::Equal => view.flags.is_second_in_template(),
+                };
+                if this_base == other_base || this_loses {
                     removed.push(idx);
                 } else {
                     removed.push(other);
