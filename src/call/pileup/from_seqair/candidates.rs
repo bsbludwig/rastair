@@ -11,7 +11,8 @@
 //!   third could not share a pair with the other two and would take a
 //!   neighbour's slot without ever being called. That ranking is record
 //!   order: `Cluster::events`, `EventIdx`, the calls and the `ALT` column keep
-//!   it. An allele not ranked in is never called.
+//!   it. An allele not ranked in is never called. An SNV cluster holds
+//!   `SNV_CLUSTER_EVENTS` (three): the engine forests were trained on those.
 //! - [`cascade_events`] admits an SNV alt to the SNV engine (see
 //!   `call::process::pileups`): of the alts the first-stage forest scores at
 //!   [`CASCADE_MIN_SCORE`] or more, the two it scores highest. An SNV within
@@ -29,7 +30,7 @@
 
 use crate::call::pileup::indels::{IndelAllele, IndelAlleleCounts};
 use crate::{
-    call::pair_hmm::{Allele, Cluster, Event, MAX_EVENTS},
+    call::pair_hmm::{Allele, Cluster, Event, MAX_EVENTS, SNV_CLUSTER_EVENTS},
     metrics::{Alt, PileupMetrics},
 };
 use seqair_types::{Pos0, SmallVec};
@@ -102,7 +103,7 @@ pub(crate) fn snv_clusters(
     let near = |a: usize, b: usize| distance(a, b).is_some_and(|d| d <= CLUSTER_GAP);
     let fits = |events: &mut SmallVec<Event, MAX_EVENTS>, snv: &SmallVec<Event, 2>| {
         snv.iter().all(|event| {
-            let admitted = Cluster::admits(events, event);
+            let admitted = Cluster::admits_within(events, event, SNV_CLUSTER_EVENTS);
             events.push(event.clone());
             admitted
         })

@@ -1154,7 +1154,7 @@ mod tests {
     #[test]
     fn an_indel_written_homozygous_is_not_a_site() {
         use crate::call::{
-            pair_hmm::{Cluster, Event, HaplotypeScores},
+            pair_hmm::{Cluster, Event, HaplotypeScores, row4},
             pileup::indels::{IndelAllele, IndelCounts, IndelData, Scored},
             variant_calling::indel_calling::IndelRecords,
         };
@@ -1171,14 +1171,14 @@ mod tests {
             ReadScores::new(
                 FragmentId::new(f),
                 MappingQuality::from_byte(60),
-                [-9.0, -4.5, -4.5, 0.0, NO, NO, NO, NO],
+                row4([-9.0, -4.5, -4.5, 0.0]),
             )
         };
         let other = |f| {
             ReadScores::new(
                 FragmentId::new(f),
                 MappingQuality::from_byte(60),
-                [0.0, -0.5, -4.5, -4.5, NO, NO, NO, NO],
+                row4([0.0, -0.5, -4.5, -4.5]),
             )
         };
         let reads: Vec<_> = (1..=40).map(carrier).chain((41..=64).map(other)).collect();

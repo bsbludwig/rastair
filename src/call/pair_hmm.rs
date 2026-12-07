@@ -63,6 +63,10 @@
 //!   `Partner::at` judges the partner from the non-carriers' consensus, else
 //!   the reference.
 //!
+//! **Diagnosing a verdict** at a locus: `RASTAIR_LOG=rastair::pair_hmm::verdict=debug`
+//! prints each cluster's events, called pair, margins and best accounts,
+//! then every fragment's MAPQ and `log10_alone` row by haplotype index.
+//!
 //! **`AD` and `DP`** are per record ([`HaplotypeScores::reads_over`]): a read
 //! counts for the allele whose likeliest haplotype beats every other allele's
 //! by `INFORMATIVE_LOG10` (GATK's informative-read threshold), the cluster's
@@ -113,10 +117,15 @@ pub use scoring::score;
 pub use scoring::{HaplotypeFragment, HaplotypeRead, HaplotypeScratch, MAX_MATES, Prepared, prepare};
 
 /// Events, indels and substitutions, a cluster scores at most: every subset of them is a
-/// haplotype, so this bounds the alignments per read at `2^MAX_EVENTS`.
-pub const MAX_EVENTS: usize = 3;
+/// haplotype, so this bounds the alignments per read at `2^MAX_EVENTS`. Four, not
+/// three: in a tract the aligner's stutter spellings and the TAPS twins of one
+/// event fill three slots, and a real fourth allele was never scored.
+pub const MAX_EVENTS: usize = 4;
 /// One haplotype per subset of the events.
 pub const MAX_HAPLOTYPES: usize = 1 << MAX_EVENTS;
+/// Events an SNV cluster holds at most: the engine forests were trained on
+/// clusters of three, so the fourth slot is the indel clusters' alone.
+pub const SNV_CLUSTER_EVENTS: usize = 3;
 /// Events one anchor contributes at most: two that exclude each other (two
 /// substitutions, or two indels) fill a pair there, and a third of their kind
 /// could never be called. The limit counts every event, so a substitution
@@ -132,6 +141,18 @@ pub(crate) const fn row(three: [f32; 3]) -> [f32; MAX_HAPLOTYPES] {
     log10[0] = three[0];
     log10[1] = three[1];
     log10[2] = three[2];
+    log10
+}
+
+/// A four-wide score row (two events, four haplotypes) widened to
+/// [`MAX_HAPLOTYPES`].
+#[cfg(test)]
+pub(crate) const fn row4(four: [f32; 4]) -> [f32; MAX_HAPLOTYPES] {
+    let mut log10 = [f32::NEG_INFINITY; MAX_HAPLOTYPES];
+    log10[0] = four[0];
+    log10[1] = four[1];
+    log10[2] = four[2];
+    log10[3] = four[3];
     log10
 }
 
@@ -238,7 +259,13 @@ impl Cluster {
     /// Whether `candidate` can join a cluster of `events`.
     #[must_use]
     pub fn admits(events: &[Event], candidate: &Event) -> bool {
-        events.len() < MAX_EVENTS
+        Self::admits_within(events, candidate, MAX_EVENTS)
+    }
+
+    /// [`Self::admits`] with `limit` events in all instead of [`MAX_EVENTS`].
+    #[must_use]
+    pub fn admits_within(events: &[Event], candidate: &Event, limit: usize) -> bool {
+        events.len() < limit.min(MAX_EVENTS)
             && events.iter().filter(|event| event.anchor == candidate.anchor).count()
                 < MAX_PER_ANCHOR
     }
@@ -804,6 +831,33 @@ impl Verdict {
         let margins: SmallVec<Margin, MAX_EVENTS> = event_indices()
             .map(|event| Margin(best_where(true, event) - best_where(false, event)))
             .collect();
+        // Per-read scores of one cluster, for diagnosing a verdict at a locus:
+        // `RASTAIR_LOG=rastair::pair_hmm::verdict=debug rastair call -l <locus>`.
+        if tracing::enabled!(target: "rastair::pair_hmm::verdict", tracing::Level::DEBUG) {
+            let haplotypes = haplotypes.len();
+            let events: Vec<String> =
+                cluster.events.iter().map(|event| format!("{}:{:?}", event.anchor, event.allele)).collect();
+            let mut ranked: Vec<&Account> = accounts.iter().collect();
+            ranked.sort_by(|a, b| b.log10.total_cmp(&a.log10));
+            let top: Vec<String> = ranked
+                .iter()
+                .take(6)
+                .map(|account| format!("{:?}{:?}={:.2}", account.pair, account.artefact, account.log10))
+                .collect();
+            tracing::debug!(target: "rastair::pair_hmm::verdict", ?events, best = ?best, ?margins, ?top, "verdict");
+            for (read, mismap) in reads {
+                let row: Vec<String> =
+                    read.log10_alone.iter().take(haplotypes).map(|log10| format!("{log10:.2}")).collect();
+                tracing::debug!(
+                    target: "rastair::pair_hmm::verdict",
+                    fragment = ?read.fragment,
+                    mapq = read.mapq.as_byte(),
+                    mapped = format_args!("{:.2}", mismap.mapped),
+                    ?row,
+                    "read"
+                );
+            }
+        }
 
         // The called pair carries exactly the events called present; the
         // cluster's limits guarantee such a pair exists.
@@ -1405,7 +1459,8 @@ mod tests {
         let mut cluster = Cluster::new([snv(10, Base::C), snv(30, Base::C)].into_iter().collect())
             .expect("a cluster");
         assert_eq!(cluster.haplotypes().len(), 4);
-        cluster.divergent_cpgs = [0, 0b01, 0b10, 0b11, 0, 0, 0, 0];
+        cluster.divergent_cpgs = [0; MAX_HAPLOTYPES];
+        cluster.divergent_cpgs[..4].copy_from_slice(&[0, 0b01, 0b10, 0b11]);
         let (reference, first, second, both) = (HapIdx(0), HapIdx(1), HapIdx(2), HapIdx(3));
         assert!(cluster.shares_cpgs(first, first));
         assert!(cluster.shares_cpgs(first, both));
@@ -1417,9 +1472,9 @@ mod tests {
         let mut read = ReadScores::new(
             None,
             MappingQuality::from_byte(60),
-            [-1.0, -2.0, -3.0, -4.0, NO, NO, NO, NO],
+            row4([-1.0, -2.0, -3.0, -4.0]),
         );
-        read.log10_doubled = [-1.0, -0.5, -1.5, -2.5, NO, NO, NO, NO];
+        read.log10_doubled = row4([-1.0, -0.5, -1.5, -2.5]);
         let beside = |h, p| read.log10_beside(&cluster, h, p);
         assert_eq!(beside(both, first), -4.0);
         assert_eq!(beside(first, both), -0.5);
@@ -1495,16 +1550,21 @@ mod tests {
         assert!(!Cluster::admits(cluster.events(), &snv(Base::G)));
     }
 
-    /// A third event at one anchor, or a fourth in all, makes no cluster.
+    /// A third event at one anchor, or a fifth in all, makes no cluster; an
+    /// SNV cluster stops at [`SNV_CLUSTER_EVENTS`].
     #[test]
-    fn a_cluster_holds_two_events_per_anchor_and_three_in_all() {
+    fn a_cluster_holds_two_events_per_anchor_and_four_in_all() {
         let at = |anchor, n| Event { anchor: pos0(anchor), allele: deletion(n).into() };
         let cluster = |events: &[Event]| Cluster::new(events.iter().cloned().collect());
         assert!(cluster(&[at(10, 1), at(10, 2), at(20, 1)]).is_some());
         assert!(cluster(&[at(10, 1), at(10, 2), at(10, 3)]).is_none());
-        assert!(cluster(&[at(10, 1), at(20, 1), at(30, 1), at(40, 1)]).is_none());
+        assert!(cluster(&[at(10, 1), at(20, 1), at(30, 1), at(40, 1)]).is_some());
+        assert!(cluster(&[at(10, 1), at(20, 1), at(30, 1), at(40, 1), at(50, 1)]).is_none());
         assert!(!Cluster::admits(&[at(10, 1), at(10, 2)], &at(10, 3)));
         assert!(Cluster::admits(&[at(10, 1), at(10, 2)], &at(20, 1)));
+        let three = [at(10, 1), at(20, 1), at(30, 1)];
+        assert!(Cluster::admits(&three, &at(40, 1)));
+        assert!(!Cluster::admits_within(&three, &at(40, 1), SNV_CLUSTER_EVENTS));
     }
 
     /// Two events on one chromosome: reads carrying both make the pair of
@@ -1514,7 +1574,7 @@ mod tests {
         let at =
             |anchor, allele: IndelAllele| Event { anchor: pos0(anchor), allele: allele.into() };
         let events = [at(10, deletion(1)), at(20, deletion(2))].into_iter().collect();
-        let both = [-9.0, -5.0, -5.0, -1.0, NO, NO, NO, NO];
+        let both = row4([-9.0, -5.0, -5.0, -1.0]);
         let reads: Vec<ReadScores> =
             std::iter::repeat_n(ReadScores::new(None, MappingQuality::from_byte(60), both), 8)
                 .collect();
@@ -1798,7 +1858,7 @@ mod tests {
         // By haplotype: reference, first, second, both.
         let read = |log10: [f32; 4]| {
             let [a, b, c, d] = log10;
-            ReadScores::new(None, MappingQuality::from_byte(60), [a, b, c, d, NO, NO, NO, NO])
+            ReadScores::new(None, MappingQuality::from_byte(60), row4([a, b, c, d]))
         };
         let reads: Vec<ReadScores> = [
             std::iter::repeat_n(read([-9.0, -1.0, -9.0, -1.0]), 6),

@@ -12,6 +12,8 @@ Calling:
   Indels at most 20 bp apart are called together, against haplotypes carrying every combination of them, with positions showing a nearby SNV left open.
 - The pair-HMM scores both reads of a pair as one fragment, drawn from one haplotype, where it scored only the read reaching further: the other read's bases count, and a pair whose reads each cover one of two candidates links them. Where the reads overlap they are joined into one read at the shift where their sequences agree, the better-quality base where they disagree, so each base of the molecule counts once; `--keep-overlapping-reads` scores both reads whole instead.
   An indel allele needs at least 5% of the column's depth, besides `--min-indel-ao`, to be scored.
+- A cluster scores up to four indel alleles, not three: in a repeat tract the aligner's stutter spellings and the TAPS twins of one event took the slots, and a real fourth allele was never scored.
+- An insertion's bases are spelled from the strand TAPS does not convert at each CpG: a methylated CpG inside an insertion was counted as `TG` on OT reads and `CA` on OB reads, two candidates that split the reads and were written as the converted sequence, so about half of the insertions carrying a CpG were missed.
 - An SNV and an indel at one position can sit on the same haplotype, as a complex allele often is spelled; reads carrying both were charged against every haplotype.
 - An indel record's `GT` is the likeliest genotype of its own `PL` among those carrying a called allele, so `GT`, `GQ` and `PL` agree.
   Its `AD` counts the reads that favour the record's reference and each of its alleles, and `DP` those plus the reads of another allele at the same position; a read that fits two alleles about equally counts for neither.

@@ -97,7 +97,7 @@ fn events_of(columns: &[PileupMetrics]) -> Vec<(u32, IndelAllele)> {
 
 /// Most reads first, then the earlier anchor, then insertions before
 /// deletions; an allele below `--min-indel-ao` is no event, and the
-/// fourth is left out.
+/// fifth is left out.
 #[test]
 fn a_cluster_takes_its_best_supported_events_in_order() {
     let insertion = IndelAllele::Insertion([Base::A].into_iter().collect());
@@ -105,10 +105,11 @@ fn a_cluster_takes_its_best_supported_events_in_order() {
         indel_column(100, &[(deleted(b"T"), 5), (insertion.clone(), 5), (deleted(b"TT"), 1)]),
         indel_column(105, &[(deleted(b"G"), 5)]),
         indel_column(110, &[(deleted(b"TT"), 8)]),
+        indel_column(115, &[(deleted(b"A"), 4)]),
     ];
     assert_eq!(
         events_of(&columns),
-        [(110, deleted(b"TT")), (100, insertion), (100, deleted(b"T"))]
+        [(110, deleted(b"TT")), (100, insertion), (100, deleted(b"T")), (105, deleted(b"G"))]
     );
 }
 
@@ -575,4 +576,26 @@ fn a_pair_is_one_row_at_its_lower_mapq() {
     expected.sort_unstable();
     assert_eq!(ids, expected);
     assert!(scores.reads().iter().all(|r| r.mapq == MappingQuality::from_byte(30)));
+}
+
+/// Three OT reads insert `TG` and three OB reads insert `CA`: one methylated
+/// CpG, counted as one `CG` allele and called as such.
+#[test]
+fn an_inserted_cpg_is_one_allele_across_the_strands() {
+    const REVERSE: u16 = 0x10;
+    let mut reads: Vec<TestRead> =
+        (0..3).map(|i| inserting_read(format!("ot{i}").as_bytes(), 0, b"TG")).collect();
+    reads.extend((0..3).map(|i| inserting_read(format!("ob{i}").as_bytes(), REVERSE, b"CA")));
+    reads.extend(
+        (0..4).map(|i| haplotype_read(format!("ref{i}").as_bytes(), HAPLOTYPE_START + 5, 50, 16)),
+    );
+    let scoring = PileupMappingParams { engine: Engine::PairHmm, ..default() };
+    let pm = haplotype_column(&reads, &scoring, HAPLOTYPE_ANCHOR);
+    let data = pm.indel_data.as_deref().expect("an insertion column");
+    let cg = IndelAllele::Insertion([Base::C, Base::G].into_iter().collect());
+    let counted: Vec<_> = data.counts.alleles.iter().map(|a| (a.allele.clone(), a.total)).collect();
+    assert_eq!(counted, [(cg.clone(), 6)]);
+    let scores = &data.scored.as_ref().expect("scores").scores;
+    assert_eq!(scores.cluster().events().len(), 1);
+    assert_eq!(scores.cluster().events()[0].allele, cg.into());
 }

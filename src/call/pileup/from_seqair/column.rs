@@ -32,7 +32,7 @@ use crate::{
     call::{
         ColumnEvidence,
         pair_hmm::HaplotypeScratch,
-        pileup::indels::{IndelAllele, IndelCounts, IndelData},
+        pileup::indels::{IndelAllele, IndelCounts, IndelData, IndelObservation, InsertionFlanks},
         process::{ColumnKeep, Engine, PileupMappingParams},
     },
     metrics::{
@@ -76,7 +76,7 @@ pub(crate) struct ColumnDraft {
     mapq0: u32,
     total_depth: usize,
     alt_bases: SmallVec<Base, 4>,
-    indel_observations: SmallVec<IndelAllele, 3>,
+    indel_observations: SmallVec<IndelObservation, 3>,
     before_counts: PairedCounts,
     after_counts: PairedCounts,
 }
@@ -257,10 +257,11 @@ impl ColumnDraft {
                 // indel: when the mates disagree the rule can drop exactly the
                 // mate that spans it, and the fragment's only indel observation
                 // would go with it. The mate then speaks for the fragment.
-                let evidence =
-                    build_indel_observation(&view, idx, draft.segment.as_ref()).or_else(|| {
-                        build_indel_observation(mate.as_ref()?, idx, draft.segment.as_ref())
-                    });
+                let observe = |view: &AlignmentView<'_, '_, RastairReadExtras>| {
+                    let allele = build_indel_observation(view, idx, draft.segment.as_ref())?;
+                    Some(IndelObservation { allele, strand: view.extra().strand })
+                };
+                let evidence = observe(&view).or_else(|| observe(mate.as_ref()?));
                 if let Some(obs) = evidence {
                     draft.indel_observations.push(obs);
                 }
@@ -327,8 +328,19 @@ impl ColumnDraft {
         self.idx
     }
 
+    /// The reference bases around an insertion after this column.
+    fn insertion_flanks(&self) -> InsertionFlanks {
+        InsertionFlanks { anchor: self.reference_base, after: self.context.after_1 }
+    }
+
     pub(crate) fn denovo_neighbour(&self) -> DenovoNeighbour {
-        let inserted = self.indel_observations.iter().filter_map(IndelAllele::last_inserted);
+        // The CpG spelling: a converted `T` an OT read inserted last, before
+        // a reference `G`, still makes a CpG of that `G`.
+        let flanks = self.insertion_flanks();
+        let inserted = self
+            .indel_observations
+            .iter()
+            .filter_map(|obs| obs.allele.cpg_spelling(flanks).last_inserted());
         let bases = self.alt_bases.iter().copied().chain(inserted);
         DenovoNeighbour { pos: self.pos, alt_sides: bases.filter_map(CpgSide::of_base).collect() }
     }
@@ -419,7 +431,8 @@ impl ColumnDraft {
         let indel_data = if indel_observations.is_empty() {
             None
         } else {
-            let counts = IndelCounts::aggregate(&indel_observations);
+            let flanks = InsertionFlanks { anchor: reference_base, after: context.after_1 };
+            let counts = IndelCounts::aggregate(&indel_observations, flanks);
             Some(Box::new(IndelData { counts, scored: None }))
         };
 

@@ -9,7 +9,8 @@ As of version 2.3.0, rastair will calling @indel:pl variants in the `call` workf
 Rastair uses a methylation-aware pair hidden Markov model (pairHMM) and haplotyping approach for indel calling.
 
 Indel positions at most 20 bases apart are called together, as one cluster: an aligner often spells one event differently in different reads, and one allele can carry two events close together.
-A cluster's candidates are its indel alleles with at least `--min-indel-ao` reads and 5% of the position's depth, the best supported first, at most three per cluster and at most two at one position.
+A cluster's candidates are its indel alleles with at least `--min-indel-ao` reads and 5% of the position's depth, the best supported first, at most four per cluster and at most two at one position.
+An inserted sequence is counted as the reads of both strands spell it together: TAPS reads a methylated CpG inside an insertion as `TG` on the top strand and `CA` on the bottom, and the three spellings of one insertion are one candidate, spelled from the strand that does not convert each base (the bottom strand's `C`, the top strand's `G`); a real `TG` or `CA` stays itself when the reads of that strand show it.
 Rastair builds a local haplotype for every combination of candidates one allele can carry: the reference, each candidate, and candidates at different positions together (two at the same position, or a deletion over another candidate's position, cannot be on the same allele).
 Every read covering the cluster is then aligned to each haplotype by a pairHMM that takes into a account the possibility of chemical conversion when calculating the probability of a read given a haplotype.
 We also discount gaps inside tandem repeats within a read, where polymerase slippage makes them more common.
