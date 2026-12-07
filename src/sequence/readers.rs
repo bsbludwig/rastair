@@ -636,9 +636,48 @@ fn get_full_regions(header: &BamHeader) -> Vec<SelectedRegion> {
         .collect()
 }
 
+/// Whether the header has `_alt` contigs but none carries the `AH` tag that
+/// bwa and bwa-mem2 put on the contigs of the reference's `.alt` file: the
+/// reads were then most likely aligned without ALT awareness, and those
+/// matching both a primary region and its ALT copy got MAPQ 0. Other
+/// ALT-aware aligners may not write `AH`.
+pub fn alt_contigs_without_alt_awareness(header: &BamHeader) -> bool {
+    let alt_contigs_with_ah: Vec<bool> = header
+        .header_text()
+        .lines()
+        .filter_map(|line| {
+            let fields = line.strip_prefix("@SQ\t")?.split('\t');
+            let name = fields.clone().find_map(|field| field.strip_prefix("SN:"))?;
+            name.ends_with("_alt").then(|| fields.clone().any(|field| field.starts_with("AH:")))
+        })
+        .collect();
+    !alt_contigs_with_ah.is_empty() && !alt_contigs_with_ah.contains(&true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[hegel::test]
+    fn alt_awareness_is_read_from_the_ah_tags_of_alt_contigs(tc: hegel::TestCase) {
+        use hegel::generators as gs;
+        let contigs: Vec<(bool, bool)> = tc.draw(gs::vecs(gs::sampled_from(
+            [(false, false), (false, true), (true, false), (true, true)].as_slice(),
+        )));
+        let text = contigs
+            .iter()
+            .enumerate()
+            .map(|(i, &(alt, ah))| {
+                let name = if alt { format!("chr{i}_KI27{i}_alt") } else { format!("chr{i}") };
+                let ah = if ah { "\tAH:*" } else { "" };
+                format!("@SQ\tSN:{name}\tLN:1000{ah}\n")
+            })
+            .collect::<Vec<_>>()
+            .concat();
+        let header = BamHeader::from_sam_text_allow_no_targets(&text).unwrap();
+        let expected = contigs.iter().any(|&(alt, _)| alt) && !contigs.contains(&(true, true));
+        assert_eq!(alt_contigs_without_alt_awareness(&header), expected, "{text}");
+    }
     use crate::call::tests::pileup::iupac;
     use std::path::PathBuf;
 

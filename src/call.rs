@@ -30,7 +30,10 @@ use crate::{
         self, Alt, PileupMetrics,
         ml::types::{Cascade, MachineLearning},
     },
-    sequence::{ChunkRegion, ReaderParams, Segment, SegmentationParams, SeqairReaders},
+    sequence::{
+        ChunkRegion, ReaderParams, Segment, SegmentationParams, SeqairReaders,
+        alt_contigs_without_alt_awareness,
+    },
     utils::{cli, map_surrounding},
 };
 use clio::ClioPath;
@@ -191,6 +194,16 @@ pub fn call(mut params: CallParams) -> Result<()> {
             "The alignment index has no read counts (a CRAM, or no .bai/.csi), so the phasing \
              depth guard compares each segment with itself and misses repeats longer than one \
              segment"
+        );
+    }
+
+    if alt_contigs_without_alt_awareness(readers.header()) {
+        warn!(
+            "The alignment's header has `_alt` contigs but none carries the `AH` tag that bwa \
+             writes when it aligns ALT-aware, so reads in regions with an ALT copy likely have \
+             mapping quality 0 and their variants will be missed. Align to a reference without \
+             `_alt` contigs (the no-alt analysis set), or with bwa and the reference's `.alt` \
+             file, followed by bwa-postalt.js or postalt_rs"
         );
     }
 
