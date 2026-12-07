@@ -2301,6 +2301,63 @@ fn held_mapq(tc: &hegel::TestCase, params: &PileupMappingParams) -> u8 {
     }
 }
 
+/// A fragment's row carries the lowest MAPQ of the mates scored for it,
+/// 255 counting as 60: both mates of a pair, joined or, under
+/// `--keep-overlapping-reads`, scored whole, and a read's own when it is
+/// scored without its mate or stands for the pair. The mates come from the
+/// drawn [`BrokenPair`], at any MAPQ the store holds, scored against an SNV
+/// at the last first base of a read it scores.
+#[hegel::test(test_cases = crate::pinned::cases(1000))]
+fn a_fragment_is_scored_at_its_scored_mates_lowest_mapq(tc: hegel::TestCase) {
+    let pair = tc.draw(broken_pair());
+    let mut params = PileupMappingParams { engine: Engine::PairHmm, ..pair.params() };
+    params.variant_calling.keep_overlapping_reads = tc.draw(hegel::generators::booleans());
+    let unique = |mapq: u8| MappingQuality::from_byte(mapq).or_unique();
+    let mapq_of = |&(pos, flags, _): &(u64, u16, bool)| {
+        pair.reads
+            .iter()
+            .find(|r| (u64::from(r.pos), r.flags) == (pos, flags))
+            .expect("a read")
+            .mapq
+    };
+    let mates = || pair.reads.iter().filter(|r| r.flags & 0x900 == 0).map(|r| unique(r.mapq));
+    let mut expected: Vec<u8> = pair
+        .expected
+        .iter()
+        .map(|fragment| match fragment.as_slice() {
+            [(_, _, true)] => mates().min().expect("two mates"),
+            keys => keys.iter().map(|key| unique(mapq_of(key))).min().expect("a read"),
+        })
+        .collect();
+    expected.sort_unstable();
+
+    let segment = &UNIQUE[pair.segment.0 as usize..=pair.segment.1 as usize];
+    let start = HAPLOTYPE_START + pair.segment.0;
+    let seg = segment_at(u64::from(start), segment);
+    let store = store_of(&pair.reads, &params);
+    let end = HAPLOTYPE_START + pair.segment.1;
+    let mut engine = PileupEngine::new(store.prepare_for_pileup().input, span(start, end));
+    let (first, last) = (HAPLOTYPE_START + pair.cluster.0, HAPLOTYPE_START + pair.cluster.1);
+    let mut col = engine.pileups().expect("a column");
+    while col.pos().as_u64() < u64::from(first) {
+        col = engine.pileups().expect("a column over the cluster");
+    }
+    // At the last first base of a scored read, inside the window.
+    let here = pair.expected.iter().flatten().map(|&(pos, _, _)| pos).max().expect("a read");
+    let at = usize::try_from(here - u64::from(HAPLOTYPE_START)).unwrap();
+    let other = if UNIQUE[at] == b'A' { Base::C } else { Base::A };
+    let anchor = pos0(u32::try_from(here).unwrap());
+    let events = [Event { anchor, allele: Allele::Base(other) }].into_iter().collect();
+    let context =
+        ClusterContext { store: col.store(), segment: &seg, params: &params, mask: default() };
+    let spanning = col.records_overlapping(pos0(first), pos0(last));
+    let scores = haplotype_scores(&context, spanning, events, &mut HaplotypeScratch::default())
+        .expect("scores");
+    let mut rows: Vec<u8> = scores.reads().iter().map(|r| r.mapq.or_unique()).collect();
+    rows.sort_unstable();
+    assert_eq!(rows, expected);
+}
+
 /// Half the band an SNV-only cluster scores in: `Band::DEFAULT_WIDTH` 46,
 /// rounded up to a multiple of eight, halved.
 const SNV_HALF_BAND: i64 = 24;
