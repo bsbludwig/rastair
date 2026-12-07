@@ -54,7 +54,7 @@ const PCR_INDEL_MODEL: PcrIndelModel = PcrIndelModel {
 const GAP_EXTEND_QUAL: BaseQuality = BaseQuality::from_byte(10);
 
 /// What a base without a quality (`0xff` in BAM) is scored at.
-const MISSING_QUAL: BaseQuality = BaseQuality::from_byte(20);
+pub const MISSING_QUAL: BaseQuality = BaseQuality::from_byte(20);
 
 /// The methylation level every CpG is scored at: one half makes a converted
 /// and an unconverted read of a CpG cost the same, so the level cancels out

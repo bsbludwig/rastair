@@ -109,8 +109,8 @@ use std::num::NonZeroU8;
 
 mod scoring;
 pub use scoring::{
-    HaplotypeFragment, HaplotypeRead, HaplotypeScratch, MAX_MATES, MateIndels, Placement, Prepared,
-    prepare, take_unexplained_joined_rows,
+    HaplotypeFragment, HaplotypeRead, HaplotypeScratch, MAX_MATES, MISSING_QUAL, MateIndels,
+    Placement, Prepared, prepare, take_unexplained_joined_rows,
 };
 #[cfg(test)]
 pub use scoring::{score, unexplained_joined_rows};

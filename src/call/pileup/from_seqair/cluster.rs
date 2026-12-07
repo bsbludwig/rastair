@@ -26,9 +26,9 @@
 //!   A joined read ([`Joined`]) is the forward mate's scored bases and then
 //!   the reverse mate's past them, so the molecule is scored once and a tract
 //!   that a mate's end falls in is counted whole, which two reads with free
-//!   ends cannot do. A base both mates read is read 1's where they agree;
-//!   where they disagree the better-quality one is taken, or neither when
-//!   they are as good. Registration takes the
+//!   ends cannot do. A base both mates read takes [`joined_base`]'s quality:
+//!   agreeing mates add their evidence up to the agreed-error bound, Q38,
+//!   disagreeing ones keep the odds between them. Registration takes the
 //!   offset whose bases score best, at least 12 (agreements less three per
 //!   disagreement), when no other offset stands beside it: a rival scoring
 //!   8 or more, an offset the alignments imply, or a tandem copy of up to 64
@@ -85,7 +85,6 @@ use seqair::bam::{
 };
 use seqair_types::{Base, BaseQuality, IupacBase, MappingQuality, Offset, Pos0, SmallVec, Strand};
 use std::{
-    cmp::Ordering,
     ops::Range,
     sync::{
         Arc,
@@ -319,9 +318,8 @@ pub(super) struct PlacedRead<'store> {
 /// The reverse mate of a registered pair joined onto the forward mate, the
 /// read it belongs to. The joined read is the forward mate's scored bases up
 /// to its adapter, then the reverse mate's past them; where both read a base,
-/// [`Orientation::overlap`]. The pair is one molecule, and one sequence
-/// counts a tract that a mate's end falls in whole, which two reads with free
-/// ends cannot.
+/// [`joined_base`]. The pair is one molecule, and one sequence counts a tract
+/// that a mate's end falls in whole, which two reads with free ends cannot.
 #[derive(Clone)]
 pub(super) struct Joined<'store> {
     rec: RecordRef<'store, RastairReadExtras>,
@@ -333,39 +331,45 @@ pub(super) struct Joined<'store> {
     bases: Range<usize>,
     /// Where the joined read ends, in the forward mate's query coordinates.
     end: usize,
-    /// Read 1, whose base and quality an agreeing base keeps.
-    first: Orientation,
 }
 
-/// Which mate of a registered pair.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Orientation {
-    Forward,
-    Reverse,
-}
+/// The quality at or above which both mates of a pair read the same wrong
+/// base: on the reference library (NA12878 TAPS, chr12:30-32 Mb), mates
+/// agreeing on a base the reference names wrong where both call it at Q40,
+/// 1.5e-4. The molecule's own errors (PCR, damage) are read the same by both
+/// mates, so two agreeing reads are no surer than this however good each is.
+const AGREED_ERROR_QUAL: u8 = 38;
 
-impl Orientation {
-    /// The base and quality where both mates read one template base: read
-    /// 1's when they agree, the better-quality one's when they disagree, or
-    /// unknown when they are as good.
-    fn overlap(
-        self,
-        forward: (Base, BaseQuality),
-        reverse: (Base, BaseQuality),
-    ) -> (Base, BaseQuality) {
-        let (one, two) = match self {
-            Self::Forward => (forward, reverse),
-            Self::Reverse => (reverse, forward),
-        };
-        if one.0 == two.0 {
-            return one;
-        }
-        match two.1.get().cmp(&one.1.get()) {
-            Ordering::Greater => two,
-            Ordering::Less => one,
-            Ordering::Equal => (Base::Unknown, one.1),
-        }
-    }
+/// The highest quality SAM can store; a joined base is never above it.
+const MAX_QUAL: u8 = 93;
+
+/// One template base both mates read, as the joined read scores it, from
+/// each mate's base and quality. With `q_hi >= q_lo` the two qualities:
+///
+/// - The bases agree: `min(q_hi + q_lo + 5, max(q_hi, AGREED_ERROR_QUAL))`.
+///   Two independent errors that agree have chance `e_hi * e_lo / 3`, Phred
+///   `q_hi + q_lo + 4.8`; both mates also read the molecule's own errors,
+///   which bound the pair at [`AGREED_ERROR_QUAL`]. The better mate's quality
+///   is a floor, so a joined base is never held below what one read claims.
+/// - The bases disagree: the better mate's base at `q_hi - q_lo`, the
+///   posterior odds of the two; an unknown base when the qualities are equal.
+/// - One mate's base is unknown: the other mate's base and quality.
+///
+/// A quality BAM does not store (`0xff`) counts as the kernel scores it,
+/// [`pair_hmm::MISSING_QUAL`]; every quality is capped at [`MAX_QUAL`].
+pub(super) fn joined_base(a: (Base, BaseQuality), b: (Base, BaseQuality)) -> (Base, BaseQuality) {
+    let qual = |q: BaseQuality| q.get().unwrap_or(pair_hmm::MISSING_QUAL.as_byte()).min(MAX_QUAL);
+    let (a, b) = ((a.0, qual(a.1)), (b.0, qual(b.1)));
+    let ((hi, q_hi), (lo, q_lo)) = if a.1 >= b.1 { (a, b) } else { (b, a) };
+    let (base, q) = match (hi, lo) {
+        (Base::Unknown, Base::Unknown) => (Base::Unknown, q_hi),
+        (Base::Unknown, known) => (known, q_lo),
+        (known, Base::Unknown) => (known, q_hi),
+        _ if hi == lo => (hi, (q_hi + q_lo + 5).min(q_hi.max(AGREED_ERROR_QUAL))),
+        _ if q_hi == q_lo => (Base::Unknown, q_hi),
+        _ => (hi, q_hi - q_lo),
+    };
+    (base, BaseQuality::from_byte(q.min(MAX_QUAL)))
 }
 
 impl<'store> PlacedRead<'store> {
@@ -418,7 +422,7 @@ impl<'store> PlacedRead<'store> {
                 .and_then(|k| usize::try_from(k).ok())
                 .and_then(|k| read(mate_seq, mate_qual, &joined.bases, k));
             let (base, quality) = match (forward, reverse) {
-                (Some(forward), Some(reverse)) => joined.first.overlap(forward, reverse),
+                (Some(forward), Some(reverse)) => joined_base(forward, reverse),
                 (Some(one), None) | (None, Some(one)) => one,
                 (None, None) => return None,
             };
@@ -559,21 +563,10 @@ impl<'store> PlacedRead<'store> {
         let adapter = Offset::new(i64::try_from(self.bases.end - forward_bases.end).ok()?);
         let forward_last = self.end.checked_sub_offset(adapter)?;
         let mapq = [self.mapq, reverse.mapq].into_iter().min_by_key(|mapq| mapq.as_byte())?;
-        let read_1 = if self.rec.flags.is_second_in_template() {
-            Orientation::Reverse
-        } else {
-            Orientation::Forward
-        };
         Some(Self {
             end: if end > forward_bases.end { forward_last.max(reverse.end) } else { forward_last },
             bases: forward_bases,
-            joined: Some(Joined {
-                rec: reverse.rec,
-                offset,
-                bases: reverse_bases,
-                end,
-                first: read_1,
-            }),
+            joined: Some(Joined { rec: reverse.rec, offset, bases: reverse_bases, end }),
             mapq,
             ..self.clone()
         })

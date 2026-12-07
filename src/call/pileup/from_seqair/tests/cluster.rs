@@ -673,10 +673,11 @@ fn a_pair_is_joined_at_its_registered_offset() {
 }
 
 /// A joined read's qualities: each mate's own where it alone reads a base,
-/// and read 1's where both do, whichever mate is better; where they
-/// disagree, the better base at its own quality.
+/// and [`joined_base`] where both do: an agreeing Q40 pair at Q40, an
+/// agreeing Q20 pair at the agreed-error bound Q38, and a Q40 base against
+/// a Q20 one at Q20.
 #[test]
-fn a_joined_reads_overlap_keeps_read_1s_quality() {
+fn a_joined_reads_overlap_qualities_combine_both_mates() {
     let read_1 = |qual: u8| mate_on(UNIQUE, b"pair", HAPLOTYPE_START, 40, 99).with_qual(qual);
     let read_2 = |qual: u8| mate_on(UNIQUE, b"pair", HAPLOTYPE_START + 10, 50, 147).with_qual(qual);
     let quals = |reads: &[TestRead]| {
@@ -692,12 +693,122 @@ fn a_joined_reads_overlap_keeps_read_1s_quality() {
     let expected = |first: u8, overlap: u8, last: u8| {
         [vec![first; 10], vec![overlap; 30], vec![last; 20]].concat()
     };
-    assert_eq!(quals(&[read_1(40), read_2(20)]), expected(40, 40, 20));
-    assert_eq!(quals(&[read_1(20), read_2(40)]), expected(20, 20, 40));
+    assert_eq!(quals(&[read_1(40), read_2(40)]), expected(40, 40, 40));
+    assert_eq!(quals(&[read_1(20), read_2(20)]), expected(20, 38, 20));
     let wrong = if UNIQUE[25] == b'A' { Base::C } else { Base::A };
-    let mut disagreeing = expected(20, 20, 40);
-    disagreeing[25] = 40;
-    assert_eq!(quals(&[read_1(20), read_2(40).with_base_at(15, wrong)]), disagreeing);
+    let mut disagreeing = expected(40, 40, 20);
+    disagreeing[25] = 20;
+    assert_eq!(quals(&[read_1(40), read_2(20).with_base_at(15, wrong)]), disagreeing);
+}
+
+/// Worked cases of [`joined_base`].
+#[test]
+fn a_joined_base_combines_two_readings() {
+    use Base::{A, C, Unknown};
+    let q = BaseQuality::from_byte;
+    let joined = |a: (Base, u8), b: (Base, u8)| {
+        let (base, qual) = joined_base((a.0, q(a.1)), (b.0, q(b.1)));
+        (base, qual.as_byte())
+    };
+    assert_eq!(joined((A, 40), (A, 40)), (A, 40));
+    assert_eq!(joined((A, 20), (A, 20)), (A, 38));
+    assert_eq!(joined((A, 12), (A, 2)), (A, 19));
+    assert_eq!(joined((A, 40), (C, 20)), (A, 20));
+    assert_eq!(joined((A, 30), (C, 30)), (Unknown, 30));
+    assert_eq!(joined((Unknown, 40), (C, 12)), (C, 12));
+    assert_eq!(joined((A, 200), (A, 30)), (A, 93), "capped at SAM's highest");
+    let missing = joined_base((A, BaseQuality::UNAVAILABLE), (A, q(20)));
+    assert_eq!(missing, (A, q(38)), "a missing quality counts as Q20");
+}
+
+/// A base A, C, G or T.
+#[hegel::composite]
+fn called(tc: &hegel::TestCase) -> Base {
+    use hegel::generators as gs;
+    tc.draw(gs::sampled_from([Base::A, Base::C, Base::G, Base::T].as_slice()))
+}
+
+/// A quality SAM can store.
+#[hegel::composite]
+fn quality(tc: &hegel::TestCase) -> BaseQuality {
+    BaseQuality::from_byte(tc.draw(hegel::generators::integers::<u8>().max_value(93)))
+}
+
+/// Any quality byte a BAM record holds: a missing one (`0xff`) and bytes
+/// above Q93 included.
+#[hegel::composite]
+fn stored_quality(tc: &hegel::TestCase) -> BaseQuality {
+    BaseQuality::from_byte(tc.draw(hegel::generators::integers::<u8>()))
+}
+
+/// A mate's base and quality as BAM stores them, an `N` included.
+#[hegel::composite]
+fn reading(tc: &hegel::TestCase) -> (Base, BaseQuality) {
+    let base =
+        if tc.draw(hegel::generators::booleans()) { Base::Unknown } else { tc.draw(called()) };
+    (base, tc.draw(stored_quality()))
+}
+
+/// The quality [`joined_base`] reads a stored byte as: a missing one at
+/// [`pair_hmm::MISSING_QUAL`], every other capped at Q93.
+fn as_joined(quality: BaseQuality) -> u8 {
+    quality.get().map_or(pair_hmm::MISSING_QUAL.as_byte(), |q| q.min(93))
+}
+
+/// Agreeing mates score `min(q_hi + q_lo + 5, max(q_hi, 38))`, as
+/// [`joined_base`] documents, over every stored quality.
+#[hegel::test]
+fn agreeing_mates_score_their_documented_quality(tc: hegel::TestCase) {
+    let (base, a, b) = (tc.draw(called()), tc.draw(stored_quality()), tc.draw(stored_quality()));
+    let (hi, lo) = (as_joined(a).max(as_joined(b)), as_joined(a).min(as_joined(b)));
+    let expected = (u16::from(hi) + u16::from(lo) + 5).min(u16::from(hi.max(38))).min(93);
+    let (joined, qual) = joined_base((base, a), (base, b));
+    assert_eq!((joined, u16::from(qual.as_byte())), (base, expected));
+}
+
+/// Disagreeing mates of different qualities score the better mate's base at
+/// `q_hi - q_lo`, as [`joined_base`] documents; at equal ones, no base.
+#[hegel::test]
+fn disagreeing_mates_score_the_odds_between_them(tc: hegel::TestCase) {
+    let first = tc.draw(called());
+    let others: Vec<Base> =
+        [Base::A, Base::C, Base::G, Base::T].into_iter().filter(|&b| b != first).collect();
+    let second = tc.draw(hegel::generators::sampled_from(others.as_slice()));
+    let (a, b) = ((first, tc.draw(stored_quality())), (second, tc.draw(stored_quality())));
+    let (joined, qual) = joined_base(a, b);
+    let (qa, qb) = (as_joined(a.1), as_joined(b.1));
+    match qa.cmp(&qb) {
+        std::cmp::Ordering::Greater => assert_eq!((joined, qual.as_byte()), (first, qa - qb)),
+        std::cmp::Ordering::Less => assert_eq!((joined, qual.as_byte()), (second, qb - qa)),
+        std::cmp::Ordering::Equal => assert_eq!(joined, Base::Unknown),
+    }
+}
+
+/// Beside an unknown base, the other mate's base at the quality it is
+/// scored at, whatever byte either stores.
+#[hegel::test]
+fn an_unknown_base_leaves_the_other_mates_stored_reading(tc: hegel::TestCase) {
+    let unknown = (Base::Unknown, tc.draw(stored_quality()));
+    let (base, quality) = (tc.draw(called()), tc.draw(stored_quality()));
+    let (joined, qual) = joined_base(unknown, (base, quality));
+    assert_eq!((joined, qual.as_byte()), (base, as_joined(quality)));
+}
+
+/// A missing quality is a Q20 one, on either side and with any base.
+#[hegel::test]
+fn a_missing_quality_joins_as_q20(tc: hegel::TestCase) {
+    let (base, other) = (tc.draw(reading()), tc.draw(reading()));
+    assert_eq!(
+        joined_base((base.0, BaseQuality::UNAVAILABLE), other),
+        joined_base((base.0, pair_hmm::MISSING_QUAL), other)
+    );
+}
+
+/// Which mate is which does not matter.
+#[hegel::test]
+fn a_joined_base_is_symmetric(tc: hegel::TestCase) {
+    let (a, b) = (tc.draw(reading()), tc.draw(reading()));
+    assert_eq!(joined_base(a, b), joined_base(b, a));
 }
 
 /// Mates whose overlap lies inside a homopolymer, with unique sequence
@@ -1151,7 +1262,7 @@ impl IndelPair {
     }
 
     /// The molecule as the joined read should score it: [`joined_molecule`]
-    /// of the mates' readings, the forward mate `reads[0]`.
+    /// of the mates' readings.
     fn molecule_joined(&self) -> (Vec<Base>, Vec<BaseQuality>) {
         let bases = self.molecule_bases();
         let reverse_from = bases.len() - self.reverse_quals.len();
@@ -1159,7 +1270,7 @@ impl IndelPair {
             bases.iter().copied().zip(self.forward_quals.iter().copied()).collect();
         let reverse: Vec<_> =
             bases[reverse_from..].iter().copied().zip(self.reverse_quals.iter().copied()).collect();
-        joined_molecule(bases.len(), &forward, &reverse, forward_is_read_1(&self.reads))
+        joined_molecule(bases.len(), &forward, &reverse)
     }
 
     fn molecule_bases(&self) -> Vec<Base> {
@@ -1343,7 +1454,7 @@ fn a_joined_reads_bases_sit_where_its_mates_put_them(tc: hegel::TestCase) {
 
 /// A joined read's qualities over a molecule with an insertion or deletion
 /// of up to 40 bases: each mate's own where it alone reads a base,
-/// [`joined_reading`]'s where both do, whatever either mate's CIGAR spells.
+/// [`joined_base`]'s where both do, whatever either mate's CIGAR spells.
 #[hegel::test(test_cases = crate::pinned::cases(1000))]
 fn a_joined_indel_pairs_qualities_are_its_mates_joined(tc: hegel::TestCase) {
     let pair = tc.draw(indel_pair(40));
@@ -1381,9 +1492,9 @@ struct OverlappingPair {
 
 impl OverlappingPair {
     /// The molecule as the joined read scores it: each base from the mate
-    /// that reads it, [`joined_reading`] where both do.
+    /// that reads it, [`joined_base`] where both do.
     fn joined(&self) -> (Vec<Base>, Vec<BaseQuality>) {
-        joined_molecule(self.len, &self.forward, &self.reverse, forward_is_read_1(&self.reads))
+        joined_molecule(self.len, &self.forward, &self.reverse)
     }
 
     /// The first and last genome position of the molecule.
@@ -1393,40 +1504,14 @@ impl OverlappingPair {
     }
 }
 
-/// Whether the forward mate of a pair is read 1.
-fn forward_is_read_1(reads: &[TestRead]) -> bool {
-    reads.iter().any(|read| read.flags & 0x50 == 0x40)
-}
-
-/// One template base both mates read, as the joined read scores it: read
-/// 1's base and quality where they agree; where they disagree, the base of
-/// higher stored quality at its own, a missing quality below every other,
-/// or an unknown base at read 1's quality when they are equal.
-fn joined_reading(
-    forward: (Base, BaseQuality),
-    reverse: (Base, BaseQuality),
-    forward_is_read_1: bool,
-) -> (Base, BaseQuality) {
-    let (one, two) = if forward_is_read_1 { (forward, reverse) } else { (reverse, forward) };
-    if one.0 == two.0 {
-        return one;
-    }
-    match two.1.get().cmp(&one.1.get()) {
-        std::cmp::Ordering::Greater => two,
-        std::cmp::Ordering::Less => one,
-        std::cmp::Ordering::Equal => (Base::Unknown, one.1),
-    }
-}
-
 /// A molecule of `len` bases as a joined read scores it, from the readings
 /// of the mate reading its first `forward.len()` bases and the one reading
 /// its last `reverse.len()`: each base from the mate that reads it,
-/// [`joined_reading`] where both do.
+/// [`joined_base`] where both do.
 fn joined_molecule(
     len: usize,
     forward: &[(Base, BaseQuality)],
     reverse: &[(Base, BaseQuality)],
-    forward_is_read_1: bool,
 ) -> (Vec<Base>, Vec<BaseQuality>) {
     let reverse_from = len - reverse.len();
     (0..len)
@@ -1434,7 +1519,7 @@ fn joined_molecule(
             let forward = forward.get(m).copied();
             let reverse = m.checked_sub(reverse_from).and_then(|k| reverse.get(k)).copied();
             match (forward, reverse) {
-                (Some(f), Some(r)) => joined_reading(f, r, forward_is_read_1),
+                (Some(f), Some(r)) => joined_base(f, r),
                 (Some(one), None) | (None, Some(one)) => one,
                 (None, None) => unreachable!("the mates overlap"),
             }
@@ -1542,7 +1627,7 @@ fn overlapping_pair(tc: &hegel::TestCase) -> OverlappingPair {
 
 /// A registered pair is one read of its molecule: from the forward mate's
 /// first base to the reverse mate's last, each template base once, at the
-/// qualities [`joined_reading`] gives where both mates read it, no adapter
+/// qualities [`joined_base`] gives where both mates read it, no adapter
 /// base; whichever mate is read 1 and whichever the store is given first.
 #[hegel::test(test_cases = crate::pinned::cases(1000))]
 fn a_registered_pair_is_one_read_of_its_molecule(tc: hegel::TestCase) {
@@ -1555,7 +1640,7 @@ fn a_registered_pair_is_one_read_of_its_molecule(tc: hegel::TestCase) {
 }
 
 /// The qualities of a registered pair's joined read: each mate's own where
-/// it alone reads a base, [`joined_reading`]'s where both do.
+/// it alone reads a base, [`joined_base`]'s where both do.
 #[hegel::test(test_cases = crate::pinned::cases(1000))]
 fn a_registered_pairs_qualities_are_its_mates_joined(tc: hegel::TestCase) {
     let pair = tc.draw(overlapping_pair());
@@ -1949,12 +2034,11 @@ impl ClippedPair {
     }
 
     /// The joined read over molecule bases `bases`: each base from the mate
-    /// that scores it, [`joined_reading`] where both do.
+    /// that scores it, [`joined_base`] where both do.
     fn joined(&self, bases: Range<usize>) -> (Vec<Base>, Vec<BaseQuality>) {
-        let forward_first = forward_is_read_1(&self.reads);
         bases
             .map(|m| match (self.reading(0, m), self.reading(1, m)) {
-                (Some(a), Some(b)) => joined_reading(a, b, forward_first),
+                (Some(a), Some(b)) => joined_base(a, b),
                 (Some(one), None) | (None, Some(one)) => one,
                 (None, None) => unreachable!("the joined read has no gap"),
             })
