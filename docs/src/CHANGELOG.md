@@ -6,11 +6,16 @@ This is the changelog for Rastair 2.
 
 Calling:
 
+- Where two overlapping mates show different bases at a position, the base of higher quality is counted; read 1's only when the qualities are equal. Read 1's base was counted whatever its quality.
 - Pileups are read by [seqair](https://github.com/Softleif/seqair) instead of htslib.
   Along with some other changes, this should be another great performance improvement for Rastair.
 - `call` calls indels in every run, with a TAPS-aware pair-HMM instead of the ML model; `--experimental-indels` is gone, and the bundled model no longer contains indel models.
   Indels at most 20 bp apart are called together, against haplotypes carrying every combination of them, with positions showing a nearby SNV left open.
   An indel allele needs at least 5% of the column's depth, besides `--min-indel-ao`, to be scored.
+- The pair-HMM scores both reads of a pair as one fragment, drawn from one haplotype, where it scored only the read reaching further: the other read's bases count, and a pair whose reads each cover one of two candidates links them.
+  Where the reads overlap they are registered against each other from their bases and joined into one read at that offset, adapter bases left out; a base both reads show is scored at their combined quality (their sum plus 5, up to Q38, when they agree, the difference for the better base when they disagree), so each base of the molecule counts once; an overlap whose bases fit another offset about as well (as inside a tandem repeat), one too short to check or disagreeing, and reads whose aligned bases run past each other's start are not joined, and the read reaching further is scored. `--keep-overlapping-reads` scores both reads whole instead.
+- A cluster scores up to four indel alleles, not three: in a repeat tract the aligner's stutter spellings and the TAPS twins of one event took the slots, and a real fourth allele was never scored.
+- An insertion's bases are spelled from the strand TAPS does not convert at each CpG: a methylated CpG inside an insertion was counted as `TG` on OT reads and `CA` on OB reads, two candidates that split the reads and were written as the converted sequence, so about half of the insertions carrying a CpG were missed.
 - An SNV and an indel at one position can sit on the same haplotype, as a complex allele often is spelled; reads carrying both were charged against every haplotype.
 - An indel record's `GT` is the likeliest genotype of its own `PL` among those carrying a called allele, so `GT`, `GQ` and `PL` agree.
   Its `AD` counts the reads that favour the record's reference and each of its alleles, and `DP` those plus the reads of another allele at the same position; a read that fits two alleles about equally counts for neither.

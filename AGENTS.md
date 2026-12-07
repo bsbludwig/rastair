@@ -93,6 +93,11 @@ Update all user-facing version strings together; the release workflow refuses a 
 - `##rastairVersion=...` in the VCF snapshots under `tests/snapshots/` (`cargo xtask insta`)
 - the `Unreleased` heading of `docs/src/CHANGELOG.md` becomes `Version X.Y.Z (date)`
 
+# Logging
+
+The log filter is `RASTAIR_LOG` (not `RUST_LOG`), e.g. `RASTAIR_LOG=rastair::pair_hmm::verdict=debug`; `-v` sets `rastair=debug`.
+`trace!` is compiled out of release builds (`release_max_level_debug`), so a diagnostic that must run at speed is a `debug!` with its own target.
+
 # Keep this updated
 
 When you learn something about developing, finding code or debugging, write it down: in the doc comment of the module it concerns, or here if it cuts across the codebase.

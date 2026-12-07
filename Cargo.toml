@@ -30,7 +30,7 @@ color-eyre = { version = "0.6.5", features = ["issue-url"] }
 serde = { version = "1.0.219", features = ["derive"] }
 cstr8 = "0.1.4"
 seqair-types = { version = "0.4.2", features = ["serde"] }
-seqair = "0.11.1"
+seqair = "0.11.2"
 rust-htslib = { version = "1.0.0", git = "https://github.com/Softleif/rust-htslib.git", default-features = false, features = [
     "libdeflate",
     "bzip2",
@@ -52,7 +52,7 @@ tracing = { workspace = true }
 
 seqair-types = { workspace = true }
 seqair = { workspace = true }
-compair = { git = "https://github.com/Softleif/seqair.git", rev = "df3a116c92e65875ecd7ebe2c51bcb3ac36ff08a", features = ["gpu"] }
+compair = { version = "0.4.0", features = ["gpu"] }
 
 # bio tools
 noodles = { version = "0.119.0", features = ["tabix", "csi", "bgzf", "core"] }
@@ -188,9 +188,6 @@ lz4.opt-level = 3
 rust-htslib.opt-level = 3
 
 [patch.crates-io]
-# compair 0.4 comes from git and brings seqair-types from the same commit;
-# the crates.io seqair-types must be that one too, or their types differ.
-seqair-types = { git = "https://github.com/Softleif/seqair.git", rev = "df3a116c92e65875ecd7ebe2c51bcb3ac36ff08a" }
 rust-htslib = { version = "1.0.0", git = "https://github.com/Softleif/rust-htslib.git" }
 
 [profile.profiling]

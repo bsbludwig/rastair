@@ -428,7 +428,7 @@ mod tests {
     #[test]
     fn a_linked_snv_the_reads_cannot_place_is_a_low_quality_call() {
         use crate::call::{
-            pair_hmm::{Allele, Cluster, Event, HaplotypeScores, ReadScores, fixtures::NO},
+            pair_hmm::{Allele, Cluster, Event, HaplotypeScores, ReadScores, row4},
             pileup::indels::IndelAllele,
         };
         use std::sync::Arc;
@@ -441,16 +441,10 @@ mod tests {
         ];
         let cluster = Cluster::new(events.into_iter().collect()).expect("a cluster");
         // By haplotype: reference, deletion, SNV, both.
-        let both = ReadScores::new(
-            None,
-            MappingQuality::from_byte(60),
-            [-9.0, -4.5, -9.0, 0.0, NO, NO, NO, NO],
-        );
-        let other = ReadScores::new(
-            None,
-            MappingQuality::from_byte(60),
-            [0.0, -4.5, 0.0, -4.5, NO, NO, NO, NO],
-        );
+        let both =
+            ReadScores::new(None, MappingQuality::from_byte(60), row4([-9.0, -4.5, -9.0, 0.0]));
+        let other =
+            ReadScores::new(None, MappingQuality::from_byte(60), row4([0.0, -4.5, 0.0, -4.5]));
         let reads: Vec<_> = std::iter::repeat_n(both, 6).chain(std::iter::once(other)).collect();
         site.snv_scores =
             Some(Arc::new(HaplotypeScores::new(cluster, reads.into()).expect("scores")));
@@ -524,7 +518,7 @@ mod tests {
     #[hegel::test]
     fn the_genotype_is_the_likeliest_of_its_likelihoods(tc: TestCase) {
         use crate::call::{
-            pair_hmm::{Allele, Cluster, Event, HaplotypeScores, ReadScores, fixtures::NO},
+            pair_hmm::{Allele, Cluster, Event, HaplotypeScores, ReadScores, row4},
             pileup::indels::IndelAllele,
         };
         use std::sync::Arc;
@@ -546,7 +540,7 @@ mod tests {
         let reads: Vec<_> = rows
             .into_iter()
             .map(|[a, b, c, d]| {
-                ReadScores::new(None, MappingQuality::from_byte(60), [a, b, c, d, NO, NO, NO, NO])
+                ReadScores::new(None, MappingQuality::from_byte(60), row4([a, b, c, d]))
             })
             .collect();
         site.snv_scores =

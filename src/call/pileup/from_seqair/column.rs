@@ -32,7 +32,7 @@ use crate::{
     call::{
         ColumnEvidence,
         pair_hmm::HaplotypeScratch,
-        pileup::indels::{IndelAllele, IndelCounts, IndelData},
+        pileup::indels::{IndelAllele, IndelCounts, IndelData, IndelObservation, InsertionFlanks},
         process::{ColumnKeep, Engine, PileupMappingParams},
     },
     metrics::{
@@ -53,7 +53,7 @@ use seqair_types::{Base, Offset, Pos0, QPos, SmallVec, Strand, SumOfSquares};
 
 /// The distance from a column to its neighbour.
 const ONE_BASE: Offset = Offset::new(1);
-use std::rc::Rc;
+use std::{cmp::Ordering, rc::Rc};
 use tracing::{instrument, warn};
 
 /// One column's reads, accumulated but not yet reduced to a [`PileupMetrics`].
@@ -76,7 +76,7 @@ pub(crate) struct ColumnDraft {
     mapq0: u32,
     total_depth: usize,
     alt_bases: SmallVec<Base, 4>,
-    indel_observations: SmallVec<IndelAllele, 3>,
+    indel_observations: SmallVec<IndelObservation, 3>,
     before_counts: PairedCounts,
     after_counts: PairedCounts,
 }
@@ -184,6 +184,7 @@ impl ColumnDraft {
                     column,
                     &view,
                     base,
+                    baseq,
                     params,
                     reference_base,
                     &draft.context,
@@ -257,10 +258,11 @@ impl ColumnDraft {
                 // indel: when the mates disagree the rule can drop exactly the
                 // mate that spans it, and the fragment's only indel observation
                 // would go with it. The mate then speaks for the fragment.
-                let evidence =
-                    build_indel_observation(&view, idx, draft.segment.as_ref()).or_else(|| {
-                        build_indel_observation(mate.as_ref()?, idx, draft.segment.as_ref())
-                    });
+                let observe = |view: &AlignmentView<'_, '_, RastairReadExtras>| {
+                    let allele = build_indel_observation(view, idx, draft.segment.as_ref())?;
+                    Some(IndelObservation { allele, strand: view.extra().strand })
+                };
+                let evidence = observe(&view).or_else(|| observe(mate.as_ref()?));
                 if let Some(obs) = evidence {
                     draft.indel_observations.push(obs);
                 }
@@ -327,8 +329,19 @@ impl ColumnDraft {
         self.idx
     }
 
+    /// The reference bases around an insertion after this column.
+    fn insertion_flanks(&self) -> InsertionFlanks {
+        InsertionFlanks { anchor: self.reference_base, after: self.context.after_1 }
+    }
+
     pub(crate) fn denovo_neighbour(&self) -> DenovoNeighbour {
-        let inserted = self.indel_observations.iter().filter_map(IndelAllele::last_inserted);
+        // The CpG spelling: a converted `T` an OT read inserted last, before
+        // a reference `G`, still makes a CpG of that `G`.
+        let flanks = self.insertion_flanks();
+        let inserted = self
+            .indel_observations
+            .iter()
+            .filter_map(|obs| obs.allele.cpg_spelling(flanks).last_inserted());
         let bases = self.alt_bases.iter().copied().chain(inserted);
         DenovoNeighbour { pos: self.pos, alt_sides: bases.filter_map(CpgSide::of_base).collect() }
     }
@@ -419,7 +432,8 @@ impl ColumnDraft {
         let indel_data = if indel_observations.is_empty() {
             None
         } else {
-            let counts = IndelCounts::aggregate(&indel_observations);
+            let flanks = InsertionFlanks { anchor: reference_base, after: context.after_1 };
+            let counts = IndelCounts::aggregate(&indel_observations, flanks);
             Some(Box::new(IndelData { counts, scored: None }))
         };
 
@@ -456,14 +470,20 @@ enum Overlap {
 /// Called once per read inside an overlap, in column order. The left mate
 /// (lower record index) is always seen first, so it is the one that decides:
 /// it looks its mate up in the column, applies the overlap rule — drop the
-/// second-in-template read, or the later one when both show the same base —
+/// later one when both show the same base, else the base of lower quality,
+/// the second-in-template read's when the qualities are equal —
 /// and, when it wins, records the mate for the `mate_drops` check the right
 /// mate then hits. Deciding at the left mate keeps every kept read
 /// accumulating in column order.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the read, its base and quality, and the column around it"
+)]
 fn drops_overlapping_mate(
     column: &PileupColumn<'_, RastairReadExtras>,
     view: &AlignmentView<'_, '_, RastairReadExtras>,
     base: Base,
+    baseq: u8,
     params: &PileupMappingParams,
     reference_base: Base,
     context: &SequenceContext,
@@ -489,14 +509,19 @@ fn drops_overlapping_mate(
     let Some(mate) = scratch.mates.resolve(column, slot, params, reference_base, context) else {
         return Overlap::Keep;
     };
-    let Some(Observed { base: mate_base, .. }) = mate.observed else {
+    let Some(Observed { base: mate_base, baseq: mate_baseq, .. }) = mate.observed else {
         return Overlap::Keep;
     };
 
-    // A pair counts once: by read 1's base when the bases disagree, by the
-    // earlier read when they agree.
-    let disagree = base != mate_base;
-    if disagree && !mate.second_in_template {
+    // A pair counts once: by the earlier read when the bases agree; when
+    // they disagree by the base of higher quality, which is the likelier
+    // one, and by read 1's when the qualities are equal.
+    let mate_wins = match mate_baseq.cmp(&baseq) {
+        Ordering::Greater => true,
+        Ordering::Less => false,
+        Ordering::Equal => !mate.second_in_template,
+    };
+    if base != mate_base && mate_wins {
         return Overlap::Drop;
     }
     if let Err(slot) = scratch.mate_drops.binary_search(&mate_idx) {
@@ -555,6 +580,8 @@ pub(crate) struct ColumnScratch {
     /// `None` until the first cluster, and after it when the pair-HMM is
     /// scored on the CPU.
     pub(super) gpu: Option<super::gpu::Batch>,
+    /// The cluster pairs' outcomes since the last flush.
+    pub(super) pairs: super::cluster::PairCounts,
 }
 
 impl ColumnScratch {
