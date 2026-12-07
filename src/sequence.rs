@@ -17,7 +17,7 @@ mod tests;
 pub(crate) use readers::RastairRecordFilter;
 pub use readers::{
     IndexDepth, RastairReadExtras, ReaderParams, Readers, ReferenceWindow, SeqairReaders,
-    StrandSource,
+    StrandSource, alt_contigs_without_alt_awareness,
 };
 pub use regions::{ChunkRegion, Region, SelectedRegion};
 pub use segmentation::{ByteBudget, Segment, SegmentationParams, segment_length};

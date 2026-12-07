@@ -95,6 +95,7 @@ Regions:
 Running:
 
 - The global `--no-license-notice` flag keeps the research-use license notice out of the log.
+- `call` warns when the alignment's header has `_alt` contigs but none carries the `AH` tag that bwa writes when it aligns ALT-aware: reads in the regions those contigs copy then likely have mapping quality 0, and their variants are missed. See [Before you start](examples.md#before-you-start).
 - Progress is shown in the terminal tab/taskbar (OSC 9;4) in terminals that support it, e.g. Windows Terminal, Ghostty, WezTerm, iTerm2 and Konsole.
 - `call`, `per-read` and `bam` write their outputs (and indices) as `<name>.partial` and rename them only when the run succeeded, so a file under its final name is always complete.
 - A crash (panic) in any thread, or an error writing the output, stops the run instead of processing the remaining segments; output files are still closed properly, also when the writer itself crashed.
