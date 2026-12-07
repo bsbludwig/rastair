@@ -25,6 +25,7 @@ fn a_dropped_mate_does_not_take_the_fragments_indel_with_it() {
             mapq: 60,
             cigar: vec![CigarOp::new(CigarOpType::Match, 6)],
             mate_pos: 2,
+            mate_tid: 0,
         },
         TestRead {
             qname: b"pair".to_vec(),
@@ -39,6 +40,7 @@ fn a_dropped_mate_does_not_take_the_fragments_indel_with_it() {
                 CigarOp::new(CigarOpType::Match, 4),
             ],
             mate_pos: 0,
+            mate_tid: 0,
         },
     ];
 
