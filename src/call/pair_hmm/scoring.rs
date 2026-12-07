@@ -160,7 +160,9 @@ impl HaplotypeRead {
     /// This read as two mates joined, its bases at `placements`.
     #[must_use]
     pub fn joined(self, mut placements: Vec<Placement>, indels: MateIndels) -> Self {
-        placements.sort_unstable();
+        if !placements.is_sorted() {
+            placements.sort_unstable();
+        }
         placements.dedup();
         Self { mates: Mates::Joined { placements, indels }, ..self }
     }

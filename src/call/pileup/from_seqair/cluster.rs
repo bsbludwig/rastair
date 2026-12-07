@@ -456,7 +456,7 @@ impl<'store> PlacedRead<'store> {
     }
 
     /// Where each mate's alignment puts the joined read's bases it reads, as
-    /// window indices from `window_start`.
+    /// window indices from `window_start`, in order.
     fn placements(&self, joined: &Joined<'store>, window_start: Pos0) -> Option<Vec<Placement>> {
         let aligned = |rec: RecordRef<'store, RastairReadExtras>| {
             rec.slim()
@@ -465,21 +465,34 @@ impl<'store> PlacedRead<'store> {
                 .ok()
         };
         let in_window = |pos: Pos0| i32::try_from((pos - window_start).get()).ok();
-        let mut placements = Vec::with_capacity(joined.end.saturating_sub(self.bases.start));
+        let mut forward = Vec::with_capacity(self.bases.len());
         for pair in aligned(self.rec)?.matches_only() {
             let i = pair.qpos.as_usize();
             if self.bases.contains(&i) {
                 let index = i - self.bases.start;
-                placements.push(Placement { window: in_window(pair.rpos)?, index });
+                forward.push(Placement { window: in_window(pair.rpos)?, index });
             }
         }
+        let mut reverse = Vec::with_capacity(joined.bases.len());
         for pair in aligned(joined.rec)?.matches_only() {
             let k = pair.qpos.as_usize();
             if joined.bases.contains(&k) {
                 let i = usize::try_from(i64::try_from(k).ok()?.checked_add(joined.offset)?).ok()?;
                 let index = i.checked_sub(self.bases.start)?;
-                placements.push(Placement { window: in_window(pair.rpos)?, index });
+                reverse.push(Placement { window: in_window(pair.rpos)?, index });
             }
+        }
+        // An alignment reads its bases in reference order, so each mate's
+        // placements are in order and one merge orders them all.
+        let mut placements = Vec::with_capacity(forward.len() + reverse.len());
+        let (mut forward, mut reverse) =
+            (forward.into_iter().peekable(), reverse.into_iter().peekable());
+        while let Some(next) = match (forward.peek(), reverse.peek()) {
+            (Some(f), Some(r)) if r < f => reverse.next(),
+            (Some(_), _) => forward.next(),
+            (None, _) => reverse.next(),
+        } {
+            placements.push(next);
         }
         Some(placements)
     }
