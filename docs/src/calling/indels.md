@@ -20,7 +20,7 @@ Two reads whose aligned bases run at least 12 bases past each other's start face
 A registered pair is joined into one read, so each base of the molecule counts once and a repeat tract that one read ends in is still seen whole through the other; bases past a read's partner's start, adapter in a pair whose fragment is shorter than a read, are left out.
 In a pair whose reverse read was trimmed at its 5' end before alignment the forward read's genomic bases past it are left out as well.
 A joined read that none of the cluster's haplotypes can explain, such as one carrying an indel that is not a candidate, is left out of the cluster with its pair.
-Where the two reads disagree, the base with the higher quality is taken, or neither when they are equal.
+A base both reads show is scored at a quality that combines theirs: where they agree, the sum of the two qualities plus 5 (two independent errors would have to agree on one of three wrong bases), but no higher than Q38, the rate at which both reads of a pair agree on a wrong base in our TAPS libraries, and never lower than the better read's own; where they disagree, the base with the higher quality at the difference of the two qualities, or neither when they are equal.
 A pair that does not register is scored as the read reaching further, or as two reads when they share no base.
 `--keep-overlapping-reads` scores both reads whole instead.
 Only reads with a mapping quality of at least the `call` minimum and a known strand are used.
