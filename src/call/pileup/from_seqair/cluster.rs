@@ -77,6 +77,7 @@ use crate::{
     },
     metrics::PileupMetrics,
     sequence::{RastairReadExtras, Segment},
+    utils::MappingQualityExt,
     vcf::CpgSide,
 };
 use seqair::bam::{
@@ -311,7 +312,8 @@ pub(super) struct PlacedRead<'store> {
     pub(super) end: Pos0,
     pub(super) bases: Range<usize>,
     pub(super) joined: Option<Joined<'store>>,
-    /// The lower of the mates' once joined: a pair is mismapped when either is.
+    /// The lower of the mates' once joined, an unavailable one read as
+    /// unique (`or_unique`): a pair is mismapped when either is.
     mapq: MappingQuality,
 }
 
@@ -562,7 +564,7 @@ impl<'store> PlacedRead<'store> {
         };
         let adapter = Offset::new(i64::try_from(self.bases.end - forward_bases.end).ok()?);
         let forward_last = self.end.checked_sub_offset(adapter)?;
-        let mapq = [self.mapq, reverse.mapq].into_iter().min_by_key(|mapq| mapq.as_byte())?;
+        let mapq = [self.mapq, reverse.mapq].into_iter().min_by_key(|mapq| mapq.or_unique())?;
         Some(Self {
             end: if end > forward_bases.end { forward_last.max(reverse.end) } else { forward_last },
             bases: forward_bases,
@@ -624,7 +626,7 @@ impl<'store> PlacedFragment<'store> {
             return None;
         }
         let first = self.reads.first()?;
-        let mapq = self.reads.iter().map(|read| read.mapq).min_by_key(|mapq| mapq.as_byte())?;
+        let mapq = self.reads.iter().map(|read| read.mapq).min_by_key(|mapq| mapq.or_unique())?;
         Some(HaplotypeFragment::new(mates, first.rec.qname_hash().map(FragmentId::of), mapq))
     }
 }
