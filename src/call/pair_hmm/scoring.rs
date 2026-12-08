@@ -4,7 +4,14 @@
 //! Gaps open at a quality that falls with the repetitions of the tandem run
 //! a read base sits in ([`gap_open_qual`]), the shape of compair's
 //! `PcrIndelModel` but with homopolymers on their own curve, fitted with
-//! `rastair stutter`. [`prepare`] builds the cluster,
+//! `rastair stutter`. A gap's further bases extend at GATK's Q10, except in
+//! dinucleotide runs, where a further whole unit costs the two-unit over
+//! one-unit slip ratio `rastair stutter` measures (`dinucleotide_extension`).
+//! In homopolymers the measured ratio falls from Q10 at 11 repetitions to Q5
+//! at 16, but compair has one extension track for insertions and deletions,
+//! and pricing it there won deletions and lost insertion hets of 10 to 12
+//! repetitions; separate tracks would be the way to try it again.
+//! [`prepare`] builds the cluster,
 //! haplotypes, reads and bands; [`Prepared::align`] runs the CPU kernel and
 //! [`Prepared::push`] / [`Prepared::finish_gpu`] the GPU one, both through
 //! `rows`. In an all-substitution cluster a haplotype carrying a divergent CpG
@@ -62,7 +69,8 @@ struct RepeatCurve {
 /// to 100 ng): about Q36 per base at 7 repetitions, Q27 at 9. The curve
 /// reaches the floor at 10, where the measured rate is still Q24.5 (Q22.6 at
 /// 11), and the floor is below the measured Q21–22 from 12 on: a floor of 22
-/// cost 0.01 deletion F1 at 26x, for a reason not yet known.
+/// cost 0.01 deletion F1 at 26x, for a reason not yet known; pricing two-unit
+/// slips as measured did not stop the loss.
 const HOMOPOLYMER: RepeatCurve = RepeatCurve { floor: 20, rate: 4.4 };
 
 /// Deletions of units of two to [`MAX_UNIT`] bases, fitted to dinucleotides:
@@ -107,16 +115,31 @@ pub(crate) fn gap_open_qual(gap: Gap, unit: usize, repeats: usize) -> BaseQualit
     .at(repeats)
 }
 
-/// Each read base's insertion and deletion gap-open quality: the lowest any
-/// tandem run through it gives, each run counted at its primitive unit only
-/// (twelve `A`s are a homopolymer, not also six `AA`s). A read that needs a
-/// deletion against a haplotype is one unit shorter than the template there,
-/// and one that needs an insertion one longer, so the deletion track takes
-/// the run's repetitions plus one and the insertion track minus one: each
-/// slip at the template's length, as `rastair stutter` measures it.
-fn fill_gap_open(bases: &[Base], insertion: &mut [BaseQuality], deletion: &mut [BaseQuality]) {
+/// Each read base's insertion and deletion gap-open quality and its gap
+/// extension: the lowest any tandem run through it gives, each run counted at
+/// its primitive unit only (twelve `A`s are a homopolymer, not also six
+/// `AA`s). A read that needs a deletion against a haplotype is one unit
+/// shorter than the template there, and one that needs an insertion one
+/// longer, so the deletion track takes the run's repetitions plus one and the
+/// insertion track minus one: each slip at the template's length, as
+/// `rastair stutter` measures it. A dinucleotide run's extension
+/// ([`dinucleotide_extension`]) moves both opens by [`open_compensation`].
+fn fill_gap_qualities(
+    bases: &[Base],
+    insertion: &mut [BaseQuality],
+    deletion: &mut [BaseQuality],
+    extension: &mut [BaseQuality],
+) {
     insertion.fill(gap_open_qual(Gap::Insertion, MAX_UNIT, 1));
     deletion.fill(gap_open_qual(Gap::Deletion, MAX_UNIT, 1));
+    extension.fill(GAP_EXTEND_QUAL);
+    let lower = |track: &mut [BaseQuality], run: &std::ops::Range<usize>, quality: BaseQuality| {
+        for slot in track.iter_mut().take(run.end).skip(run.start) {
+            if quality.as_byte() < slot.as_byte() {
+                *slot = quality;
+            }
+        }
+    };
     for unit in 1..=MAX_UNIT {
         let mut i = unit;
         while i < bases.len() {
@@ -136,24 +159,68 @@ fn fill_gap_open(bases: &[Base], insertion: &mut [BaseQuality], deletion: &mut [
                 .filter(|d| unit % d == 0)
                 .all(|d| motif.iter().zip(motif.iter().skip(d)).any(|(a, b)| a != b));
             if repeats > 1 && primitive {
+                let further =
+                    if unit == 2 { dinucleotide_extension(repeats) } else { GAP_EXTEND_QUAL };
+                let compensation = open_compensation(unit, further);
                 for (track, gap, template) in [
                     (&mut *insertion, Gap::Insertion, repeats - 1),
                     (&mut *deletion, Gap::Deletion, repeats + 1),
                 ] {
-                    let quality = gap_open_qual(gap, unit, template);
-                    for slot in track.iter_mut().take(run.end).skip(run.start) {
-                        if quality.as_byte() < slot.as_byte() {
-                            *slot = quality;
-                        }
-                    }
+                    lower(
+                        track,
+                        &run,
+                        compensated(gap_open_qual(gap, unit, template), compensation),
+                    );
                 }
+                lower(extension, &run, further);
             }
             i = end + 1;
         }
     }
 }
 
-/// Gap extension everywhere (GATK's).
+/// The gap extension at a base of a read's dinucleotide run of `repeats`
+/// units. A further whole unit of a slip costs two extensions, and
+/// `rastair stutter` measures a two-unit slip at Q10 of a one-unit one at 6
+/// and 7 template repetitions, Q8.7 at 8, Q7.4 at 9 and Q5 from 11 (aaf, cc6
+/// and a 1 ng library; a 100 ng and a 5base library slip 2–3 Phred less).
+/// The run is looked up as the template of a read two units shorter, which is
+/// exact for two-unit deletions and prices two-unit insertions as at a
+/// template four units longer: the extension is one track for both.
+/// Shorter runs keep [`GAP_EXTEND_QUAL`]; the same pricing in homopolymers
+/// lost insertion hets of 10 to 12 repetitions.
+fn dinucleotide_extension(repeats: usize) -> BaseQuality {
+    BaseQuality::from_byte(match repeats + 2 {
+        ..6 => GAP_EXTEND_QUAL.as_byte(),
+        6..=7 => 5,
+        8..=9 => 4,
+        _ => 3,
+    })
+}
+
+/// Phred added to a run's gap opens so that a one-unit slip (the open, the
+/// unit's further bases at `extension` and the exit at `1 - extension`, as
+/// compair charges them) keeps the chance the open curves were fitted to with
+/// [`GAP_EXTEND_QUAL`].
+#[expect(clippy::cast_precision_loss, reason = "a unit is at most MAX_UNIT")]
+fn open_compensation(unit: usize, extension: BaseQuality) -> f64 {
+    let fitted = f64::from(GAP_EXTEND_QUAL.as_byte());
+    let quality = f64::from(extension.as_byte());
+    let error = |q: f64| 10_f64.powf(-q / 10.0);
+    (unit - 1) as f64 * (fitted - quality)
+        - 10.0 * ((1.0 - error(fitted)) / (1.0 - error(quality))).log10()
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "rounded and clamped into 0..=93 first"
+)]
+fn compensated(open: BaseQuality, compensation: f64) -> BaseQuality {
+    BaseQuality::from_byte((f64::from(open.as_byte()) + compensation).round().clamp(0.0, 93.0) as u8)
+}
+
+/// Gap extension outside dinucleotide runs (GATK's).
 const GAP_EXTEND_QUAL: BaseQuality = BaseQuality::from_byte(10);
 
 /// What a base without a quality (`0xff` in BAM) is scored at.
@@ -259,8 +326,8 @@ impl HaplotypeRead {
             vec![BaseQuality::UNAVAILABLE; bases.len()],
             vec![BaseQuality::UNAVAILABLE; bases.len()],
         );
-        fill_gap_open(bases, &mut insertion, &mut deletion);
-        let gap = vec![GAP_EXTEND_QUAL; bases.len()];
+        let mut gap = vec![BaseQuality::UNAVAILABLE; bases.len()];
+        fill_gap_qualities(bases, &mut insertion, &mut deletion, &mut gap);
         let read = Read::new(bases, &quals, &insertion, &deletion, &gap, strand)?;
         Ok(Self { read, offset, mates: Mates::One })
     }
@@ -882,10 +949,7 @@ mod tests {
 
     #[test]
     fn a_homopolymer_takes_its_own_curve_at_the_templates_length() {
-        let bases: Vec<Base> = b"CGAAAAAAAAGT".iter().map(|&b| Base::from(b)).collect();
-        let (mut insertion, mut deletion) =
-            (vec![BaseQuality::from_byte(0); 12], vec![BaseQuality::from_byte(0); 12]);
-        fill_gap_open(&bases, &mut insertion, &mut deletion);
+        let [insertion, deletion, _] = gap_qualities(b"CGAAAAAAAAGT");
         assert_eq!(deletion.get(2..10), Some(&[HOMOPOLYMER.at(9); 8][..]));
         assert_eq!(insertion.get(2..10), Some(&[HOMOPOLYMER.at(7); 8][..]));
         assert_eq!(deletion.first(), Some(&BaseQuality::from_byte(GAP_OPEN - 1)));
@@ -893,12 +957,12 @@ mod tests {
 
     #[test]
     fn a_dinucleotide_run_takes_the_longer_units_curve() {
-        let bases: Vec<Base> = b"GACACACACACAG".iter().map(|&b| Base::from(b)).collect();
-        let (mut insertion, mut deletion) =
-            (vec![BaseQuality::from_byte(0); 13], vec![BaseQuality::from_byte(0); 13]);
-        fill_gap_open(&bases, &mut insertion, &mut deletion);
-        assert_eq!(deletion.get(1..12), Some(&[LONGER_UNIT_DELETIONS.at(6); 11][..]));
-        assert_eq!(insertion.get(1..12), Some(&[LONGER_UNIT_INSERTIONS.at(4); 11][..]));
+        let [insertion, deletion, _] = gap_qualities(b"GACACACACACAG");
+        let shifted = open_compensation(2, dinucleotide_extension(5));
+        let deletion_open = compensated(LONGER_UNIT_DELETIONS.at(6), shifted);
+        let insertion_open = compensated(LONGER_UNIT_INSERTIONS.at(4), shifted);
+        assert_eq!(deletion.get(1..12), Some(&[deletion_open; 11][..]));
+        assert_eq!(insertion.get(1..12), Some(&[insertion_open; 11][..]));
     }
 
     /// The measured homopolymer curve at the repetitions `rastair stutter`
@@ -907,6 +971,65 @@ mod tests {
     fn the_homopolymer_curve_falls_to_its_floor_by_ten_repetitions() {
         let at: Vec<u8> = (5..=11).map(|r| HOMOPOLYMER.at(r).as_byte()).collect();
         assert_eq!(at, [41, 39, 36, 32, 27, 20, 20]);
+    }
+
+    fn gap_qualities(read: &[u8]) -> [Vec<BaseQuality>; 3] {
+        let bases: Vec<Base> = read.iter().map(|&b| Base::from(b)).collect();
+        let mut tracks = [(); 3].map(|()| vec![BaseQuality::UNAVAILABLE; bases.len()]);
+        let [insertion, deletion, extension] = &mut tracks;
+        fill_gap_qualities(&bases, insertion, deletion, extension);
+        tracks
+    }
+
+    /// Two-unit slips in dinucleotide runs as `rastair stutter` measures
+    /// them, and GATK's extension in homopolymers and outside runs.
+    #[test]
+    fn a_dinucleotide_run_extends_at_the_measured_two_unit_ratio() {
+        let at: Vec<u8> = (2..=12)
+            .map(|r| {
+                let read = format!("G{}T", "AC".repeat(r));
+                let [_, _, extension] = gap_qualities(read.as_bytes());
+                extension.get(1).expect("a run base").as_byte()
+            })
+            .collect();
+        assert_eq!(at, [10, 10, 5, 5, 4, 4, 3, 3, 3, 3, 3]);
+        let [_, _, extension] = gap_qualities(b"GCAAAAAAAAAAAAGT");
+        assert!(extension.iter().all(|&q| q == GAP_EXTEND_QUAL));
+    }
+
+    /// A one-unit slip in a dinucleotide run (open, one extension, exit)
+    /// keeps the chance the open curves were fitted to with the Q10
+    /// extension, within the half Phred that rounding the open leaves.
+    #[hegel::test]
+    fn a_dinucleotide_extension_keeps_the_one_unit_slip(tc: hegel::TestCase) {
+        use hegel::generators as gs;
+        let repeats = tc.draw(gs::integers::<usize>().min_value(2).max_value(MAX_REPEATS));
+        let (motif, left, right) = tc.draw(gs::sampled_from(
+            [
+                ("AC", "G", "T"),
+                ("CA", "G", "T"),
+                ("AG", "C", "T"),
+                ("GA", "C", "T"),
+                ("CT", "A", "G"),
+                ("TG", "A", "C"),
+            ]
+            .as_slice(),
+        ));
+        let read = format!("{left}{}{right}", motif.repeat(repeats));
+        let [insertion, deletion, extension] = gap_qualities(read.as_bytes());
+        let phred = |q: BaseQuality| f64::from(q.as_byte());
+        let at = |track: &[BaseQuality]| phred(*track.get(repeats).expect("a run base"));
+        let error = |q: f64| 10_f64.powf(-q / 10.0);
+        let slip = |open: f64, extension: f64| {
+            open - 10.0 * (error(extension) * (1.0 - error(extension))).log10()
+        };
+        for (track, gap, template) in
+            [(&insertion, Gap::Insertion, repeats - 1), (&deletion, Gap::Deletion, repeats + 1)]
+        {
+            let fitted = slip(phred(gap_open_qual(gap, 2, template)), phred(GAP_EXTEND_QUAL));
+            let priced = slip(at(track), at(&extension));
+            assert!((fitted - priced).abs() <= 0.5, "{gap:?} at {repeats}: {fitted} vs {priced}");
+        }
     }
 
     const WINDOW: &[u8] = b"ACGTTAGCATCGGATCCATGACTGATCGGCTAGCTTACGGATCCTAGGCTAAGCTTTTTTTTTTTTTGACTAGCATCGGATCGATCAGCTAGCTGATCGATGCTAGCTAGTC";

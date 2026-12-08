@@ -22,6 +22,7 @@ Calling:
 - Removed `--min-indel-depth`, `--indel-error-rate`, `--indel-max-mismatches` and `--indel-end-of-read-cutoff`.
 - The pair-HMM expects PCR stutter as often as TAPS libraries show it: in homopolymers of 6–9 bases 10–20 times less often than before, in dinucleotide and longer repeats more often, deletions more than insertions; a slipped read is priced at the tract's length in the sample rather than in the read.
   Indel F1 rises by 0.004–0.006 at 10x–26x (insertions and deletions alike) and stays put at 73x.
+- In dinucleotide repeats a read that slipped by two or more units is expected as often as libraries show it, where it was priced about ten times too rare; indel F1 rises by up to 0.002 at 26x, stays put at 73x and falls by 0.0006 at 10x.
 - The `indel_strand` FILTER is replaced by `low_indel_qual`.
 - The pair-HMM also re-scores the model's SNV candidates: alts the model scores at 0.005 or more, the two it scores highest at a position, are scored against the haplotypes, and a second set of forests in the bundled model scores them again with that evidence. On by default; `--snv-engine=false` scores with the first forests alone.
 - SNV genotypes come from the same pair-HMM; the read-count genotyper is gone. An SNV's `GT` is the likeliest genotype of its own `PL` among those carrying a called alt, so `GT`, `GQ` and `PL` agree.
