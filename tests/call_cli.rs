@@ -1707,6 +1707,261 @@ fn the_pair_hmm_calls_two_events_of_one_cluster() -> Result<()> {
     Ok(())
 }
 
+/// The molecules carry the planted haplotypes. Only the alignment's gap
+/// placement differs by strand, including an inferred deletion at a column
+/// with no CIGAR support and two ends of a repeat in adjacent segment cores.
+#[test]
+fn joint_placement_reconstructs_two_missing_alleles_and_removes_a_duplicate() -> Result<()> {
+    use utils::scenario::{Hap, Scenario, Strand};
+    let tract = b"TAAACACACACACACACACACACACACACACACACACACGTAT";
+    let mut scenario = Scenario::new(2400)
+        .reference_at(197, b"CAGAGCGTGT")
+        .insertion(200, b"GCG", Hap::Two)
+        .shift_gap(200, Strand::Bottom, -1)
+        .reference_at(596, b"CTGACATGTGT")
+        .deletion(600, 2, Hap::Two)
+        .shift_gap(600, Strand::Top, -2)
+        .shift_gap(600, Strand::Bottom, 1)
+        .reference_at(994, tract)
+        .shift_gap(996, Strand::Bottom, 33)
+        .methylated(Hap::One)
+        .methylated(Hap::Two);
+    for hap in Hap::BOTH {
+        scenario = scenario.deletion(996, 4, hap);
+    }
+    for start in [155, 555, 975] {
+        scenario = scenario.balanced(start, start + 250, 10);
+    }
+    let reconstructed = call_scenario(&scenario, &[])?;
+    let segmented = call_scenario(&scenario, &["--segment-max-length", "1000"])?;
+    let expected = [
+        (201, "A", "AGCG", "PASS", "0/1"),
+        (601, "CAT", "C", "PASS", "0/1"),
+        (997, "AACAC", "A", "PASS", "1/1"),
+    ];
+    assert_eq!(indel_records(&reconstructed), expected);
+    assert_eq!(indel_records(&segmented), expected);
+    let all = call_scenario(&scenario, &["--all"])?;
+    let shuffled = call_scenario(&scenario.shuffled(107), &["--all"])?;
+    let records = |vcf: &str| -> Vec<String> {
+        vcf.lines()
+            .filter(|line| !line.starts_with('#'))
+            .filter(|line| {
+                let mut fields = line.split('\t').skip(3);
+                fields.next().is_some_and(|s| s.len() > 1)
+                    || fields.next().is_some_and(|s| s.len() > 1)
+            })
+            .map(str::to_owned)
+            .collect()
+    };
+    assert_eq!(records(&all), records(&shuffled));
+    assert_eq!(
+        indel_records(&all).into_iter().filter(|record| record.3 == "PASS").collect::<Vec<_>>(),
+        expected
+    );
+    for line in records(&all) {
+        let gt = format_field(&line, "GT").expect("genotype");
+        let pl = format_field(&line, "PL")
+            .expect("likelihoods")
+            .split(',')
+            .map(str::parse::<u32>)
+            .collect::<Result<Vec<_>, _>>()?;
+        let ad = info_field(&line, "AD")
+            .expect("allele depths")
+            .split(',')
+            .map(str::parse::<u32>)
+            .collect::<Result<Vec<_>, _>>()?;
+        let dp = format_field(&line, "DP").expect("depth").parse::<u32>()?;
+        assert_eq!(pl.len(), 3);
+        assert_eq!(ad.len(), 2);
+        assert!(ad.iter().sum::<u32>() <= dp);
+        if gt != "0/0" {
+            assert_eq!(pl.get(if gt == "1/1" { 2 } else { 1 }), Some(&0));
+        }
+    }
+    Ok(())
+}
+
+/// Each reconstructed insertion has a second heterozygous edit in the same
+/// scored region. Their phase comes from the molecules carrying both events.
+#[test]
+fn reconstructing_an_insertion_preserves_a_linked_indel_in_cis_or_trans() -> Result<()> {
+    use utils::scenario::{Hap, Scenario, Strand};
+    for hap in Hap::BOTH {
+        let scenario = Scenario::new(1000)
+            .reference_at(297, b"CAGAGCGTGT")
+            .insertion(300, b"GCG", Hap::Two)
+            .shift_gap(300, Strand::Bottom, -1)
+            .reference_at(315, b"AGTC")
+            .deletion(315, 2, hap)
+            .methylated(Hap::One)
+            .methylated(Hap::Two)
+            .balanced(255, 290, 12);
+        let output = call_scenario(&scenario, &[])?;
+        let records = indel_records(&output);
+        let [ins, del] = records.as_slice() else { panic!("expected two indels: {records:?}") };
+        assert_eq!((ins.0, ins.1, ins.2, ins.3), (301, "A", "AGCG", "PASS"));
+        assert_eq!((del.0, del.1, del.2, del.3), (316, "AGT", "A", "PASS"));
+        assert!(["0|1", "1|0"].contains(&ins.4) && ["0|1", "1|0"].contains(&del.4), "{records:?}");
+        assert_eq!(ins.4 == del.4, hap == Hap::Two, "{records:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn rotating_a_cigar_gap_preserves_the_reconstructed_genotype() -> Result<()> {
+    use utils::scenario::{Hap, Scenario, Strand};
+    let scenario = Scenario::new(900)
+        .reference_at(297, b"CAGAGCGTGT")
+        .insertion(300, b"GCG", Hap::Two)
+        .shift_gap(300, Strand::Bottom, -1)
+        .methylated(Hap::Two)
+        .balanced(255, 505, 12);
+    let expected = [(301, "A", "AGCG", "PASS", "0/1")];
+    for sample in [scenario.clone(), scenario.shift_gap(300, Strand::Top, 1)] {
+        let vcf = call_scenario(&sample, &[])?;
+        assert_eq!(indel_records(&vcf), expected);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_reconstructed_placement_cannot_displace_an_observed_candidate() -> Result<()> {
+    use utils::scenario::{Hap, Scenario, Strand};
+    let scenario = Scenario::new(900)
+        .reference_at(297, b"CAGAGCGTGT")
+        .insertion(300, b"GCG", Hap::Two)
+        .shift_gap(300, Strand::Bottom, -1)
+        .reference_at(313, b"AGTC")
+        .deletion(313, 2, Hap::One)
+        .reference_at(327, b"ATAT")
+        .insertion(327, b"GC", Hap::Two)
+        .methylated(Hap::One)
+        .methylated(Hap::Two)
+        .balanced(255, 290, 12);
+    let vcf = call_scenario(&scenario, &["--all"])?;
+    assert_eq!(
+        indel_records(&vcf),
+        [
+            (300, "G", "GAGC", "PASS", "0/1"),
+            (301, "A", "AGTG", "PASS", "0/1"),
+            (314, "AGT", "A", "low_indel_qual", "0/0"),
+            (328, "A", "AGC", "PASS", "1/1"),
+        ]
+    );
+    Ok(())
+}
+
+/// Converted CpGs in a repeat can occur on molecules of either genotype.
+#[test]
+fn joint_placement_preserves_a_single_strand_indel_and_a_reference_repeat() -> Result<()> {
+    use utils::scenario::{Hap, Scenario, Strand};
+    let scenario = Scenario::new(1400)
+        .reference_at(297, b"CAGAGCGTGT")
+        .insertion(300, b"GCG", Hap::Two)
+        .reference_at(690, b"ACACACACACACACACACACACACACACACACG")
+        .methylated(Hap::One)
+        .methylated(Hap::Two)
+        .pairs(Hap::One, Strand::Top, 245, 15)
+        .pairs(Hap::Two, Strand::Top, 245, 15)
+        .balanced(645, 700, 10);
+    let vcf = call_scenario(&scenario, &[])?;
+    assert_eq!(indel_records(&vcf), [(301, "A", "AGTG", "PASS", "0/1")]);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires RASTAIR_REPLAY_BAM (HG001 report BAM) and RASTAIR_REPLAY_FASTA"]
+fn hg001_joint_placement_recovers_the_two_hets_and_leaves_chr14_unresolved() -> Result<()> {
+    let folder = TempDir::new()?;
+    let bam = std::env::var_os("RASTAIR_REPLAY_BAM").ok_or_else(|| eyre!("missing report BAM"))?;
+    let fasta =
+        std::env::var_os("RASTAIR_REPLAY_FASTA").ok_or_else(|| eyre!("missing report FASTA"))?;
+    let regions = "chr3:63963806-63964406 chr3:143429463-143430063 chr4:105257995-105258595 chr14:81315218-81315818";
+    let path = folder.path().join("calls.vcf");
+    rastair()
+        .args(["call", "--all", "-l", regions, "-r"])
+        .arg(&fasta)
+        .arg("-o")
+        .arg(&path)
+        .arg(&bam)
+        .succeeds()?;
+    let vcf = std::fs::read_to_string(path)?;
+    let indels = indel_records(&vcf);
+    assert!(indels.contains(&(81315518, "A", "ACGC", "low_indel_qual", "0/0")));
+    let called: Vec<_> = indels.into_iter().filter(|r| r.3 == "PASS").collect();
+    assert_eq!(
+        called,
+        [
+            (63964073, "AACAC", "A", "PASS", "1/1"),
+            (143429763, "A", "AGCG", "PASS", "0/1"),
+            (105258297, "CAT", "C", "PASS", "0/1")
+        ]
+    );
+    Ok(())
+}
+
+/// The two CIGAR gaps fall on opposite sides of a BAM index leaf boundary.
+#[test]
+fn a_repeat_placement_spanning_two_seqair_stores_has_one_owner() -> Result<()> {
+    use seqair::reader::SegmentOptions;
+    use seqair_types::Pos0;
+    use std::num::{NonZeroU32, NonZeroU64};
+    use utils::scenario::{CONTIG, Hap, Scenario, Strand};
+
+    let anchor = 16_382;
+    let mut sample = Scenario::new(34_000)
+        .reference_at(anchor - 2, b"TAAACACACACACACACACACACACACACACACACACACGTAT")
+        .shift_gap(anchor, Strand::Bottom, 33)
+        .methylated(Hap::One)
+        .methylated(Hap::Two)
+        .balanced(15_900, 16_100, 12)
+        .balanced(16_860, 17_100, 12)
+        .balanced(anchor - 22, anchor + 180, 10);
+    for hap in Hap::BOTH {
+        sample = sample.deletion(anchor, 4, hap);
+    }
+    let dir = TempDir::new()?;
+    let fasta = sample.write_fasta(dir.path())?;
+    let small = dir.path().join("reads.bam");
+    sample.write_bam(&small)?;
+    // BAI merges small leaf bins into a parent. Padding a neutral auxiliary
+    // field in stored BGZF blocks gives each leaf its own index extent.
+    use rust_htslib::bam::{self, CompressionLevel, Format, Header, Read as _, record::Aux};
+    let bam = dir.path().join("indexed.bam");
+    let mut input = bam::Reader::from_path(&small)?;
+    let mut writer =
+        bam::Writer::from_path(&bam, &Header::from_template(input.header()), Format::Bam)?;
+    writer.set_compression_level(CompressionLevel::Uncompressed)?;
+    let padding = "x".repeat(2048);
+    for record in input.records() {
+        let mut record = record?;
+        record.push_aux(b"ZZ", Aux::String(&padding))?;
+        writer.write(&record)?;
+    }
+    drop(writer);
+    bam::index::build(&bam, None, bam::index::Type::Bai, 1)?;
+    let readers = seqair::Readers::open(&bam, &fasta)?;
+    let end = Pos0::try_from(33_999_u32)?;
+    let opts = SegmentOptions::new(NonZeroU32::MAX).with_max_bytes(NonZeroU64::MIN);
+    let parts = readers.segments((CONTIG, (Pos0::ZERO..=end).into()), opts)?;
+    let starts: Vec<_> = parts.map(|p| p.core_span().start.as_u32()).collect();
+    assert!(starts.contains(&16_384), "sub-segment starts {starts:?}");
+    for bytes in ["0", "1"] {
+        let path = dir.path().join(format!("calls-{bytes}.vcf"));
+        rastair()
+            .args(["call", "--segment-max-bytes", bytes, "-r"])
+            .arg(&fasta)
+            .arg(&bam)
+            .arg("-o")
+            .arg(&path)
+            .succeeds()?;
+        let vcf = std::fs::read_to_string(path)?;
+        assert_eq!(indel_records(&vcf), [(anchor + 1, "AACAC", "A", "PASS", "1/1")]);
+    }
+    Ok(())
+}
+
 /// Every indel record of `vcf`: position, REF, ALT, FILTER and GT.
 fn indel_records(vcf: &str) -> Vec<(usize, &str, &str, &str, &str)> {
     vcf.lines()

@@ -122,6 +122,7 @@ pub struct IndelObservation {
 struct SpellingGroup {
     key: IndelAllele,
     total: u32,
+    strand_balance: i64,
     votes: SmallVec<TwinVotes, 4>,
 }
 
@@ -197,12 +198,17 @@ impl IndelCounts {
                 None => {
                     let votes =
                         key.twin_positions(flanks).into_iter().map(TwinVotes::new).collect();
-                    groups.push(SpellingGroup { key, total: 0, votes });
+                    groups.push(SpellingGroup { key, total: 0, strand_balance: 0, votes });
                     groups.len() - 1
                 }
             };
             let Some(group) = groups.get_mut(index) else { continue };
             group.total += 1;
+            group.strand_balance += match observed.strand {
+                Some(Strand::OT) => 1,
+                Some(Strand::OB) => -1,
+                None => 0,
+            };
             let literal = observed.allele.inserted();
             for votes in &mut group.votes {
                 let position = votes.position;
@@ -232,7 +238,11 @@ impl IndelCounts {
                     }
                     deletion @ IndelAllele::Deletion(_) => deletion,
                 };
-                IndelAlleleCounts { allele, total: group.total }
+                IndelAlleleCounts {
+                    allele,
+                    total: group.total,
+                    strand_balance: group.strand_balance,
+                }
             })
             .collect();
         Self { alleles }
@@ -243,6 +253,8 @@ impl IndelCounts {
 pub struct IndelAlleleCounts {
     pub allele: IndelAllele,
     pub total: u32,
+    /// OT observations minus OB observations. Only placement discovery uses this.
+    pub strand_balance: i64,
 }
 
 #[derive(Debug, Clone, Default)]

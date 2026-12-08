@@ -4,6 +4,26 @@ use crate::call::test_helpers::pos0;
 use seqair::bam::{MateRegistration, RecordIdx, RegistrationParams, UnpairedReason};
 use seqair_types::BaseQuality;
 
+/// At the chr14 CGC insertion, the shifted GCT and CCA spellings imply
+/// the allele the baseline already has, including its equivalent rotation.
+#[test]
+fn a_shifted_insertion_reconstructs_only_in_its_cpg_context() {
+    use crate::call::pileup::from_seqair::placement::{canonical, reconcile};
+    let seg = segment_at(100, b"CAGGTGACGATACTGGC");
+    let insertion = |pos, bases: &[u8]| Event {
+        anchor: pos0(pos),
+        allele: IndelAllele::Insertion(bases.iter().map(Base::from).collect()).into(),
+    };
+    let top = insertion(107, b"GCT");
+    let bottom = insertion(108, b"CCA");
+    let inferred = reconcile(&seg, &top, &bottom).and_then(|e| canonical(&seg, &e));
+    assert_eq!(inferred, Some(insertion(106, b"CGC")));
+    assert_eq!(reconcile(&seg, &bottom, &top), None);
+    assert_eq!(reconcile(&seg, &top, &insertion(108, b"CTA")), None);
+    let missing_flank = segment_at(107, b"CGATACTGGC");
+    assert_eq!(reconcile(&missing_flank, &top, &bottom), None);
+}
+
 /// Three reads insert `GA`, three do not; all six are scored, each
 /// under its own fragment.
 #[test]
@@ -84,7 +104,11 @@ fn indel_column(pos: u32, alleles: &[(IndelAllele, u32)]) -> PileupMetrics {
     let mut column = crate::call::tests::fixtures::column(pos, Base::A, &[], None, &[]);
     let alleles = alleles
         .iter()
-        .map(|(allele, total)| IndelAlleleCounts { allele: allele.clone(), total: *total })
+        .map(|(allele, total)| IndelAlleleCounts {
+            allele: allele.clone(),
+            total: *total,
+            strand_balance: 0,
+        })
         .collect();
     let counts = IndelCounts { alleles };
     column.indel_data = Some(Box::new(IndelData { counts, scored: None }));

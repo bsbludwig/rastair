@@ -24,6 +24,7 @@ mod candidates;
 mod cluster;
 mod column;
 mod gpu;
+pub(crate) mod placement;
 #[cfg(test)]
 mod tests;
 

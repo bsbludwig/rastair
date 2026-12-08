@@ -9,7 +9,7 @@ As of version 2.3.0, rastair will calling @indel:pl variants in the `call` workf
 Rastair uses a methylation-aware pair hidden Markov model (pairHMM) and haplotyping approach for indel calling.
 
 Indel positions at most 20 bases apart are called together, as one cluster: an aligner often spells one event differently in different reads, and one allele can carry two events close together.
-A cluster's candidates are its indel alleles with at least `--min-indel-ao` reads and 5% of the position's depth, the best supported first, at most four per cluster and at most two at one position.
+A cluster's initial candidates are its observed indel alleles with at least `--min-indel-ao` reads and 5% of the position's depth, the best supported first, at most four per cluster and at most two at one position.
 An inserted sequence is counted as the reads of both strands spell it together: TAPS reads a methylated CpG inside an insertion as `TG` on the top strand and `CA` on the bottom, and the three spellings of one insertion are one candidate, spelled from the strand that does not convert each base (the bottom strand's `C`, the top strand's `G`); a real `TG` or `CA` stays itself when the reads of that strand show it.
 Rastair builds a local haplotype for every combination of candidates one allele can carry: the reference, each candidate, and candidates at different positions together (two at the same position, or a deletion over another candidate's position, cannot be on the same allele).
 Every read covering the cluster is then aligned to each haplotype by a pairHMM that takes into a account the possibility of chemical conversion when calculating the probability of a read given a haplotype.
@@ -42,3 +42,13 @@ On chr12 of NA12878, indel calling reaches an F1 of 0.905 (insertions) and 0.923
 Indels have no strand filter and no @ML model, so `--ml` does not affect them.
 Under `--all`, an allele that was evaluated but not called is written as `0/0` with the `low_indel_qual` filter.
 Heterozygous indels are phased along with the SNVs (see [genotyping](genotyping.md#phasing)).
+
+## Joint placement across strands
+
+Rastair uses OT and OB reads together to resolve indels whose CIGAR placement differs across a converted CpG. Rastair compares the flanking sequences of two observed indels of the same length, up to 96 bp apart, when different strands predominate at their anchors. If the strand-specific differences can arise from conversion at CpGs on a shared edited sequence, Rastair scores that sequence alongside the original candidates and reference. Every diploid pair is evaluated on the same fragments. This can recover an insertion spelling or deletion anchor that neither strand supplies directly.
+
+Rastair keeps every observed candidate when building the joint window. If the full comparison exceeds 96 bp, four candidate events, or two events per anchor, or if the available reads do not span the candidates, the calls from the original clusters stand.
+
+A recovered allele can have alternate `AD=0`: an OT fragment can fit both the genomic allele and the OT spelling, and an OB fragment can fit both the genomic allele and the OB spelling. Together they can favor the genomic genotype even when no single fragment distinguishes its allele from every rival at that anchor.
+
+In the HG001 nominal 30× TAPS library aligned with DRAGEN, reconstruction raised indel F1 from 0.975192 to 0.976289 on 17 held-out autosomes. The gain was 0.1096 percentage points (paired genomic-block 95% interval 0.0995 to 0.1201).

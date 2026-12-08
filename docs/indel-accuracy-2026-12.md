@@ -205,3 +205,113 @@ Not measured; listed so the next attempt starts here rather than at steps 3 to 7
   rejected code; `tmp/bench/rastair-<arm>`: the binaries.
 - `tmp/bench/scratch/stutter_loci.txt`, `stutter_chr20_10mb*.tsv`: per-locus stutter counts
   and the two fitted tables for chr20:20-30 Mb.
+
+## Joint placement on the HG001 report BAMs
+
+Reconstruction (arm C) now runs on every `rastair call`. The arm names and the `--indel-placement` switch below describe the archived comparison binaries. The baseline already scores both strands against each diploid pair. The experiment changes which genomic placements the fragments can compare. It uses the original candidates and scores wherever the two strand-specific spellings cannot be reconciled or a regional comparison exceeds the limits. The limit is 96 bp for the anchor span and edit length, with four candidate events and two per anchor. The same pair-HMM, conversion model, gap penalties, MAPQ treatment and tenfold event threshold apply throughout.
+
+### Four reported loci
+
+In the diagnostic replay the GIAB edit was offered alongside the CIGAR alternatives. The entries below are log10 likelihood margins for the **correct diploid genotype** over its best competing genotype, including the caller's artefact alternatives. Independent production calls used only the BAM and reference for discovery.
+
+| GRCh38 anchor and truth | OT / OB fragments | OT only | OB only | Joint | Production reconstruction |
+| --- | ---: | ---: | ---: | ---: | --- |
+| chr3:143429763 `A>AGCG`, het | 10 / 17 | −1.27 | −2.23 | +2.35 | PASS 0/1, QUAL 23 |
+| chr4:105258297 `CAT>C`, het | 22 / 19 | −3.82 | −1.91 | +2.07 | PASS 0/1, QUAL 21 |
+| chr14:81315518 `A>ACGC`, hom-alt | 14 / 21 | −2.45 | −6.35 | −0.17 | Filtered. The correct homozygote loses to a compound genotype. |
+| chr3:63964073 `AACAC>A`, hom-alt | 20 / 18 | +4.53 | −0.56 | +5.16 | PASS 1/1. The second call 33 bp away disappears. |
+
+At chr3:143429763, OT supplies `+GTG` and OB supplies `+AGC` one base left. The baseline calls the OB spelling. Placing both edits on the same flanks reconstructs `+GCG`, which makes the heterozygote about 223 times likelier than its best rival. With total depth fixed at ten fragments, the true pair won **95 of 100** five-OT/five-OB draws, versus **0 of 100** with either strand alone. The corresponding win counts at chr4 were **99/100, 0/100 and 0/100** at 18 fragments. At chr14 only **45/100** mixed draws selected the correct dosage. These draws overlap and describe sensitivity to fragment composition.
+
+At chr3:63964073, seven OB fragments had their CIGAR deletion at the false right anchor. Each fit the true left deletion about 3.11 log10 units better than reference, while preferring the right deletion to the left by only 0.32. The joint genotype can explain these fragments with one real left deletion. Widening the CPU band to 256 preserved the best joint genotype at all four sites. For the first three the displayed joint margin stayed the same to four decimals. For the tract it moved from 5.1619 to 5.1616.
+
+The archived replay records the original CIGAR anchors, haplotype likelihoods and each fragment's contribution to the best diploid pair versus its runner-up. Summing the strand-specific contributions reproduced the joint likelihood. Regrouping the baseline fragment rows reproduced the event margins and diploid scores within 1e−8. [Replay output](</users/ludwig/ikb109/sharedscratch/placement-WVAyumyf/suite/verified-oracle.log>)
+
+### Development and arm selection
+
+Five development autosomes (3, 4, 12, 14 and 20) included all four hand-picked examples. All arms used the same DRAGEN-aligned nominal 30× TAPS library. Counts are from the genotype-level aardvark JointIndel row.
+
+| Arm | Recall | Precision | F1 | Truth FN | Query FP |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Frozen baseline A | 0.974526 | 0.979612 | 0.977063 | 3,135 | 2,490 |
+| B, common window with observed placements | 0.974502 | 0.980591 | 0.977537 | 3,138 | 2,368 |
+| C, add reconstructed placements | 0.975062 | 0.981133 | 0.978088 | 3,069 | 2,302 |
+| D, also require group and exact-pair resolution | 0.975062 | 0.980771 | 0.977908 | 3,069 | 2,347 |
+
+Arm C qualified on both recall and precision and had the highest F1. Its binary, budgets and mode were frozen before running the 17 held-out autosomes. Development produced 2,362 triggered region evaluations per arm, including segment overlaps. B retained baseline in 25, C in 39, and D in 337 (124 failed a budget or group constraint and 213 lacked a resolved verdict). The successful and attempted regional matrices used 5,804 / 5,881 / 5,541 candidate entries and 108,859 / 108,309 / 104,257 overlapping input alignment records in B / C / D, respectively. The accepted regional matrices contained 82,112 / 81,703 / 71,802 fragment rows. A fragment can contribute to successive regions or segment overlaps.
+
+The development comparison fixed 70 truth FN and 189 query FP and introduced four FN and one FP. One regression was chr12:39058826. The baseline called both real deletion lengths as `1/2`, plus a false deletion 37 bp away. C removed the distant call but called the shorter deletion homozygous. At chr3:2917350, outside the GIAB padded tandem-repeat track, C corrected the insertion from `G>GGGAGAT` to the truth `G>GGGAGAC`. These counts compare error records within the union of the two runs' comparison-region spans. [Development differences](</users/ludwig/ikb109/sharedscratch/placement-WVAyumyf/dev-changes.tsv>)
+
+### Held-out and whole-autosome results on DRAGEN alignments
+
+On the 17 held-out autosomes, genotype-aware indel F1 increased by **0.10963 percentage points** (paired 95% interval **0.09953 to 0.12006**, 427 genomic blocks). Recall and precision both improved. The paired estimate on all 22 autosomes was +0.10787 points (95% interval 0.09899 to 0.11694). [Paired results](</users/ludwig/ikb109/sharedscratch/placement-WVAyumyf/dragen-paired.log>)
+
+| Set | Arm | Recall | Precision | F1 | Truth FN | Query FP |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 17 held-out autosomes | Baseline | 0.972289 | 0.978113 | 0.975192 | 10,306 | 8,073 |
+| 17 held-out autosomes | Reconstruction | 0.972862 | 0.979740 | 0.976289 | 10,093 | 7,465 |
+| All autosomes | Baseline | 0.972845 | 0.978486 | 0.975657 | 13,441 | 10,563 |
+| All autosomes | Reconstruction | 0.973409 | 0.980086 | 0.976736 | 13,162 | 9,767 |
+
+Both indel classes contributed. The two rightmost columns give aardvark's genotype-error counts on the truth and query sides.
+
+| All autosomes | Recall, baseline → C | Precision, baseline → C | F1, baseline → C | Truth FN due to GT | Query FP due to GT |
+| --- | --- | --- | --- | ---: | ---: |
+| Insertions | 0.963138 → 0.963899 | 0.983209 → 0.984543 | 0.973070 → 0.974112 | 1,524 → 1,528 | 1,114 → 1,113 |
+| Deletions | 0.982022 → 0.982400 | 0.974140 → 0.975981 | 0.978065 → 0.979180 | 989 → 989 | 1,195 → 1,196 |
+| Joint indels | 0.972845 → 0.973409 | 0.978486 → 0.980086 | 0.975657 → 0.976736 | 2,513 → 2,517 | 2,309 → 2,309 |
+
+Every evaluation row of the fresh baseline reproduced the archived run exactly. With the feature disabled, every normalized autosomal VCF record and field matched the frozen binary (record SHA-256 `0494057122a56d3c36568247a80ec7fee75542824a39e1df2e7019b150c00ec7`). The calling jobs processed chr1–22, X and Y. Baseline and reconstruction respectively took 18m01s and 17m24s, with peak RSS of 3.57 and 3.62 GiB, on separate 32-core jobs. This single timing pair provides an operating cost, without establishing a speed difference. [Baseline timing](</users/ludwig/ikb109/sharedscratch/placement-WVAyumyf/A/timing.txt>) · [Reconstruction timing](</users/ludwig/ikb109/sharedscratch/placement-WVAyumyf/dragen-reconstruct/timing.txt>)
+
+#### Which calls changed
+
+Across 651 changed comparison regions on the held-out autosomes, C fixed **237 FN and 618 FP** and introduced **24 FN and 10 FP**. Across all autosomes it fixed 307 FN and 807 FP and introduced 28 FN and 11 FP. Error records are counted separately on the truth and query sides. Replacing one wrong allele with the correct allele can fix both types. Comparison-region IDs belong to each evaluator run, so regions were matched by the union of their genomic spans across both arms. [All changed DRAGEN error records](</users/ludwig/ikb109/sharedscratch/placement-WVAyumyf/dragen-changed.tsv>)
+
+| Held-out error records | CpG, inside repeat | Other, inside repeat | CpG, outside repeat | Other, outside repeat |
+| --- | ---: | ---: | ---: | ---: |
+| Fixed | 440 | 61 | 198 | 156 |
+| Introduced | 13 | 20 | 1 | 0 |
+
+For this table, an error record is CpG-adjacent if its REF or ALT, with two reference bases flanking each end, contains `CG`. Repeat membership tests its VCF anchor against GIAB's tandem-repeat and homopolymer track with the published 5 bp padding. The competing record in a shifted pair can have a different annotation.
+
+- Within a repeat at chr1:1030100, C replaced `GCA>G` one base left with the true `CAT>C` heterozygote. Both runs kept the neighboring real insertion. Outside the repeat track at chr1:6236627, C corrected the inserted spelling from `G>GGTTT` to `G>GGTTC`.
+- At chr1:61196898 the truth carries two different GT-repeat deletions. The baseline recovered both. C lost the longer deletion and called the shorter one homozygous. At chr8:117505372, outside the repeat track, the baseline's `A>AGTG` insertion two bases left and its neighboring `T>C` together matched the truth insertion `T>TGGC`. C removed the insertion and the remaining SNV became an evaluator FP.
+
+The two arms have identical sites and unphased genotypes for **all 3,804,456 normalized autosomal SNV alleles** on the DRAGEN BAM. Aardvark nevertheless classified ten more query SNVs as FP when the neighboring indel calls changed. The truth SNV TP and FN counts stayed identical. [Normalized SNV comparison](</users/ludwig/ikb109/sharedscratch/placement-WVAyumyf/dragen-snvs.log>)
+
+### bwa-mem3 sensitivity check
+
+The same frozen arm improved held-out F1 by **0.10711 percentage points** (95% interval **0.09707 to 0.11754**) when the same library was aligned with bwa-mem3. Held-out recall rose from 0.972552 to 0.973128 and precision from 0.976284 to 0.977855. On all autosomes F1 rose from 0.974915 to 0.975973, a gain of 0.10586 points (95% interval 0.09687 to 0.11488). [Paired results](</users/ludwig/ikb109/sharedscratch/placement-WVAyumyf/bwa-paired.log>)
+
+| All autosomes | Recall, baseline → C | Precision, baseline → C | F1, baseline → C | Truth FN due to GT | Query FP due to GT |
+| --- | --- | --- | --- | ---: | ---: |
+| Insertions | 0.964103 → 0.964847 | 0.981473 → 0.982803 | 0.972710 → 0.973742 | 1,502 → 1,510 | 1,051 → 1,049 |
+| Deletions | 0.981559 → 0.981967 | 0.972418 → 0.974167 | 0.976967 → 0.978051 | 1,011 → 1,010 | 1,182 → 1,184 |
+| Joint indels | 0.973075 → 0.973647 | 0.976761 → 0.978310 | 0.974915 → 0.975973 | 2,513 → 2,520 | 2,233 → 2,233 |
+
+Among the 17 held-out autosomes, 236 truth FN and 600 query FP were fixed, while 22 FN and 11 FP were introduced across 634 changed comparison regions. Across all autosomes the corresponding counts were 307 and 784 fixed, 24 and 11 introduced. All 3,871,110 normalized autosomal SNV alleles and their unphased genotypes matched. Aardvark counted eight additional query SNV FP under the revised haplotype matches. [All changed bwa-mem3 error records](</users/ludwig/ikb109/sharedscratch/placement-WVAyumyf/bwa-changed.tsv>) · [Normalized SNV comparison](</users/ludwig/ikb109/sharedscratch/placement-WVAyumyf/bwa-snvs.log>)
+
+On these 32-core jobs, baseline used 28m22s and 3.95 GiB peak RSS, and reconstruction used 27m53s and 3.93 GiB. These are repeat analyses of one HG001 library. The paired intervals quantify variation across its genomic blocks. [Baseline timing](</users/ludwig/ikb109/sharedscratch/placement-WVAyumyf/bwa-A/timing.txt>) · [Reconstruction timing](</users/ludwig/ikb109/sharedscratch/placement-WVAyumyf/bwa-reconstruct/timing.txt>)
+
+### Frequency and cost of regional rescoring
+
+These counts are per regional evaluation on chr1–22. The same fragment can occur in more than one region. A fallback preserves the entire baseline region. No autosomal reconstruction region failed the final score-window completeness check on either BAM.
+
+| Alignment | Triggered | Retained baseline | Scored | Candidate entries | Overlapping records | Scored fragment rows |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| DRAGEN | 10,164 | 172 (1.69%) | 9,992 | 25,357 | 468,259 | 353,143 |
+| bwa-mem3 | 10,269 | 202 (1.97%) | 10,067 | 25,838 | 476,935 | 358,643 |
+
+### Reproduction
+
+The frozen baseline is `2a0c9113f7f8fd05f23d9e42b6324072393812e7` (binary SHA-256 `e8a9b92cb6abb91d11e678f1e796a8d88e88c03d61d0515b362b7d6c6f23f576`). The experimental binary SHA-256 is `b6f22dc436e92bed1c5b1a902101885a4f5b515be4b943f60c367ac86f199372`. All accuracy runs used 32 CPU threads, the report's GRCh38 FASTA, HG001 v4.2.1 confident BED and truth VCF, and the report's `taps_30x_rep1` BAM for the named aligner. Calls were split and normalized with bcftools 1.18, retaining PASS or unfiltered records on chr1–22, and scored with aardvark `1.1.0-9ffb1c8`. Each arm's `timing.txt` contains its exact invocation. [Input paths](</users/ludwig/ikb109/sharedscratch/rastair2_paper/Code/indel_errors/config.sh>) · [Call and evaluation script](</users/ludwig/ikb109/sharedscratch/placement-WVAyumyf/bench.sh>) · [Frozen selection rule](</users/ludwig/ikb109/sharedscratch/placement-WVAyumyf/selection.txt>)
+
+The paired comparison checked all-autosome truth TP/FN and query TP/FP against the evaluator, joined 5 Mb blocks wherever a comparison region crossed a boundary in either arm, and resampled the paired confident blocks 10,000 times (seed 20261208). The intervals are percentile intervals for this genome and library. The archived source patch contains the comparison script. [Source patch](</users/ludwig/ikb109/sharedscratch/placement-WVAyumyf/implementation.patch>)
+
+The four report windows also ran on a Quadro RTX 6000. All three experimental arms produced identical complete indel VCF records on CPU and GPU, including the filtered records under `--all`. The GPU trace recorded 30 pair-HMM launches. [GPU trace](</users/ludwig/ikb109/sharedscratch/placement-WVAyumyf/gpu-37396687.log>)
+
+The final release binary adds fragment-count diagnostics and explicitly retains the baseline if the scorer drops a declared event at a window edge. Both are downstream of the frozen discovery, caps, likelihoods and thresholds. Its SHA-256 is `ee743acc0920f5a1eede02996b7614321732f702669f1ba5703d9e3ada58bafe`. The validation suite passed 904 active tests, including a deliberately split BAM index, shuffled inputs, read overlap, genuine linked indels on the same and opposite alleles, and whole-region fallback when the fifth candidate would displace a baseline candidate. Both optional HG001 tests were also run explicitly. [Source patch and binary fingerprints](</users/ludwig/ikb109/sharedscratch/placement-WVAyumyf/fingerprints.txt>) · [Source patch](</users/ludwig/ikb109/sharedscratch/placement-WVAyumyf/implementation.patch>) · [Test results](</users/ludwig/ikb109/sharedscratch/placement-WVAyumyf/suite/verified-nextest.log>)
+
+Replaying every triggered segment with the final release binary reproduced all VCF records and fields from the frozen experimental binary on both alignments (8,189 DRAGEN segments and 8,282 bwa-mem3 segments, including X and Y). The observed and resolved development controls also reproduced every record. [DRAGEN verification](</users/ludwig/ikb109/sharedscratch/placement-WVAyumyf/check-trigger-dragen-retry.log>) · [bwa-mem3 verification](</users/ludwig/ikb109/sharedscratch/placement-WVAyumyf/check-trigger-bwa-retry.log>)
+
+After removing the experiment switch, a plain `rastair call` reproduced all 13,180,060 VCF data records from arm C on the five development autosomes (chr3, chr4, chr12, chr14 and chr20). The four report windows also matched under `--all`, including filtered calls. [Development record hashes](</users/ludwig/ikb109/sharedscratch/placement-default-JvfqPksx/records.hashes>) · [Report-window record hashes](</users/ludwig/ikb109/sharedscratch/placement-default-JvfqPksx/loci.hashes>)

@@ -5,7 +5,8 @@
 //!
 //! 1. The column loop scores only the indel clusters and keeps each
 //!    sub-segment's engine (`PileupGuard::into_inner`) in [`HeldReads`],
-//!    returned with the columns by `call::segment_columns`.
+//!    used by `placements` to jointly score compatible OT/OB placements
+//!    and returned with the columns by `call::segment_columns`.
 //! 2. `process_segment` scores every alt with the model's top-level forests.
 //! 3. [`HeldReads::score_snv_clusters`] scores, as pair-HMM substitution
 //!    events, the alts whose first score is at least `CASCADE_MIN_SCORE`
@@ -389,7 +390,8 @@ pub fn get_pileups_held(
         }
     }
 
-    let kept = columns.finish(region.end)?;
+    let mut kept = columns.finish(region.end)?;
+    placements::rescore(readers, &segment, &mut kept, &held, params)?;
     Ok((segment, kept, held))
 }
 
@@ -535,6 +537,8 @@ impl<'s> Columns<'s> {
         }
     }
 }
+
+mod placements;
 
 #[cfg(test)]
 mod tests {

@@ -143,9 +143,9 @@ Only variants that pass all filters are written by default. Use `--all` to get a
 
 ###### **Indel Options:**
 
-* `--min-indel-ao <MIN_INDEL_AO>` — Minimum alternate observations for an indel allele to be scored
+* `--min-indel-ao <MIN_INDEL_AO>` — Minimum alternate observations for a CIGAR indel to seed a candidate
 
-   Reads (one per fragment) whose alignment carries the allele; at least 5% of the column's depth is required in any case. Of the alleles reaching it in a cluster of neighbouring columns, the four most reads carry are scored, at most two per column, and a scored allele is called only if the pair-HMM finds it present.
+   Each fragment counts once. The allele also needs at least 5% of the column's depth. A cluster admits the four best-supported candidates, at most two per column. Compatible OT and OB candidates can also nominate a genomic allele with no direct CIGAR observations.
 
   Default value: `2`
 

@@ -75,6 +75,8 @@ pub struct Scenario {
     variants: BTreeMap<usize, [u8; 2]>,
     /// Per anchor position, the indel each haplotype carries there.
     indels: BTreeMap<usize, [Option<Indel>; 2]>,
+    /// Where a strand's CIGAR puts a true gap, relative to the true anchor.
+    gap_shifts: Vec<(usize, Strand, i32)>,
     methylated: [bool; 2],
     templates: Vec<Template>,
     /// Read names are this followed by the template's index.
@@ -109,6 +111,7 @@ impl Scenario {
             reference,
             variants: BTreeMap::new(),
             indels: BTreeMap::new(),
+            gap_shifts: Vec::new(),
             methylated: [false; 2],
             templates: Vec::new(),
             read_name_prefix: "pair_".to_owned(),
@@ -217,6 +220,11 @@ impl Scenario {
         scenario
     }
 
+    pub fn shift_gap(mut self, anchor: usize, strand: Strand, shift: i32) -> Self {
+        self.gap_shifts.push((anchor, strand, shift));
+        self
+    }
+
     /// `copies` read pairs from each haplotype on each strand every `step`
     /// bases, the first starting at `from`, the last ending by `to`. From
     /// `from + INSERT + READ_LEN` to `to - INSERT - READ_LEN` a position lies
@@ -294,6 +302,7 @@ impl Scenario {
                 .map(|(&pos, bases)| (mirror(pos), bases.map(complement)))
                 .collect(),
             indels: BTreeMap::new(),
+            gap_shifts: Vec::new(),
             methylated: self.methylated,
             templates,
             read_name_prefix: self.read_name_prefix.clone(),
@@ -389,6 +398,31 @@ impl Scenario {
                     *n += 1;
                 }
                 _ => cigar.push(op),
+            }
+        }
+        for &(anchor, on, shift) in &self.gap_shifts {
+            if on != strand {
+                continue;
+            }
+            let mut pos = start;
+            for i in 0..cigar.len() {
+                let op = cigar.get(i).ok_or_eyre("missing CIGAR operation")?;
+                if pos == anchor + 1 && matches!(op, Cigar::Del(_) | Cigar::Ins(_)) {
+                    let window = i.checked_sub(1).and_then(|left| cigar.get_mut(left..=i + 1));
+                    if let Some([Cigar::Match(before), _, Cigar::Match(after)]) = window
+                        && let (Some(a), Some(b)) =
+                            (before.checked_add_signed(shift), after.checked_add_signed(-shift))
+                        && a > 0
+                        && b > 0
+                    {
+                        *before = a;
+                        *after = b;
+                    }
+                    break;
+                }
+                if matches!(op, Cigar::Match(_) | Cigar::Del(_)) {
+                    pos += usize::try_from(op.len())?;
+                }
             }
         }
         Ok((seq, CigarString(cigar.into())))

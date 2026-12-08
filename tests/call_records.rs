@@ -14,11 +14,6 @@ fn record_at(vcf: &str, pos: usize) -> Option<&str> {
         .find(|line| line.split('\t').nth(1) == Some(&pos))
 }
 
-/// An INFO value of a VCF data line, by key.
-fn info_field<'a>(line: &'a str, key: &str) -> Option<&'a str> {
-    line.split('\t').nth(7)?.split(';').find_map(|entry| entry.strip_prefix(key)?.strip_prefix('='))
-}
-
 fn integers(value: &str) -> Result<Vec<u32>> {
     value
         .split(',')
