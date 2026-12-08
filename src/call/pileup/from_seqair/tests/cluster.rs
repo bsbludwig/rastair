@@ -85,7 +85,11 @@ fn indel_column(pos: u32, alleles: &[(IndelAllele, u32)]) -> PileupMetrics {
     let mut column = crate::call::tests::fixtures::column(pos, Base::A, &[], None, &[]);
     let alleles = alleles
         .iter()
-        .map(|(allele, total)| IndelAlleleCounts { allele: allele.clone(), total: *total })
+        .map(|(allele, total)| IndelAlleleCounts {
+            allele: allele.clone(),
+            total: *total,
+            strands: default(),
+        })
         .collect();
     let counts = IndelCounts { alleles };
     column.indel_data = Some(Box::new(IndelData { counts, scored: None }));
@@ -93,7 +97,7 @@ fn indel_column(pos: u32, alleles: &[(IndelAllele, u32)]) -> PileupMetrics {
 }
 
 fn events_of(columns: &[PileupMetrics]) -> Vec<(u32, IndelAllele)> {
-    cluster_candidates(columns.iter(), CandidateFloor { min_reads: 2 })
+    cluster_candidates(columns.iter(), CandidateFloor { min_reads: 2 }, |_| None)
         .into_iter()
         .filter_map(|e| Some((e.anchor.as_u32(), e.allele.as_indel()?.clone())))
         .collect()
@@ -254,7 +258,11 @@ fn snvs_join_a_nearby_indel_chain_or_chain_on_their_own() {
     let chain = SnvCluster {
         columns: vec![1],
         scored: Vec::new(),
-        events: cluster_candidates(columns.get(1).into_iter(), CandidateFloor { min_reads: 2 }),
+        events: cluster_candidates(
+            columns.get(1).into_iter(),
+            CandidateFloor { min_reads: 2 },
+            |_| None,
+        ),
     };
     let clusters = snv_clusters(&columns, vec![chain], &snvs);
     let summary: Vec<(Vec<u32>, usize)> = clusters

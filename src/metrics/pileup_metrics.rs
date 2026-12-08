@@ -216,9 +216,12 @@ impl PileupMetrics {
         TapsContext::of(self).in_cpg()
     }
 
-    /// A read reaches this column.
+    /// A read reaches this column, or the pair-HMM scored reads for an indel
+    /// anchored here (a strand-merged allele's column has no pileup of its
+    /// own).
     pub fn covered(&self) -> bool {
         self.pos_metrics.depth > 0
+            || self.indel_data.as_ref().is_some_and(|data| data.scored.is_some())
     }
 
     /// The CpG side `base` takes here: beside its reference neighbours, or

@@ -59,6 +59,16 @@ struct Template {
     methylated: Option<bool>,
 }
 
+/// Reads of `hap` on `strand` aligned with the indel after `from` placed after
+/// `to` instead: the same bases, the CIGAR's gap moved.
+#[derive(Debug, Clone, Copy)]
+struct Respelling {
+    hap: Hap,
+    strand: Strand,
+    from: usize,
+    to: usize,
+}
+
 /// An indel after the base at its position.
 #[derive(Debug, Clone)]
 enum Indel {
@@ -77,6 +87,8 @@ pub struct Scenario {
     indels: BTreeMap<usize, [Option<Indel>; 2]>,
     methylated: [bool; 2],
     templates: Vec<Template>,
+    /// Indels the reads of one strand are aligned with elsewhere.
+    respellings: Vec<Respelling>,
     /// Read names are this followed by the template's index.
     read_name_prefix: String,
 }
@@ -111,6 +123,7 @@ impl Scenario {
             indels: BTreeMap::new(),
             methylated: [false; 2],
             templates: Vec::new(),
+            respellings: Vec::new(),
             read_name_prefix: "pair_".to_owned(),
         }
     }
@@ -176,6 +189,18 @@ impl Scenario {
         if let Some(slot) = self.indels.entry(pos).or_default().get_mut(hap.index()) {
             *slot = Some(indel);
         }
+        self
+    }
+
+    /// Reads of `hap` on `strand` keep their bases but have the CIGAR gap of
+    /// the indel after `from` placed after `to`, as an aligner places a
+    /// methylated read of an indel that makes a CpG: deleting `AT` from
+    /// `GACATG` makes `GACGTG`, which methylated OT reads show as `GATGTG`,
+    /// the reference without its `AC`. Bases the moved gap leaves against
+    /// other reference bases are mismatches, as in the aligner's record; the
+    /// truth stays the indel after `from`.
+    pub fn aligned_on(mut self, hap: Hap, strand: Strand, from: usize, to: usize) -> Self {
+        self.respellings.push(Respelling { hap, strand, from, to });
         self
     }
 
@@ -296,6 +321,7 @@ impl Scenario {
             indels: BTreeMap::new(),
             methylated: self.methylated,
             templates,
+            respellings: Vec::new(),
             read_name_prefix: self.read_name_prefix.clone(),
         })
     }
@@ -390,6 +416,9 @@ impl Scenario {
                 }
                 _ => cigar.push(op),
             }
+        }
+        for respelling in self.respellings.iter().filter(|r| r.hap == hap && r.strand == strand) {
+            move_gap(&mut cigar, start, respelling)?;
         }
         Ok((seq, CigarString(cigar.into())))
     }
@@ -570,6 +599,35 @@ impl Scenario {
     fn indel_at(&self, pos: usize, hap: Hap) -> Option<&Indel> {
         self.indels.get(&pos)?.get(hap.index())?.as_ref()
     }
+
+}
+
+/// Move the gap of a read starting at `start` that follows reference
+/// position `respelling.from` to follow `respelling.to`, by lengthening the
+/// match on one side and shortening it on the other. A read without that gap,
+/// or with too little match beside it, keeps its CIGAR.
+fn move_gap(cigar: &mut [Cigar], start: usize, respelling: &Respelling) -> Result<()> {
+    let shift = i64::try_from(respelling.to)? - i64::try_from(respelling.from)?;
+    let mut pos = start;
+    for i in 0..cigar.len() {
+        let op = *cigar.get(i).ok_or_eyre("a CIGAR operation")?;
+        if pos == respelling.from + 1 && matches!(op, Cigar::Del(_) | Cigar::Ins(_)) {
+            let around = i.checked_sub(1).and_then(|before| cigar.get_mut(before..=i + 1));
+            if let Some([Cigar::Match(before), _, Cigar::Match(after)]) = around {
+                let moved_before = i64::from(*before) + shift;
+                let moved_after = i64::from(*after) - shift;
+                if moved_before > 0 && moved_after > 0 {
+                    *before = u32::try_from(moved_before)?;
+                    *after = u32::try_from(moved_after)?;
+                }
+            }
+            return Ok(());
+        }
+        if matches!(op, Cigar::Match(_) | Cigar::Del(_)) {
+            pos += usize::try_from(op.len())?;
+        }
+    }
+    Ok(())
 }
 
 /// How a VCF phased a scenario's heterozygous sites, all consistent with the

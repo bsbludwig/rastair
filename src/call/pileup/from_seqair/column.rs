@@ -295,6 +295,22 @@ impl ColumnDraft {
         Ok(Some(Self::empty(segment.clone(), pos, idx, reference_base, context)))
     }
 
+    /// The draft of a position without reads of its own, for the record of
+    /// an indel anchored there that no read's alignment spells (a
+    /// strand-merged allele, see `candidates`): its pair-HMM scores hold
+    /// every field such a record writes.
+    pub(crate) fn indel_anchor(pos: Pos0, segment: &Rc<Segment>) -> Result<ColumnDraft> {
+        let idx = segment.pos_to_idx(pos)?;
+        let reference_base = segment
+            .sequence
+            .get(idx)
+            .map(|&b| Base::from(b))
+            .wrap_err("failed to get reference base")?;
+        let context =
+            SequenceContext::new(idx, segment).wrap_err("failed to get sequence context")?;
+        Ok(Self::empty(segment.clone(), pos, idx, reference_base, context))
+    }
+
     fn empty(
         segment: Rc<Segment>,
         pos: Pos0,

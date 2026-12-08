@@ -283,6 +283,21 @@ mod tests {
         assert_eq!(c.denovo_partner(), Some(CpgSide::C));
     }
 
+    /// A strand-merged insertion's anchor column holds no read of its own:
+    /// its record is the indel's, never a CpG-only one with no reads.
+    #[test]
+    fn a_denovo_cpg_on_a_column_without_reads_is_no_cpg_only_record() {
+        let mut c = anchor(1040, C, &[G, T], [1, 1]);
+        c.pos_metrics.depth = 0;
+        mark_called_cpgs(None, &mut c, None);
+        assert!(c.in_denovo_cpg());
+        let filters = |vcf_all, cpgs_only| crate::call::RecordFilters { vcf_all, cpgs_only };
+        assert!(filters(false, false).matches(&c));
+        assert!(!filters(false, true).matches(&c));
+        c.pos_metrics.depth = 6;
+        assert!(filters(false, true).matches(&c));
+    }
+
     /// A `G` inserted between a reference CpG's `C` and `G` leaves the `C` a
     /// CpG's on both alleles, no de-novo one.
     #[test]

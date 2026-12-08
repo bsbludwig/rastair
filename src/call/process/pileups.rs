@@ -352,27 +352,67 @@ pub fn get_pileups_held(
         }
 
         let pending_indels = std::mem::take(&mut columns.pending_indels);
+        let reach = Reach::Tract { reference: &ref_window, floor: params.indel_floor };
+        let base_at = |pos| segment.base_at(pos);
+        // By position, since an event's anchor may need a column inserted,
+        // which moves every later index.
+        let mut chains: Vec<(Vec<Pos0>, SmallVec<Event, MAX_EVENTS>)> =
+            cluster_chains(&columns.kept, &pending_indels, reach)
+                .into_iter()
+                .map(|chain| {
+                    let chain = || chain.iter().filter_map(|&i| columns.kept.get(i));
+                    let events = cluster_candidates(chain(), params.indel_floor, base_at);
+                    (chain().map(|column| column.pos).collect(), events)
+                })
+                .collect();
+        let pending_positions: Vec<Pos0> =
+            pending_indels.iter().filter_map(|&i| columns.kept.get(i).map(|p| p.pos)).collect();
+        for (positions, events) in &mut chains {
+            // An event with no column for its record would only take reads
+            // from the spellings it merged (an anchor left-normalised out of
+            // the sub-segment).
+            let mut kept = SmallVec::new();
+            for event in events.drain(..) {
+                if columns.indel_anchor(event.anchor, sub_segment_start)? {
+                    positions.push(event.anchor);
+                    kept.push(event);
+                }
+            }
+            *events = kept;
+            positions.sort_unstable();
+            positions.dedup();
+        }
         let pileup_metrics = &mut columns.kept;
+        let index_of = |pileups: &[PileupMetrics], pos: &Pos0| {
+            let sub_segment = pileups.get(sub_segment_start..).unwrap_or_default();
+            sub_segment.binary_search_by_key(pos, |p| p.pos).ok().map(|i| i + sub_segment_start)
+        };
+        let pending_indels: Vec<usize> =
+            pending_positions.iter().filter_map(|pos| index_of(pileup_metrics, pos)).collect();
         let context = ClusterContext::new(
             guard.store(),
             &segment,
             params,
             pileup_metrics.get(sub_segment_start..).unwrap_or_default(),
         );
-        let reach = Reach::Tract { reference: &ref_window, floor: params.indel_floor };
-        for chain in cluster_chains(pileup_metrics, &pending_indels, reach) {
-            let columns = chain.iter().filter_map(|&i| pileup_metrics.get(i));
-            let events = cluster_candidates(columns, params.indel_floor);
+        for (positions, events) in chains {
+            let chain: Vec<usize> =
+                positions.iter().filter_map(|pos| index_of(pileup_metrics, pos)).collect();
             let pass = ClusterPass::Indels;
             score_on(pileup_metrics, &chain, &chain, events, pass, &guard, &context, &mut scratch);
         }
         // The SNV pass takes its indel context by position: tracts join an
         // indel's spellings, which an SNV's context does not need.
+        // shortcut: these chains see the strands' spellings, not the allele
+        // they merge into (twins this far apart are not one chain, and a
+        // merged allele's inserted column is no pending indel), so an SNV
+        // beside a strand-merged indel is scored against its spellings;
+        // carry the indel pass's events over if SNVs there turn out wrong.
         let mut indel_chains = Vec::new();
         if params.engine == Engine::PairHmm {
             for chain in cluster_chains(pileup_metrics, &pending_indels, Reach::Position) {
                 let columns = chain.iter().filter_map(|&i| pileup_metrics.get(i));
-                let events = cluster_candidates(columns.clone(), params.indel_floor);
+                let events = cluster_candidates(columns.clone(), params.indel_floor, base_at);
                 let positions = columns.map(|p| p.pos).collect();
                 indel_chains.push(IndelChain { positions, events });
             }
@@ -491,6 +531,34 @@ impl<'s> Columns<'s> {
             self.deferred = Some(Deferred { draft, before: self.previous });
         }
         self.previous = Some(neighbour);
+    }
+
+    /// Whether a kept column at or after `from` is at `anchor` to write an
+    /// indel record, after inserting one where there was none: a
+    /// strand-merged allele can sit where no read's alignment put an indel.
+    /// Only between the sub-segment's first and last kept column: later ones
+    /// are still to come, and earlier ones belong to the sub-segment before.
+    fn indel_anchor(&mut self, anchor: Pos0, from: usize) -> Result<bool> {
+        let sub_segment = self.kept.get(from..).unwrap_or_default();
+        let (Some(first), Some(last)) = (sub_segment.first(), sub_segment.last()) else {
+            return Ok(false);
+        };
+        if !(first.pos..=last.pos).contains(&anchor) {
+            return Ok(false);
+        }
+        let at = match sub_segment.binary_search_by_key(&anchor, |p| p.pos) {
+            Ok(i) => i + from,
+            Err(i) => {
+                // The region entropy is an SNV feature, and this column has no alts.
+                let column = ColumnDraft::indel_anchor(anchor, self.segment)?.finish(0.0)?;
+                self.kept.insert(i + from, column);
+                i + from
+            }
+        };
+        if let Some(column) = self.kept.get_mut(at) {
+            column.indel_data.get_or_insert_default();
+        }
+        Ok(true)
     }
 
     /// Move on to the column at `pos`, first giving each reference CpG before

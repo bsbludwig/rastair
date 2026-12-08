@@ -3,7 +3,7 @@ use crate::{
         pair_hmm::HaplotypeScores,
         variant_calling::indel_calling::{IndelRecords, call_on_pair_hmm},
     },
-    utils::Base,
+    utils::{Base, ByStrand},
 };
 use seqair_types::{Pos0, SmallVec, Strand};
 use std::sync::Arc;
@@ -102,6 +102,47 @@ struct TwinPosition {
     twin: Base,
 }
 
+/// Whether reads of `strand` can show `sequence` as `read` after TAPS: equal
+/// but where OT reads show a methylated CpG's `C` as `T`, or OB reads its
+/// `G` as `A`, the conversions the pair-HMM's emission scores at the CpG's
+/// level rather than as errors. A CpG is a `C` before a `G` of `sequence`,
+/// as compair's `CpgRole`s are.
+#[must_use]
+fn taps_reads_as(sequence: &[Base], read: &[Base], strand: Strand) -> bool {
+    let at = |i: usize| sequence.get(i).copied();
+    sequence.len() == read.len()
+        && sequence.iter().zip(read).enumerate().all(|(i, (&base, &read))| {
+            base == read
+                || match (base, read, strand) {
+                    (Base::C, Base::T, Strand::OT) => at(i + 1) == Some(Base::G),
+                    (Base::G, Base::A, Strand::OB) => {
+                        i.checked_sub(1).and_then(at) == Some(Base::C)
+                    }
+                    _ => false,
+                }
+        })
+}
+
+/// The one sequence OT reads would show as `ot` and OB reads as `ob`
+/// (`taps_reads_as`), the methylated CpGs the two spell differently
+/// restored; `None` when no sequence explains both. Where they differ, only a
+/// `T` against a `C` (a CpG's `C` that OT converted) and a `G` against an `A`
+/// (a CpG's `G` that OB converted) can be one base.
+#[must_use]
+pub fn strand_merged(ot: &[Base], ob: &[Base]) -> Option<Vec<Base>> {
+    let merged: Vec<Base> = ot
+        .iter()
+        .zip(ob)
+        .map(|(&ot, &ob)| match (ot, ob) {
+            (Base::T, Base::C) => Base::C,
+            (Base::G, Base::A) => Base::G,
+            (ot, _) => ot,
+        })
+        .collect();
+    (taps_reads_as(&merged, ot, Strand::OT) && taps_reads_as(&merged, ob, Strand::OB))
+        .then_some(merged)
+}
+
 /// The reference bases around an insertion: the anchor, and the base after
 /// it (`None` at the end of the segment).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -122,6 +163,7 @@ pub struct IndelObservation {
 struct SpellingGroup {
     key: IndelAllele,
     total: u32,
+    strands: ByStrand<u32>,
     votes: SmallVec<TwinVotes, 4>,
 }
 
@@ -199,12 +241,22 @@ impl IndelCounts {
                 None => {
                     let votes =
                         key.twin_positions(flanks).into_iter().map(TwinVotes::new).collect();
-                    groups.push(SpellingGroup { key, total: 0, votes });
+                    groups.push(SpellingGroup {
+                        key,
+                        total: 0,
+                        strands: ByStrand::default(),
+                        votes,
+                    });
                     groups.len() - 1
                 }
             };
             let Some(group) = groups.get_mut(index) else { continue };
             group.total += 1;
+            match observed.strand {
+                Some(Strand::OT) => group.strands.ot += 1,
+                Some(Strand::OB) => group.strands.ob += 1,
+                None => {}
+            }
             let literal = observed.allele.inserted();
             for votes in &mut group.votes {
                 let position = votes.position;
@@ -234,7 +286,7 @@ impl IndelCounts {
                     }
                     deletion @ IndelAllele::Deletion(_) => deletion,
                 };
-                IndelAlleleCounts { allele, total: group.total }
+                IndelAlleleCounts { allele, total: group.total, strands: group.strands }
             })
             .collect();
         Self { alleles }
@@ -245,6 +297,8 @@ impl IndelCounts {
 pub struct IndelAlleleCounts {
     pub allele: IndelAllele,
     pub total: u32,
+    /// Of `total`, the fragments read on each strand.
+    pub strands: ByStrand<u32>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -461,5 +515,86 @@ mod tests {
             }
         }
         assert_eq!(counted(&reads, PLAIN), counted(&unconverted_on_ob, PLAIN));
+    }
+
+    /// `sequence` read on `strand` with each CpG converted where `methylated`
+    /// says so.
+    fn taps_read(sequence: &[Base], strand: Strand, methylated: &[bool]) -> Vec<Base> {
+        let at = |i: usize| sequence.get(i).copied();
+        (0..sequence.len())
+            .map(|i| {
+                let converts = methylated.get(i).copied().unwrap_or(false);
+                match (at(i), strand) {
+                    (Some(Base::C), Strand::OT) if converts && at(i + 1) == Some(Base::G) => {
+                        Base::T
+                    }
+                    (Some(Base::G), Strand::OB)
+                        if converts && i.checked_sub(1).and_then(at) == Some(Base::C) =>
+                    {
+                        Base::A
+                    }
+                    (base, _) => base.unwrap_or(Base::Unknown),
+                }
+            })
+            .collect()
+    }
+
+    fn acgt(tc: &TestCase, len: usize) -> Vec<Base> {
+        let acgt = [Base::A, Base::C, Base::G, Base::T];
+        (0..len).map(|_| tc.draw(gs::sampled_from(&acgt))).collect()
+    }
+
+    /// Any sequence read on OT and on OB, each CpG methylated or not on
+    /// each strand, merges back into itself, and each strand reads as it.
+    #[hegel::test]
+    fn both_strands_readings_merge_back_into_the_sequence(tc: TestCase) {
+        let len = tc.draw(gs::integers::<usize>().min_value(1).max_value(40));
+        let sequence = acgt(&tc, len);
+        let methylated =
+            |tc: &TestCase| -> Vec<bool> { (0..len).map(|_| tc.draw(gs::booleans())).collect() };
+        let ot = taps_read(&sequence, Strand::OT, &methylated(&tc));
+        let ob = taps_read(&sequence, Strand::OB, &methylated(&tc));
+        assert!(taps_reads_as(&sequence, &ot, Strand::OT));
+        assert!(taps_reads_as(&sequence, &ob, Strand::OB));
+        assert_eq!(strand_merged(&ot, &ob), Some(sequence));
+    }
+
+    /// Two strands' readings of a sequence merge back into it, and one
+    /// difference TAPS cannot make (anything but an OT `T` against an OB `C`
+    /// or an OT `G` against an OB `A`) stops the merge.
+    #[hegel::test]
+    fn only_taps_differences_merge(tc: TestCase) {
+        let len = tc.draw(gs::integers::<usize>().min_value(1).max_value(20));
+        let sequence = acgt(&tc, len);
+        let methylated = || -> Vec<bool> { (0..len).map(|_| tc.draw(gs::booleans())).collect() };
+        let (on_ot, on_ob) = (methylated(), methylated());
+        let ot = taps_read(&sequence, Strand::OT, &on_ot);
+        let mut ob = taps_read(&sequence, Strand::OB, &on_ob);
+        assert_eq!(strand_merged(&ot, &ob), Some(sequence.clone()));
+        assert_eq!(strand_merged(&ot, ob.get(1..).unwrap_or_default()), None);
+        let at = tc.draw(gs::integers::<usize>().min_value(0).max_value(len - 1));
+        let (Some(&ot_base), Some(slot)) = (ot.get(at), ob.get_mut(at)) else { return };
+        let foreign: Vec<Base> = [Base::A, Base::C, Base::G, Base::T]
+            .into_iter()
+            .filter(|&b| {
+                b != ot_base && !matches!((ot_base, b), (Base::T, Base::C) | (Base::G, Base::A))
+            })
+            .collect();
+        *slot = tc.draw(gs::sampled_from(&foreign));
+        assert_eq!(strand_merged(&ot, &ob), None);
+    }
+
+    /// A `T` against a `C` with no `G` after it is no CpG, nor is an OB `T`
+    /// against an OT `C`; OB reads never show a `C` as `T`, and no one
+    /// strand converts both bases of a CpG.
+    #[test]
+    fn a_conversion_outside_a_cpg_does_not_merge() {
+        let seq = |ascii: &[u8]| -> Vec<Base> { ascii.iter().map(|&b| Base::from(b)).collect() };
+        assert_eq!(strand_merged(&seq(b"ATA"), &seq(b"ACA")), None);
+        assert_eq!(strand_merged(&seq(b"ACG"), &seq(b"ATG")), None);
+        assert_eq!(strand_merged(&seq(b"ATGA"), &seq(b"ACAA")), Some(seq(b"ACGA")));
+        assert!(!taps_reads_as(&seq(b"ACGA"), &seq(b"ATGA"), Strand::OB));
+        assert!(!taps_reads_as(&seq(b"ACGA"), &seq(b"ATAA"), Strand::OT));
+        assert!(!taps_reads_as(&seq(b"ACGA"), &seq(b"ATAA"), Strand::OB));
     }
 }
