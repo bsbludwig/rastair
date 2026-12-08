@@ -2,12 +2,14 @@
 //! imply a common genomic edit. The retained chains still supply the SNV
 //! cascade with its original neighbours.
 
+mod spellings;
+
 use super::*;
 use crate::call::{
     pair_hmm::Cluster,
     pileup::{
         from_seqair::placement::{MAX_PLACEMENT_SPAN, canonical, reconcile},
-        indels::{IndelAllele, IndelData},
+        indels::{IndelAllele, IndelData, Scored},
     },
 };
 use color_eyre::eyre::OptionExt as _;
@@ -363,7 +365,7 @@ pub(super) fn rescore(
             &indices,
             events.clone(),
             ClusterPass::Indels,
-            records.into_iter(),
+            records.iter().copied(),
             &context,
             &mut scratch,
         );
@@ -382,6 +384,19 @@ pub(super) fn rescore(
             continue;
         }
         scored_fragments += scored.scores.reads().len();
+        if let Some(resolved) = spellings::resolve(
+            &scored.scores,
+            segment,
+            records.into_iter().filter_map(|idx| store.record(idx)),
+            params.variant_calling.conversion_efficiency,
+        ) {
+            let resolved = Arc::new(resolved);
+            for p in &mut targets {
+                if let Some(data) = p.indel_data.as_deref_mut() {
+                    data.scored = Some(Scored::new(Arc::clone(&resolved), p.pos));
+                }
+            }
+        }
         for column in targets {
             if let Ok(i) = columns.binary_search_by_key(&column.pos, |p| p.pos) {
                 columns.get_mut(i).ok_or_eyre("missing placement owner")?.indel_data =

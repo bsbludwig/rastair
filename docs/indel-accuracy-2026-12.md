@@ -339,3 +339,26 @@ The genome-wide comparison used the same DRAGEN-aligned HG001 library, CPU calle
 The F1 gain was **0.02363 percentage points** (paired 5 Mb block bootstrap, 10,000 draws, seed 20261208, 95% interval **0.01888 to 0.02880**). Excluding the example chromosome, chr19, gave a gain of 0.02283 points (0.01819 to 0.02780). Insertion F1 rose from 0.974655 to 0.975144. Deletion and SNV benchmark counts were identical between builds. All 3,804,442 normalized autosomal SNV alleles had the same sites and unphased genotypes. At 18, the GT field changed only in phase or phasing status. These intervals quantify within-genome variation for this library.
 
 Of the 113 recovered truth alleles, the report classified 60 as conversion errors, 26 as spelling errors, 24 as wrong bases, two as placement errors and one as rare. The full evaluation also confirmed that 24 of the 30 selected truth alleles changed from FN to TP.
+
+## Homozygous insertions with competing spellings (8 December report, section 4a)
+
+At chr14:81,315,518 the 3c caller (`75d81e8`) offered the true `A>ACGC`. Its two CpGs allow OT and OB fragments to spell the same genomic sequence in four ways, with gaps at three anchors. Leaving out the true candidate still allowed two shifted insertions in trans to explain nearly all fragments. The true insertion scored QUAL 7, and all three candidates were filtered.
+
+The placement caller now checks the collective evidence for one insertion on each allele, then redistributes each ambiguous fragment's likelihood among the equal-length insertion haplotypes compatible with its sequenced bases and strand. A CpG at the edge of the observed interval can use its genomic neighbour outside that interval. The caller accepts a revised homozygote only when it beats every competing diploid genotype by at least tenfold. A synthetic BAM reproduces the original no-call. Adding OB fragments with a distinguishing T and OT fragments with a distinguishing A makes the caller report the two distinct insertions in trans.
+
+The DRAGEN report had three homozygous truth insertions classified as spelling errors for which the exact truth allele appeared under `--all` with `low_indel_qual`. All three were filtered by the 3c caller on both alignments. With fragment likelihood pooling, each passed with the correct `1/1` genotype on 601 bp windows.
+
+| GRCh38 truth allele | QUAL on DRAGEN alignments | QUAL on bwa-mem3 alignments |
+| --- | ---: | ---: |
+| chr2:222,923,789 A>AGTAGTTTC | 77 | 80 |
+| chr14:81,315,518 A>ACGC | 94 | 94 |
+| chr15:63,980,798 A>ACG | 66 | 66 |
+
+Against HG001 v4.2.1 on all 22 autosomes of the same DRAGEN-aligned library, the change recovered five additional truth insertions. Insertion F1 rose from 0.975144 to 0.975155. Joint indel false negatives fell from 12,912 to 12,907, and the same 9,527 indel calls were false positives in both runs. Deletion and SNV benchmark counts were identical.
+
+| Joint indel F1 | 3c caller | With spelling resolution | Gain in percentage points | Paired 95% interval, percentage points |
+| --- | ---: | ---: | ---: | ---: |
+| All 22 autosomes | 0.97723365 | 0.97723884 | 0.000518 | 0.000104 to 0.001027 |
+| Excluding chr2, chr14 and chr15 | 0.97720965 | 0.97721208 | 0.000243 | 0 to 0.000613 |
+
+The intervals come from 10,000 paired resamples of 5 Mb genomic blocks, joining blocks crossed by an evaluation region. The two held-out recoveries were homozygous insertions at chr16:70,046,952 T>TGGC and chr18:13,593,405 T>TGTCC. The report had classified both as placement errors. The held-out interval includes zero, so this library gives limited evidence for a broader F1 gain. All 3,804,442 normalized autosomal SNV alleles and their genotypes, including phase, matched between runs.

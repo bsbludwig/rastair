@@ -1819,6 +1819,87 @@ fn opposite_strand_support_preserves_two_distinct_insertions() -> Result<()> {
     Ok(())
 }
 
+/// The local sequence is the five-base reference interval plus three inserted
+/// bases. Each row supplies that sequence, the CIGAR anchor, strand and depth.
+fn call_insertion_spellings(kinds: &[(&[u8; 8], usize, bool, usize)]) -> Result<String> {
+    use rust_htslib::{
+        bam::{
+            self,
+            header::HeaderRecord,
+            record::{Cigar, CigarString},
+        },
+        faidx,
+    };
+    use utils::scenario::{CONTIG, Scenario};
+
+    let dir = TempDir::new()?;
+    let fasta = Scenario::new(1000).reference_at(299, b"GACGA").write_fasta(dir.path())?;
+    let reference = faidx::Reader::from_path(&fasta)?;
+    let mut header = bam::Header::new();
+    header.push_record(HeaderRecord::new(b"SQ").push_tag(b"SN", CONTIG).push_tag(b"LN", 1000));
+    let path = dir.path().join("reads.bam");
+    let mut writer = bam::Writer::from_path(&path, &header, bam::Format::Bam)?;
+    for (i, (observed, anchor, reverse)) in
+        kinds.iter().flat_map(|&(s, a, r, n)| std::iter::repeat_n((s, a, r), n)).enumerate()
+    {
+        let start = 235 + i;
+        let end = start + 99;
+        let mut seq = reference.fetch_seq(CONTIG, start, 298)?;
+        seq.extend_from_slice(observed);
+        seq.extend(reference.fetch_seq(CONTIG, 304, end)?);
+        let cigar = CigarString(
+            vec![
+                Cigar::Match(u32::try_from(anchor - start + 1)?),
+                Cigar::Ins(3),
+                Cigar::Match(u32::try_from(end - anchor)?),
+            ]
+            .into(),
+        );
+        let mut rec = bam::Record::new();
+        rec.set(format!("fragment-{i}").as_bytes(), Some(&cigar), &seq, &vec![37; seq.len()]);
+        rec.set_tid(0);
+        rec.set_pos(i64::try_from(start)?);
+        rec.set_mapq(60);
+        rec.set_flags(if reverse { 16 } else { 0 });
+        writer.write(&rec)?;
+    }
+    drop(writer);
+    bam::index::build(&path, None, bam::index::Type::Bai, 1)?;
+    let out = dir.path().join("out.vcf");
+    rastair()
+        .args(["call", "--unpaired", "-r"])
+        .arg(&fasta)
+        .arg(&path)
+        .arg("-o")
+        .arg(&out)
+        .succeeds()?;
+    Ok(std::fs::read_to_string(out)?)
+}
+
+/// Two CpGs in the inserted haplotype can convert independently. The reads
+/// then carry gaps at three different anchors.
+#[test]
+fn conversion_equivalent_placements_can_resolve_a_homozygous_insertion() -> Result<()> {
+    let mut kinds = vec![
+        (b"GATGCTGA", 300, false, 7),
+        (b"GACGCTGA", 301, false, 6),
+        (b"GACACCAA", 300, true, 12),
+        (b"GACGCCAA", 302, true, 10),
+    ];
+    let vcf = call_insertion_spellings(&kinds)?;
+    assert_eq!(indel_records(&vcf), [(301, "A", "ACGC", "PASS", "1/1")]);
+
+    // The T on OB and the A on OT identify two distinct genomic insertions.
+    kinds.extend([(b"GACGCTGA", 301, true, 10), (b"GACGCCAA", 302, false, 10)]);
+    let vcf = call_insertion_spellings(&kinds)?;
+    let records = indel_records(&vcf);
+    let [left, right] = records.as_slice() else { panic!("expected two insertions: {records:?}") };
+    assert_eq!((left.0, left.2, left.3), (302, "CGCT", "PASS"));
+    assert_eq!((right.0, right.2, right.3), (303, "GCCA", "PASS"));
+    assert!(matches!((left.4, right.4), ("0|1", "1|0") | ("1|0", "0|1")));
+    Ok(())
+}
+
 /// Each reconstructed insertion has a second heterozygous edit in the same
 /// scored region. Their phase comes from the molecules carrying both events.
 #[test]

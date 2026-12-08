@@ -447,6 +447,41 @@ impl ReadScores {
         self.log10_doubled.get(hap.index()).copied().unwrap_or(f32::NEG_INFINITY)
     }
 
+    /// Pool only single-insertion haplotypes indistinguishable on this
+    /// fragment. A mean in probability space preserves their total weight.
+    pub(crate) fn pool_insertions(
+        &mut self,
+        matches: &[HapIdx],
+        efficiency: seqair_types::Probability,
+    ) -> bool {
+        let finite = matches.iter().map(|&h| self.log10_alone(h)).filter(|l| l.is_finite());
+        let peak = finite.clone().fold(f32::NEG_INFINITY, f32::max);
+        let count = finite.clone().count();
+        if count < 2 || *efficiency == 0.0 {
+            return false;
+        }
+        let relative = |l: f32| 10f64.powf(f64::from(l - peak));
+        let mean = finite.map(relative).sum::<f64>() / count as f64;
+        for &h in matches {
+            let old = self.log10_alone(h);
+            if old.is_finite() {
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "store the mixture at the precision of the HMM row"
+                )]
+                let pooled = peak
+                    + ((*efficiency * mean) + ((1.0 - *efficiency) * relative(old))).log10() as f32;
+                if let (Some(alone), Some(doubled)) =
+                    (self.log10_alone.get_mut(h.index()), self.log10_doubled.get_mut(h.index()))
+                {
+                    *alone = pooled;
+                    *doubled = pooled;
+                }
+            }
+        }
+        true
+    }
+
     /// The likelihood under `hap` as one chromosome of a pair with `partner`.
     fn log10_beside(&self, cluster: &Cluster, hap: HapIdx, partner: HapIdx) -> f32 {
         if cluster.shares_cpgs(hap, partner) {
@@ -1005,6 +1040,32 @@ pub struct Verdict {
 }
 
 impl Verdict {
+    fn margin_over_other_pairs(&self, accepts: impl Fn(HapPair) -> bool) -> Margin {
+        let best = |include| {
+            likeliest(&self.pair_scores, |pair| accepts(pair) == include)
+                .map_or(f64::NEG_INFINITY, |(_, score)| score)
+        };
+        Margin(best(true) - best(false))
+    }
+
+    /// In an insertion-only region, both alleles carry one insertion with
+    /// tenfold support, but the individual spellings veto one another.
+    pub(crate) fn unresolved_insertions_on_both_alleles(&self) -> bool {
+        self.called == HapPair::new(HapIdx::REFERENCE, HapIdx::REFERENCE)
+            && self
+                .margin_over_other_pairs(|p| {
+                    p.low.0.count_ones() == 1 && p.high.0.count_ones() == 1
+                })
+                .is_present()
+    }
+
+    pub(crate) fn resolved_single_event_homozygote(&self) -> bool {
+        self.best.low == self.best.high
+            && self.best.low.0.count_ones() == 1
+            && self.called == self.best
+            && self.margin_over_other_pairs(|p| p == self.best).is_present()
+    }
+
     /// `event`'s margin; `None` for an event not scored.
     #[must_use]
     pub fn margin(&self, event: EventIdx) -> Option<Margin> {
@@ -1291,6 +1352,25 @@ mod tests {
 
     fn read(log10: [f32; 3]) -> ReadScores {
         ReadScores::new(None, MappingQuality::from_byte(60), row(log10))
+    }
+
+    #[test]
+    fn pooling_preserves_fragment_weight_and_missing_alignments() {
+        use seqair_types::Probability;
+        let original = read([-5.0, -20.0, -22.0]);
+        let matches = [alt(0), alt(1), alt(2)];
+        for fraction in [0.0, 0.5, 1.0] {
+            let mut pooled = original;
+            pooled.pool_insertions(&matches, Probability::new_panicky(fraction));
+            for (hap, old_weight) in [(alt(0), 1.0), (alt(1), 0.01)] {
+                let weight = 10f64.powf(f64::from(pooled.log10_alone(hap)) + 20.0);
+                let expected = old_weight * (1.0 - fraction) + 0.505 * fraction;
+                assert!((weight - expected).abs() < 0.00001);
+                assert_eq!(pooled.log10_alone(hap), pooled.log10_doubled(hap));
+            }
+            assert_eq!(pooled.log10_alone(alt(2)), f32::NEG_INFINITY);
+            assert_eq!(pooled.log10_alone(HapIdx::REFERENCE), -5.0);
+        }
     }
 
     /// `alts` scored alleles at one anchor, over `reads` of each kind.
