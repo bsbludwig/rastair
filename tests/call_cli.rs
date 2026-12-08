@@ -1875,7 +1875,6 @@ fn joint_placement_preserves_a_single_strand_indel_and_a_reference_repeat() -> R
 
 /// The two CIGAR gaps fall on opposite sides of a BAM index leaf boundary.
 #[test]
-#[ignore = "a tract across a sub-segment edge is scored in two pieces (candidates.rs)"]
 fn a_repeat_placement_spanning_two_seqair_stores_has_one_owner() -> Result<()> {
     use seqair::reader::SegmentOptions;
     use seqair_types::Pos0;

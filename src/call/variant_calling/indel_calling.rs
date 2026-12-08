@@ -25,13 +25,12 @@ use std::num::NonZeroU8;
 /// CLI parameters for indel calling.
 #[derive(Debug, Clone, clap::Args, serde::Serialize, serde::Deserialize, Default)]
 pub struct IndelParams {
-    /// Minimum alternate observations for an indel allele to be scored
+    /// Minimum alternate observations for a CIGAR indel to seed a candidate
     ///
-    /// Reads (one per fragment) whose alignment carries the allele; at least
-    /// 5% of the column's depth is required in any case. Of the
-    /// alleles reaching it in a cluster of neighbouring columns, the four
-    /// most reads carry are scored, at most two per column, and a scored
-    /// allele is called only if the pair-HMM finds it present.
+    /// Each fragment counts once. The allele also needs at least 5% of the
+    /// column's depth. A cluster admits the four best-supported candidates,
+    /// at most two per column. Compatible OT and OB candidates can also
+    /// nominate a genomic allele with no direct CIGAR observations.
     #[arg(long, default_value_t = CandidateFloor { min_reads: 2 })]
     #[arg(help_heading = crate::utils::cli::sections::INDELS)]
     #[default(CandidateFloor { min_reads: 2 })]
