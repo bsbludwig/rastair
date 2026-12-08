@@ -315,3 +315,27 @@ The final release binary adds fragment-count diagnostics and explicitly retains 
 Replaying every triggered segment with the final release binary reproduced all VCF records and fields from the frozen experimental binary on both alignments (8,189 DRAGEN segments and 8,282 bwa-mem3 segments, including X and Y). The observed and resolved development controls also reproduced every record. [DRAGEN verification](</users/ludwig/ikb109/sharedscratch/placement-WVAyumyf/check-trigger-dragen-retry.log>) · [bwa-mem3 verification](</users/ludwig/ikb109/sharedscratch/placement-WVAyumyf/check-trigger-bwa-retry.log>)
 
 After removing the experiment switch, a plain `rastair call` reproduced all 13,180,060 VCF data records from arm C on the five development autosomes (chr3, chr4, chr12, chr14 and chr20). The four report windows also matched under `--all`, including filtered calls. [Development record hashes](</users/ludwig/ikb109/sharedscratch/placement-default-JvfqPksx/records.hashes>) · [Report-window record hashes](</users/ludwig/ikb109/sharedscratch/placement-default-JvfqPksx/loci.hashes>)
+
+## Insertions split between OT and OB in the 8 December report (section 3c)
+
+At chr19:18,140,240 the DRAGEN-aligned HG001 TAPS reads carry a homozygous `C>CGT`. OT places `+GT` two bases to the left and reads a converted T in the aligned flank. OB places `+AT` at the truth anchor. Filling the aligned flank from the FASTA changes the OT spelling from `AGGTGTG` to `AGGTGCG`. The latter cannot be reconciled with the observed OB sequence `AGGCATG`. The two sequenced strings agree with the single genomic sequence `AGGCGTG` after strand-specific conversion at its new CpG.
+
+With the sequenced flanks offered to placement discovery, the pair-HMM calls `C>CGT` as `1/1` (QUAL 70, PL 255,114,0). Both former passing heterozygotes score `0/0` under `--all`. A self-contained CLI regression generates the converted reads and shifted CIGARs for the heterozygous and homozygous genotypes. A second exercises two distinct insertions in trans with opposite-strand support.
+
+The report's wrong-allele table contains 30 homozygous truth insertions with two nearby, opposite-phase false insertions of the same length, at least one of which differs from truth only by CpG conversion. On 601 bp windows around these selected errors, the report binary (`fa47c81`) called the correct normalized homozygote at 0/30 sites and the revised caller at 24/30. At all 24, both original false alleles disappeared. Of the other six, three truth alleles were scored and filtered, two windows exceeded the regional placement limits, and one had no reconstructed call. On the same 30 sites with the bwa-mem3 alignment, recovery rose from 1/30 to 23/30. This panel measures recovery of the selected error pattern. No homozygous deletion in the report table met the same conversion and phase criteria.
+
+The genome-wide comparison used the same DRAGEN-aligned HG001 library, CPU caller settings, GRCh38 reference, normalized PASS calls, confident regions and aardvark genotype-level evaluation as the report. All 22 autosomes were included.
+
+| JointIndel metric | Report build | Sequenced flanks |
+| --- | ---: | ---: |
+| Recall | 0.973686 | 0.973914 |
+| Precision | 0.980332 | 0.980576 |
+| F1 | 0.976997 | 0.977234 |
+| Truth false negatives | 13,025 | 12,912 |
+| Query false positives | 9,647 | 9,527 |
+| Truth genotype errors | 2,519 | 2,524 |
+| Query genotype errors | 2,312 | 2,316 |
+
+The F1 gain was **0.02363 percentage points** (paired 5 Mb block bootstrap, 10,000 draws, seed 20261208, 95% interval **0.01888 to 0.02880**). Excluding the example chromosome, chr19, gave a gain of 0.02283 points (0.01819 to 0.02780). Insertion F1 rose from 0.974655 to 0.975144. Deletion and SNV benchmark counts were identical between builds. All 3,804,442 normalized autosomal SNV alleles had the same sites and unphased genotypes. At 18, the GT field changed only in phase or phasing status. These intervals quantify within-genome variation for this library.
+
+Of the 113 recovered truth alleles, the report classified 60 as conversion errors, 26 as spelling errors, 24 as wrong bases, two as placement errors and one as rare. The full evaluation also confirmed that 24 of the 30 selected truth alleles changed from FN to TP.

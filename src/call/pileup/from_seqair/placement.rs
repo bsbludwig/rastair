@@ -2,7 +2,9 @@
 //! CIGAR spellings on the same flanked reference before comparing their
 //! bases. Only the complementary strand can distinguish C from converted T,
 //! or G from converted A. The joined spelling must itself contain the CpG
-//! and must be realisable as one reference edit.
+//! and must be realisable as one reference edit. A strand-specific gap may
+//! also misplace a converted base in the aligned flank. In that case
+//! insertion discovery can supply the fragment sequences at the same flanks.
 
 use crate::call::{pair_hmm::Event, pileup::indels::IndelAllele};
 use crate::sequence::Segment;
@@ -12,7 +14,12 @@ use seqair_types::{Base, Pos0};
 /// also includes the deleted bases and one reference flank on each side.
 pub(crate) const MAX_PLACEMENT_SPAN: u32 = 96;
 
-pub(crate) fn reconcile(segment: &Segment, top: &Event, bottom: &Event) -> Option<Event> {
+pub(crate) fn reconcile(
+    segment: &Segment,
+    top: &Event,
+    bottom: &Event,
+    read_spellings: impl FnOnce(Pos0, Pos0) -> Option<(Vec<Base>, Vec<Base>)>,
+) -> Option<Event> {
     let top_allele = top.allele.as_indel()?;
     let bottom_allele = bottom.allele.as_indel()?;
     let length = top_allele.len();
@@ -54,12 +61,34 @@ pub(crate) fn reconcile(segment: &Segment, top: &Event, bottom: &Event) -> Optio
     };
     let ot = spell(top.anchor, top_allele)?;
     let ob = spell(bottom.anchor, bottom_allele)?;
-    if ot == ob {
+    let infer =
+        |ot: &[Base], ob: &[Base]| infer_edit(&reference, first, last, length, insertion, ot, ob);
+    infer(&ot, &ob).or_else(|| {
+        if !insertion {
+            return None;
+        }
+        let left = Pos0::new(first.as_u32().checked_sub(1)?)?;
+        let right = Pos0::new(last.as_u32().checked_add(1)?)?;
+        let (ot, ob) = read_spellings(left, right)?;
+        infer(&ot, &ob)
+    })
+}
+
+fn infer_edit(
+    reference: &[Base],
+    first: Pos0,
+    last: Pos0,
+    length: usize,
+    insertion: bool,
+    ot: &[Base],
+    ob: &[Base],
+) -> Option<Event> {
+    if ot == ob || ot.len() != ob.len() {
         return None;
     }
     let joined: Vec<_> = ot
         .iter()
-        .zip(&ob)
+        .zip(ob)
         .map(|(&t, &b)| match (t, b) {
             (Base::Unknown, _) | (_, Base::Unknown) => None,
             (a, b) if a == b => Some(a),
@@ -68,7 +97,7 @@ pub(crate) fn reconcile(segment: &Segment, top: &Event, bottom: &Event) -> Optio
             _ => None,
         })
         .collect::<Option<_>>()?;
-    for (i, (&t, &b)) in ot.iter().zip(&ob).enumerate().filter(|(_, (t, b))| t != b) {
+    for (i, (&t, &b)) in ot.iter().zip(ob).enumerate().filter(|(_, (t, b))| t != b) {
         let cpg = match (t, b) {
             (Base::T, Base::C) => joined.get(i + 1) == Some(&Base::G),
             (Base::G, Base::A) => i.checked_sub(1).and_then(|j| joined.get(j)) == Some(&Base::C),
@@ -80,7 +109,8 @@ pub(crate) fn reconcile(segment: &Segment, top: &Event, bottom: &Event) -> Optio
     }
     for pos in first.as_u32()..=last.as_u32() {
         let anchor = Pos0::new(pos)?;
-        let cut = offset(anchor)?;
+        // The window starts one base before the first anchor.
+        let cut = usize::try_from(pos - first.as_u32()).ok()? + 2;
         if reference.get(..cut)? != joined.get(..cut)? {
             continue;
         }

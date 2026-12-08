@@ -1782,6 +1782,43 @@ fn joint_placement_reconstructs_two_missing_alleles_and_removes_a_duplicate() ->
     Ok(())
 }
 
+/// The OT alignment moves the gap two bases left across a converted C.
+/// Filling that aligned base from the reference gives the wrong OT sequence.
+#[test]
+fn sequenced_flanks_recover_an_insertion_split_between_strands() -> Result<()> {
+    use utils::scenario::{Hap, Scenario, Strand};
+    let sample = Scenario::new(1000)
+        .reference_at(295, b"CCAGGCGGTGGTG")
+        .insertion(300, b"GT", Hap::Two)
+        .shift_gap(300, Strand::Top, -2)
+        .methylated(Hap::One)
+        .methylated(Hap::Two)
+        .balanced(255, 290, 12);
+    for (sample, gt) in [(sample.clone(), "0/1"), (sample.insertion(300, b"GT", Hap::One), "1/1")] {
+        let vcf = call_scenario(&sample, &[])?;
+        assert_eq!(indel_records(&vcf), [(301, "C", "CGT", "PASS", gt)]);
+    }
+    Ok(())
+}
+
+#[test]
+fn opposite_strand_support_preserves_two_distinct_insertions() -> Result<()> {
+    use utils::scenario::{Hap, Scenario, Strand};
+    let sample = Scenario::new(1000)
+        .reference_at(295, b"CCAGGCGGTGGTG")
+        .insertion(298, b"CC", Hap::One)
+        .insertion(300, b"TT", Hap::Two)
+        .pairs_to(Hap::One, Strand::Top, 255, 290, 18)
+        .pairs_to(Hap::Two, Strand::Bottom, 255, 290, 18);
+    let vcf = call_scenario(&sample, &[])?;
+    let records = indel_records(&vcf);
+    let [left, right] = records.as_slice() else { panic!("expected two insertions: {records:?}") };
+    assert_eq!((left.0, left.1, left.2, left.3), (299, "G", "GCC", "PASS"));
+    assert_eq!((right.0, right.1, right.2, right.3), (301, "C", "CTT", "PASS"));
+    assert!(matches!((left.4, right.4), ("0|1", "1|0") | ("1|0", "0|1")));
+    Ok(())
+}
+
 /// Each reconstructed insertion has a second heterozygous edit in the same
 /// scored region. Their phase comes from the molecules carrying both events.
 #[test]

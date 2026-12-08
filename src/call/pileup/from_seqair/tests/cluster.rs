@@ -16,12 +16,35 @@ fn a_shifted_insertion_reconstructs_only_in_its_cpg_context() {
     };
     let top = insertion(107, b"GCT");
     let bottom = insertion(108, b"CCA");
-    let inferred = reconcile(&seg, &top, &bottom).and_then(|e| canonical(&seg, &e));
+    let inferred = reconcile(&seg, &top, &bottom, |_, _| None).and_then(|e| canonical(&seg, &e));
     assert_eq!(inferred, Some(insertion(106, b"CGC")));
-    assert_eq!(reconcile(&seg, &bottom, &top), None);
-    assert_eq!(reconcile(&seg, &top, &insertion(108, b"CTA")), None);
+    assert_eq!(reconcile(&seg, &bottom, &top, |_, _| None), None);
+    assert_eq!(reconcile(&seg, &top, &insertion(108, b"CTA"), |_, _| None), None);
     let missing_flank = segment_at(107, b"CGATACTGGC");
-    assert_eq!(reconcile(&missing_flank, &top, &bottom), None);
+    assert_eq!(reconcile(&missing_flank, &top, &bottom, |_, _| None), None);
+}
+
+/// The reference-flanked OT spelling is AGGTGCG. Its aligned C was read
+/// as T, so only the sequence from the fragment can identify the shared edit.
+#[test]
+fn a_converted_aligned_flank_can_reveal_a_missing_insertion() {
+    use crate::call::pileup::from_seqair::placement::reconcile;
+    let seg = segment_at(100, b"CCAGGCGGTGGTG");
+    let event = |pos, seq: &[u8]| Event {
+        anchor: pos0(pos),
+        allele: IndelAllele::Insertion(seq.iter().map(Base::from).collect()).into(),
+    };
+    let top = event(103, b"GT");
+    let bottom = event(105, b"AT");
+    let with_reads = |ot: &[u8], ob: &[u8]| {
+        reconcile(&seg, &top, &bottom, |left, right| {
+            assert_eq!((left, right), (pos0(102), pos0(106)));
+            Some((ot.iter().map(Base::from).collect(), ob.iter().map(Base::from).collect()))
+        })
+    };
+    assert_eq!(reconcile(&seg, &top, &bottom, |_, _| None), None);
+    assert_eq!(with_reads(b"AGGTGTG", b"AGGCATG"), Some(event(105, b"GT")));
+    assert_eq!(with_reads(b"AGGAGTG", b"AGGCATG"), None);
 }
 
 /// Three reads insert `GA`, three do not; all six are scored, each

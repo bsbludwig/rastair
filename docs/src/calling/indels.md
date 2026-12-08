@@ -47,6 +47,8 @@ Heterozygous indels are phased along with the SNVs (see [genotyping](genotyping.
 
 Rastair uses OT and OB reads together to resolve indels whose CIGAR placement differs across a converted CpG. Rastair compares the flanking sequences of two observed indels of the same length, up to 96 bp apart, when different strands predominate at their anchors. If the strand-specific differences can arise from conversion at CpGs on a shared edited sequence, Rastair scores that sequence alongside the original candidates and reference. Every diploid pair is evaluated on the same fragments. This can recover an insertion spelling or deletion anchor that neither strand supplies directly.
 
+If two insertion spellings occur exclusively on opposite strands, conversion can also change a base aligned beside the gap. When the reference flanks cannot explain both spellings, Rastair checks fragments carrying each insertion and spanning both flanks. A strict majority on each strand must agree on its sequence and meet the usual support threshold. Overlapping mates count once. If the two sequences identify a single insertion through CpG conversion, the pair-HMM scores it alongside the observed alleles.
+
 Rastair keeps every observed candidate when building the joint window. If the full comparison exceeds 96 bp, four candidate events, or two events per anchor, or if the available reads do not span the candidates, the calls from the original clusters stand.
 
 A recovered allele can have alternate `AD=0`: an OT fragment can fit both the genomic allele and the OT spelling, and an OB fragment can fit both the genomic allele and the OB spelling. Together they can favor the genomic genotype even when no single fragment distinguishes its allele from every rival at that anchor.

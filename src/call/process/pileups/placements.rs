@@ -7,11 +7,13 @@ use crate::call::{
     pair_hmm::Cluster,
     pileup::{
         from_seqair::placement::{MAX_PLACEMENT_SPAN, canonical, reconcile},
-        indels::IndelData,
+        indels::{IndelAllele, IndelData},
     },
 };
 use color_eyre::eyre::OptionExt as _;
-use std::collections::BTreeMap;
+use seqair::bam::RecordRef;
+use seqair_types::{IupacBase, Strand};
+use std::collections::{BTreeMap, HashMap};
 
 struct Link {
     first: usize,
@@ -19,38 +21,147 @@ struct Link {
     inferred: Event,
 }
 
-fn links(segment: &Segment, columns: &[PileupMetrics], chains: &[&IndelChain]) -> Vec<Link> {
+struct Seed<'a> {
+    event: &'a Event,
+    chain: usize,
+    balance: i64,
+    exclusive: bool,
+    min_fragments: u32,
+}
+
+/// Only a read carrying the nominated insertion, with uninterrupted alignment
+/// on both sides, can supply the sequence between these reference flanks.
+fn inserted_window<'a>(
+    rec: RecordRef<'a, RastairReadExtras>,
+    event: &Event,
+    left: Pos0,
+    right: Pos0,
+) -> Option<&'a [IupacBase]> {
+    let IndelAllele::Insertion(inserted) = event.allele.as_indel()? else { return None };
+    let mut pairs = rec
+        .slim()
+        .aligned_pairs(rec.store())
+        .inspect_err(|error| warn!(?error, "Could not read insertion CIGAR"))
+        .ok()?
+        .matches_only()
+        .skip_while(|p| p.rpos < left);
+    let start = pairs.next()?;
+    if start.rpos != left {
+        return None;
+    }
+    let q = start.qpos.as_usize();
+    for r in left.as_u32() + 1..=right.as_u32() {
+        let p = pairs.next()?;
+        let delta = usize::try_from(r - left.as_u32()).ok()?;
+        let shift = if r > event.anchor.as_u32() { inserted.len() } else { 0 };
+        if p.rpos.as_u32() != r || p.qpos.as_usize() != q + delta + shift {
+            return None;
+        }
+    }
+    let cut = q + usize::try_from(event.anchor.as_u32() - left.as_u32()).ok()? + 1;
+    let seq = rec.seq();
+    if !seq.get(cut..cut + inserted.len())?.iter().map(|b| b.to_base()).eq(inserted.iter().copied())
+    {
+        return None;
+    }
+    let length = usize::try_from(right.as_u32() - left.as_u32()).ok()? + 1 + inserted.len();
+    seq.get(q..q + length)
+}
+
+impl Seed<'_> {
+    /// A fragment votes for one complete spelling. Disagreeing overlapping
+    /// mates abstain, and a tie cannot nominate a haplotype.
+    fn spelling(
+        &self,
+        held: &HeldReads,
+        left: Pos0,
+        right: Pos0,
+        strand: Strand,
+    ) -> Option<Vec<Base>> {
+        let anchor = self.event.anchor;
+        let engine = &held.parts.iter().find(|part| part.columns.contains(&anchor))?.engine;
+        let mut fragments = HashMap::new();
+        for rec in
+            engine.records_overlapping(anchor, anchor).filter_map(|i| engine.store().record(i))
+        {
+            if rec.extra().strand != Some(strand) {
+                continue;
+            }
+            if let Some(seq) = inserted_window(rec, self.event, left, right) {
+                fragments
+                    .entry(rec.fragment_idx())
+                    .and_modify(|other| {
+                        if *other != Some(seq) {
+                            *other = None;
+                        }
+                    })
+                    .or_insert(Some(seq));
+            }
+        }
+        let mut counts = HashMap::new();
+        let n = fragments.len();
+        for seq in fragments.into_values().flatten() {
+            *counts.entry(seq).or_insert(0_usize) += 1;
+        }
+        let (seq, count) = counts.into_iter().max_by_key(|&(_, count)| count)?;
+        (count > n / 2 && count >= self.min_fragments as usize)
+            .then(|| seq.iter().map(|b| b.to_base()).collect())
+    }
+}
+
+fn links(
+    segment: &Segment,
+    columns: &[PileupMetrics],
+    chains: &[&IndelChain],
+    held: &HeldReads,
+    floor: CandidateFloor,
+) -> Vec<Link> {
     let mut observations = Vec::new();
     for (chain, data) in chains.iter().enumerate() {
         for event in &data.events {
-            let counts = columns
+            let Some(column) = columns
                 .binary_search_by_key(&event.anchor, |p| p.pos)
                 .ok()
                 .and_then(|i| columns.get(i))
-                .and_then(|p| p.indel_data.as_ref())
-                .and_then(|data| {
-                    data.counts.alleles.iter().find(|a| Some(&a.allele) == event.allele.as_indel())
-                });
+            else {
+                continue;
+            };
+            let counts = column.indel_data.as_ref().and_then(|data| {
+                data.counts.alleles.iter().find(|a| Some(&a.allele) == event.allele.as_indel())
+            });
             if let Some(counts) = counts.filter(|c| c.strand_balance != 0) {
-                observations.push((event, chain, counts.strand_balance));
+                observations.push(Seed {
+                    event,
+                    chain,
+                    balance: counts.strand_balance,
+                    exclusive: counts.strand_balance.abs() == i64::from(counts.total),
+                    min_fragments: floor.at(column.pos_metrics.depth),
+                });
             }
         }
     }
-    observations.sort_by_key(|(event, _, _)| event.anchor);
+    observations.sort_by_key(|s| s.event.anchor);
     let mut links = Vec::new();
-    for (i, &(left, first, balance)) in observations.iter().enumerate() {
-        for &(right, last, other) in observations.iter().skip(i + 1) {
-            if right.anchor.as_u32() - left.anchor.as_u32() > MAX_PLACEMENT_SPAN {
+    for (i, left) in observations.iter().enumerate() {
+        for right in observations.iter().skip(i + 1) {
+            if right.event.anchor.as_u32() - left.event.anchor.as_u32() > MAX_PLACEMENT_SPAN {
                 break;
             }
-            if balance.signum() == other.signum() {
+            if left.balance.signum() == right.balance.signum() {
                 continue;
             }
-            let (top, bottom) = if balance > 0 { (left, right) } else { (right, left) };
-            if let Some(inferred) =
-                reconcile(segment, top, bottom).and_then(|edit| canonical(segment, &edit))
-            {
-                links.push(Link { first, last, inferred });
+            let (top, bottom) = if left.balance > 0 { (left, right) } else { (right, left) };
+            let inferred = reconcile(segment, top.event, bottom.event, |start, end| {
+                if !top.exclusive || !bottom.exclusive {
+                    return None;
+                }
+                Some((
+                    top.spelling(held, start, end, Strand::OT)?,
+                    bottom.spelling(held, start, end, Strand::OB)?,
+                ))
+            });
+            if let Some(inferred) = inferred.and_then(|edit| canonical(segment, &edit)) {
+                links.push(Link { first: left.chain, last: right.chain, inferred });
             }
         }
     }
@@ -160,7 +271,7 @@ pub(super) fn rescore(
     params: &PileupMappingParams,
 ) -> Result<()> {
     let chains: Vec<_> = held.parts.iter().flat_map(|part| &part.indel_chains).collect();
-    let links = links(segment, columns, &chains);
+    let links = links(segment, columns, &chains, held, params.indel_floor);
     let (regions, overflow) = regions(segment, &chains, &links)?;
     if regions.is_empty() && overflow == 0 {
         return Ok(());
