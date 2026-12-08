@@ -579,8 +579,6 @@ dependencies = [
 [[package]]
 name = "compair"
 version = "0.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ee6408b22dc2802607f78e69372012ad579b8951c4a09b088b88bad3aca69e97"
 dependencies = [
  "bytemuck",
  "fearless_simd",
@@ -2499,8 +2497,6 @@ dependencies = [
 [[package]]
 name = "seqair-types"
 version = "0.4.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "58042bfccf0b29b5a470f4ec5aeb5fc1a2d2cb302dd54d9926112ca37dfa88bd"
 dependencies = [
  "bytemuck",
  "fearless_simd",
