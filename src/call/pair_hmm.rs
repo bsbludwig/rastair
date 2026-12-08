@@ -118,6 +118,7 @@ pub use scoring::{
 };
 #[cfg(test)]
 pub use scoring::{score, unexplained_joined_rows};
+pub(crate) use scoring::{Gap, gap_open_qual};
 
 /// Events, indels and substitutions, a cluster scores at most: every subset of them is a
 /// haplotype, so this bounds the alignments per read at `2^MAX_EVENTS`. Four, not

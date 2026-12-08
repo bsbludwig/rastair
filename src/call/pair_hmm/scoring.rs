@@ -1,8 +1,10 @@
 //! The compair side: haplotypes built from a cluster's events, reads with their
 //! gap model, and one batched alignment per cluster.
 //!
-//! Gaps are scored by compair's `PcrIndelModel` (GATK's PCR indel model) with
-//! the tandem-repeat gap open floored at Q20. [`prepare`] builds the cluster,
+//! Gaps open at a quality that falls with the repetitions of the tandem run
+//! a read base sits in ([`gap_open_qual`]), the shape of compair's
+//! `PcrIndelModel` but with homopolymers on their own curve, fitted with
+//! `rastair stutter`. [`prepare`] builds the cluster,
 //! haplotypes, reads and bands; [`Prepared::align`] runs the CPU kernel and
 //! [`Prepared::push`] / [`Prepared::finish_gpu`] the GPU one, both through
 //! `rows`. In an all-substitution cluster a haplotype carrying a divergent CpG
@@ -34,22 +36,122 @@ use crate::{
     vcf::CpgSide,
 };
 use compair::{
-    Band, Betas, ConversionModel, CpgRole, Haplotype, Log10Likelihood, PcrIndelModel, Probability,
-    Read, TapsEmission, Workspace,
+    Band, Betas, ConversionModel, CpgRole, Haplotype, Log10Likelihood, Probability, Read,
+    TapsEmission, Workspace,
 };
 use seqair_types::{Base, BaseQuality, MappingQuality, Pos0, SmallVec, Strand};
 use std::{borrow::Cow, cell::Cell};
 
-/// GATK's conservative PCR indel model, but with the gap-open quality in a
-/// tandem repeat floored at Q20 rather than Q10: the library's PCR stutter
-/// rate in a long tract.
-const PCR_INDEL_MODEL: PcrIndelModel = PcrIndelModel {
-    gap_open: BaseQuality::from_byte(45),
-    floor: BaseQuality::from_byte(20),
-    rate: 3.0,
-    max_unit: 8,
-    max_repeats: 20,
-};
+/// Gap-open quality outside any tandem run.
+const GAP_OPEN: u8 = 45;
+/// Longest tandem unit looked for.
+const MAX_UNIT: usize = 8;
+/// Repetitions beyond this count as this many.
+const MAX_REPEATS: usize = 20;
+
+/// How the gap-open quality falls with a tandem run's repetitions `r`:
+/// `GAP_OPEN - exp(r / (rate · ln 2)) + 1`, rounded, at least `floor`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct RepeatCurve {
+    floor: u8,
+    rate: f64,
+}
+
+/// One-unit stutter in homopolymers as `rastair stutter` measures it, the
+/// same within 1–2 Phred on five TAPS and 5base libraries (10x to 73x, 1 ng
+/// to 100 ng): about Q36 per base at 7 repetitions, Q27 at 9. The curve
+/// reaches the floor at 10, where the measured rate is still Q24.5 (Q22.6 at
+/// 11), and the floor is below the measured Q21–22 from 12 on: a floor of 22
+/// cost 0.01 deletion F1 at 26x, for a reason not yet known.
+const HOMOPOLYMER: RepeatCurve = RepeatCurve { floor: 20, rate: 4.4 };
+
+/// Deletions of units of two to [`MAX_UNIT`] bases, fitted to dinucleotides:
+/// one-unit slips as `rastair stutter` measures them, as the per-base open
+/// that the gap's further bases at [`GAP_EXTEND_QUAL`] bring to that rate
+/// (Q32.5 at 4 repetitions, Q20 at 6, Q16 from 7). Insertions slip 3–5 Phred
+/// less often ([`LONGER_UNIT_INSERTIONS`]). Below the old Q20 floor, these
+/// curves removed false whole-unit deletions on seven datasets and made few
+/// indels that are not whole units cheaper.
+const LONGER_UNIT_DELETIONS: RepeatCurve = RepeatCurve { floor: 17, rate: 2.3 };
+const LONGER_UNIT_INSERTIONS: RepeatCurve = RepeatCurve { floor: 21, rate: 2.5 };
+
+/// Which way a read's gap goes against a haplotype.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Gap {
+    Insertion,
+    Deletion,
+}
+
+impl RepeatCurve {
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "rounded and clamped into floor..=GAP_OPEN first"
+    )]
+    fn at(self, repeats: usize) -> BaseQuality {
+        let open = f64::from(GAP_OPEN);
+        let repeats = f64::from(u32::try_from(repeats.min(MAX_REPEATS)).unwrap_or(u32::MAX));
+        let quality = open - (repeats / (self.rate * std::f64::consts::LN_2)).exp() + 1.0;
+        BaseQuality::from_byte(quality.round().max(f64::from(self.floor)).min(open) as u8)
+    }
+}
+
+/// The gap-open quality at a template base inside `repeats` repetitions of a
+/// `unit`-base unit; one repetition is no run.
+pub(crate) fn gap_open_qual(gap: Gap, unit: usize, repeats: usize) -> BaseQuality {
+    match (unit, gap) {
+        (1, _) => HOMOPOLYMER,
+        (_, Gap::Insertion) => LONGER_UNIT_INSERTIONS,
+        (_, Gap::Deletion) => LONGER_UNIT_DELETIONS,
+    }
+    .at(repeats)
+}
+
+/// Each read base's insertion and deletion gap-open quality: the lowest any
+/// tandem run through it gives, each run counted at its primitive unit only
+/// (twelve `A`s are a homopolymer, not also six `AA`s). A read that needs a
+/// deletion against a haplotype is one unit shorter than the template there,
+/// and one that needs an insertion one longer, so the deletion track takes
+/// the run's repetitions plus one and the insertion track minus one: each
+/// slip at the template's length, as `rastair stutter` measures it.
+fn fill_gap_open(bases: &[Base], insertion: &mut [BaseQuality], deletion: &mut [BaseQuality]) {
+    insertion.fill(gap_open_qual(Gap::Insertion, MAX_UNIT, 1));
+    deletion.fill(gap_open_qual(Gap::Deletion, MAX_UNIT, 1));
+    for unit in 1..=MAX_UNIT {
+        let mut i = unit;
+        while i < bases.len() {
+            let same = |k: usize| k.checked_sub(unit).and_then(|j| bases.get(j)) == bases.get(k);
+            if !same(i) {
+                i += 1;
+                continue;
+            }
+            let mut end = i;
+            while end + 1 < bases.len() && same(end + 1) {
+                end += 1;
+            }
+            let run = i - unit..end + 1;
+            let repeats = run.len() / unit;
+            let motif = bases.get(run.start..run.start + unit).unwrap_or_default();
+            let primitive = (1..unit)
+                .filter(|d| unit % d == 0)
+                .all(|d| motif.iter().zip(motif.iter().skip(d)).any(|(a, b)| a != b));
+            if repeats > 1 && primitive {
+                for (track, gap, template) in [
+                    (&mut *insertion, Gap::Insertion, repeats - 1),
+                    (&mut *deletion, Gap::Deletion, repeats + 1),
+                ] {
+                    let quality = gap_open_qual(gap, unit, template);
+                    for slot in track.iter_mut().take(run.end).skip(run.start) {
+                        if quality.as_byte() < slot.as_byte() {
+                            *slot = quality;
+                        }
+                    }
+                }
+            }
+            i = end + 1;
+        }
+    }
+}
 
 /// Gap extension everywhere (GATK's).
 const GAP_EXTEND_QUAL: BaseQuality = BaseQuality::from_byte(10);
@@ -153,8 +255,13 @@ impl HaplotypeRead {
         } else {
             Cow::Borrowed(quals)
         };
-        let read =
-            Read::with_pcr_indel_model(bases, &quals, &PCR_INDEL_MODEL, GAP_EXTEND_QUAL, strand)?;
+        let (mut insertion, mut deletion) = (
+            vec![BaseQuality::UNAVAILABLE; bases.len()],
+            vec![BaseQuality::UNAVAILABLE; bases.len()],
+        );
+        fill_gap_open(bases, &mut insertion, &mut deletion);
+        let gap = vec![GAP_EXTEND_QUAL; bases.len()];
+        let read = Read::new(bases, &quals, &insertion, &deletion, &gap, strand)?;
         Ok(Self { read, offset, mates: Mates::One })
     }
 
@@ -772,6 +879,35 @@ mod tests {
     use super::*;
     use crate::call::pair_hmm::{EventIdx, HapIdx, HapPair, fixtures::ALT};
     use crate::call::{test_helpers::pos0, variant_calling::VariantCallingParams};
+
+    #[test]
+    fn a_homopolymer_takes_its_own_curve_at_the_templates_length() {
+        let bases: Vec<Base> = b"CGAAAAAAAAGT".iter().map(|&b| Base::from(b)).collect();
+        let (mut insertion, mut deletion) =
+            (vec![BaseQuality::from_byte(0); 12], vec![BaseQuality::from_byte(0); 12]);
+        fill_gap_open(&bases, &mut insertion, &mut deletion);
+        assert_eq!(deletion.get(2..10), Some(&[HOMOPOLYMER.at(9); 8][..]));
+        assert_eq!(insertion.get(2..10), Some(&[HOMOPOLYMER.at(7); 8][..]));
+        assert_eq!(deletion.first(), Some(&BaseQuality::from_byte(GAP_OPEN - 1)));
+    }
+
+    #[test]
+    fn a_dinucleotide_run_takes_the_longer_units_curve() {
+        let bases: Vec<Base> = b"GACACACACACAG".iter().map(|&b| Base::from(b)).collect();
+        let (mut insertion, mut deletion) =
+            (vec![BaseQuality::from_byte(0); 13], vec![BaseQuality::from_byte(0); 13]);
+        fill_gap_open(&bases, &mut insertion, &mut deletion);
+        assert_eq!(deletion.get(1..12), Some(&[LONGER_UNIT_DELETIONS.at(6); 11][..]));
+        assert_eq!(insertion.get(1..12), Some(&[LONGER_UNIT_INSERTIONS.at(4); 11][..]));
+    }
+
+    /// The measured homopolymer curve at the repetitions `rastair stutter`
+    /// was fitted on, and the floor beyond.
+    #[test]
+    fn the_homopolymer_curve_falls_to_its_floor_by_ten_repetitions() {
+        let at: Vec<u8> = (5..=11).map(|r| HOMOPOLYMER.at(r).as_byte()).collect();
+        assert_eq!(at, [41, 39, 36, 32, 27, 20, 20]);
+    }
 
     const WINDOW: &[u8] = b"ACGTTAGCATCGGATCCATGACTGATCGGCTAGCTTACGGATCCTAGGCTAAGCTTTTTTTTTTTTTGACTAGCATCGGATCGATCAGCTAGCTGATCGATGCTAGCTAGTC";
 
