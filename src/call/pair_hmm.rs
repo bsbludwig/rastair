@@ -112,6 +112,7 @@ use seqair_types::{Base, MappingQuality, Phred, Pos0, SmallVec};
 use std::num::NonZeroU8;
 
 mod scoring;
+pub(crate) use scoring::{Gap, gap_open_qual};
 pub use scoring::{
     HaplotypeFragment, HaplotypeRead, HaplotypeScratch, MAX_MATES, MISSING_QUAL, MateIndels,
     Placement, Prepared, prepare, take_unexplained_joined_rows,

@@ -120,7 +120,9 @@ impl RecordFilters {
 
         match (self.vcf_all, self.cpgs_only) {
             (false, false) => record.covered() && (cpg || record.is_variant()),
-            (false, true) => record.covered() && cpg,
+            // A strand-merged indel's column may hold no read of its own:
+            // its record stands on the pair-HMM's reads, its CpG on none.
+            (false, true) => record.pos_metrics.depth > 0 && cpg,
             (true, false) => true, // --all means all
             (true, true) => cpg,
         }

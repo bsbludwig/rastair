@@ -6,7 +6,10 @@
 //! also misplace a converted base in the aligned flank. In that case
 //! insertion discovery can supply the fragment sequences at the same flanks.
 
-use crate::call::{pair_hmm::Event, pileup::indels::IndelAllele};
+use crate::call::{
+    pair_hmm::Event,
+    pileup::indels::{IndelAllele, strand_merged},
+};
 use crate::sequence::Segment;
 use seqair_types::{Base, Pos0};
 
@@ -83,30 +86,10 @@ fn infer_edit(
     ot: &[Base],
     ob: &[Base],
 ) -> Option<Event> {
-    if ot == ob || ot.len() != ob.len() {
+    if ot == ob || ot.contains(&Base::Unknown) || ob.contains(&Base::Unknown) {
         return None;
     }
-    let joined: Vec<_> = ot
-        .iter()
-        .zip(ob)
-        .map(|(&t, &b)| match (t, b) {
-            (Base::Unknown, _) | (_, Base::Unknown) => None,
-            (a, b) if a == b => Some(a),
-            (Base::T, Base::C) => Some(Base::C),
-            (Base::G, Base::A) => Some(Base::G),
-            _ => None,
-        })
-        .collect::<Option<_>>()?;
-    for (i, (&t, &b)) in ot.iter().zip(ob).enumerate().filter(|(_, (t, b))| t != b) {
-        let cpg = match (t, b) {
-            (Base::T, Base::C) => joined.get(i + 1) == Some(&Base::G),
-            (Base::G, Base::A) => i.checked_sub(1).and_then(|j| joined.get(j)) == Some(&Base::C),
-            _ => false,
-        };
-        if !cpg {
-            return None;
-        }
-    }
+    let joined = strand_merged(ot, ob)?;
     for pos in first.as_u32()..=last.as_u32() {
         let anchor = Pos0::new(pos)?;
         // The window starts one base before the first anchor.

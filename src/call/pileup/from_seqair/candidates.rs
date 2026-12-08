@@ -1,8 +1,11 @@
 //! Which alleles a cluster scores, and which columns form one.
 //!
 //! Indel columns are not scored while they are built. After a sub-segment's
-//! column loop, kept indel columns within `CLUSTER_GAP` of the previous one
-//! form a cluster (chained, so it can be longer).
+//! column loop, kept indel columns within `CLUSTER_GAP` of each other, or
+//! whose candidate alleles touch one tandem tract, form a cluster (chained, so
+//! it can be longer; [`cluster_chains`]). A segment or sub-segment edge still
+//! cuts a cluster, so a tract that crosses one is scored in two pieces; the
+//! exposure is the tract's length, no longer `CLUSTER_GAP`.
 //!
 //! - [`cluster_candidates`]: a cluster's events are its columns' alleles
 //!   [`CandidateFloor`] admits (`--min-indel-ao`), ranked by read count, then
@@ -13,6 +16,19 @@
 //!   order: `Cluster::events`, `EventIdx`, the calls and the `ALT` column keep
 //!   it. An allele not ranked in is never called. An SNV cluster holds
 //!   `SNV_CLUSTER_EVENTS` (three): the engine forests were trained on those.
+//! - An indel that makes or holds a methylated CpG is spelled differently by
+//!   OT and OB reads, often at different anchors, and neither spelling is the
+//!   allele. `strand_merged_alleles` adds the allele a pair of an OT-only
+//!   and an OB-only candidate merge into, with both their reads; a candidate
+//!   is a twin once. Where reads spell that allele too, twins of three reads
+//!   or more are dropped as its converted readings; otherwise they stay, as a
+//!   merge of single reads in a CpG-rich tract is often wrong. Its anchor may
+//!   hold no column, as no read spells it; `process::pileups` then inserts an
+//!   empty one to write its record (and drops the event where the anchor
+//!   falls outside the sub-segment). That column has no pileup: it is no
+//!   CpG-only record, and the phasing depth guard sees depth 0 there. The SNV
+//!   pass's indel context sees the spellings, not the merge. Debug lines `strand-merged candidate` under
+//!   `RASTAIR_LOG=rastair::pair_hmm::verdict=debug` show each merge.
 //! - [`cascade_events`] admits an SNV alt to the SNV engine (see
 //!   `call::process::pileups`): of the alts the first-stage forest scores at
 //!   [`CASCADE_MIN_SCORE`] or more, the two it scores highest. An SNV within
@@ -28,18 +44,24 @@
 //!   neighbourhood share a cluster, so only chains of more events than a
 //!   cluster holds cost more.
 
-use crate::call::pileup::indels::{IndelAllele, IndelAlleleCounts};
+use super::cluster::{event_footprint, tandem_runs};
+use crate::call::pileup::indels::{IndelAllele, IndelAlleleCounts, strand_merged};
+use crate::sequence::ReferenceWindow;
 use crate::{
     call::pair_hmm::{Allele, Cluster, Event, MAX_EVENTS, SNV_CLUSTER_EVENTS},
     metrics::{Alt, PileupMetrics},
+    utils::ByStrand,
 };
-use seqair_types::{Pos0, SmallVec};
-use std::cmp::Reverse;
+use seqair_types::{Base, Pos0, SmallVec, Strand};
+use std::{
+    cmp::Reverse,
+    ops::{Range, RangeInclusive},
+};
 
 /// Columns closer than this are one cluster: their alleles are often the
 /// aligner's different spellings of one tract event, or two events one
-/// allele carries, and either needs them scored together. 6, 12 and 20 bp
-/// are alike on chr12 at both depths, 20 a shade better at 73x.
+/// allele carries, and either needs them scored together. 6, 12 and 20 bp are alike on chr12 at both depths, 20 a
+/// shade better at 73x.
 const CLUSTER_GAP: u32 = 20;
 
 /// Which of a column's results a cluster's scores become.
@@ -53,18 +75,110 @@ pub(crate) enum ClusterPass {
     Snvs,
 }
 
-/// `columns` (indices into `pileups`, ascending) cut into chains of
-/// neighbours within [`CLUSTER_GAP`].
-pub(crate) fn cluster_chains<'a>(
+/// Copies of a unit a run needs to be a tract [`cluster_chains`] reaches
+/// over. A run of two copies is at most 16 bp, which the position rule
+/// covers, and in the random sequence between tracts two-copy runs of short
+/// units are common enough that, unioned around a footprint, they would link
+/// columns no aligner spelling relates.
+const TRACT_MIN_COPIES: i32 = 3;
+
+/// How far a column reaches for others to chain with.
+#[derive(Clone, Copy)]
+pub(crate) enum Reach<'r> {
+    /// Columns within [`CLUSTER_GAP`] of each other.
+    Position,
+    /// Also columns whose tracts overlap: a column's tract is the tandem runs
+    /// of [`TRACT_MIN_COPIES`] or more that its alleles [`CandidateFloor`]
+    /// admits touch.
+    Tract { reference: &'r ReferenceWindow, floor: CandidateFloor },
+}
+
+/// `columns` (indices into `pileups`, ascending) cut into chains, two columns
+/// linked when their positions lie within [`CLUSTER_GAP`] or, under
+/// [`Reach::Tract`], when their tracts overlap. The spellings of one
+/// tandem-tract event then share a chain however long the tract: where TAPS
+/// converts the base past a tract, the aligner puts the event at the tract's
+/// left end on one strand and at its right end on the other.
+pub(crate) fn cluster_chains(
     pileups: &[PileupMetrics],
-    columns: &'a [usize],
-) -> Vec<&'a [usize]> {
-    let pos = |i: usize| pileups.get(i).map(|p| p.pos);
-    columns
-        .chunk_by(|&a, &b| {
-            pos(a).zip(pos(b)).is_some_and(|(a, b)| b.as_u32().abs_diff(a.as_u32()) <= CLUSTER_GAP)
+    columns: &[usize],
+    reach: Reach<'_>,
+) -> Vec<Vec<usize>> {
+    let placed: Vec<(usize, u32, RangeInclusive<u32>)> = columns
+        .iter()
+        .filter_map(|&i| {
+            let column = pileups.get(i)?;
+            let pos = column.pos.as_u32();
+            let extent = match reach {
+                Reach::Position => pos..=pos,
+                Reach::Tract { reference, floor } => tract_extent(column, reference, floor),
+            };
+            Some((i, pos, extent))
         })
+        .collect();
+    let spans: Vec<(u32, RangeInclusive<u32>)> =
+        placed.iter().map(|(_, pos, extent)| (*pos, extent.clone())).collect();
+    chain_ranges(&spans)
+        .into_iter()
+        .map(|range| placed.get(range).unwrap_or_default().iter().map(|(i, ..)| *i).collect())
         .collect()
+}
+
+/// The index ranges of `spans` that form chains. Each span is a position and
+/// an extent holding it, ascending by position; two are linked when their
+/// positions lie within [`CLUSTER_GAP`] or their extents overlap. Since an
+/// extent holds its position, a chain is a run of neighbours.
+pub(super) fn chain_ranges(spans: &[(u32, RangeInclusive<u32>)]) -> Vec<Range<usize>> {
+    // Extents are not ordered like positions, so an extent link crosses a cut
+    // when any extent before it reaches any extent after it.
+    let mut from: Vec<u32> = spans
+        .iter()
+        .rev()
+        .scan(u32::MAX, |min, (_, extent)| {
+            *min = (*min).min(*extent.start());
+            Some(*min)
+        })
+        .collect();
+    from.reverse();
+    let mut ranges = Vec::new();
+    let mut start = 0;
+    let mut previous: Option<(u32, u32)> = None;
+    for (k, ((pos, extent), &from)) in spans.iter().zip(&from).enumerate() {
+        if let Some((previous, reach)) = previous
+            && pos.abs_diff(previous) > CLUSTER_GAP
+            && reach < from
+        {
+            ranges.push(start..k);
+            start = k;
+        }
+        let reach = previous.map_or(*extent.end(), |(_, reach)| reach.max(*extent.end()));
+        previous = Some((*pos, reach));
+    }
+    if start < spans.len() {
+        ranges.push(start..spans.len());
+    }
+    ranges
+}
+
+/// The column's position and the tandem runs of [`TRACT_MIN_COPIES`] or more
+/// that its admitted indel alleles touch; not the alleles' own footprint, so
+/// that a long deletion outside a tract reaches no further than its position.
+fn tract_extent(
+    column: &PileupMetrics,
+    reference: &ReferenceWindow,
+    floor: CandidateFloor,
+) -> RangeInclusive<u32> {
+    let pos = column.pos.as_u32();
+    let start = i64::from(reference.start.as_u32());
+    let genomic = |i: i32| u32::try_from(start + i64::from(i)).ok();
+    admitted(column, floor)
+        .filter_map(|counted| {
+            let event = Event { anchor: column.pos, allele: counted.allele.clone().into() };
+            let footprint = event_footprint(&event, reference.start)?;
+            let runs = tandem_runs(&reference.bases, &footprint, TRACT_MIN_COPIES)?;
+            Some(genomic(*runs.start())?..=genomic(*runs.end())?)
+        })
+        .fold(pos..=pos, |a, b| (*a.start()).min(*b.start())..=(*a.end()).max(*b.end()))
 }
 
 /// An SNV cluster to score: its columns (indices into the pileups,
@@ -86,7 +200,8 @@ pub(crate) struct SnvColumn {
 
 /// The SNV clusters of a sub-segment, one per SNV column, those of equal
 /// events merged. An SNV column within [`CLUSTER_GAP`] of one of the
-/// `indel_chains` (each with the events the indel pass scored) whose events
+/// `indel_chains` (chained by [`Reach::Position`], each with its candidate
+/// events) whose events
 /// it admits takes those as context, the nearest such chain; the other SNV
 /// columns chain among themselves. Then each column takes its nearest
 /// neighbours among the SNV columns of its chain or indel context while
@@ -246,24 +361,41 @@ impl CandidateFloor {
 /// The cluster's events: the alleles the most reads carry, of those
 /// [`CandidateFloor`] admits, as many as [`Cluster::admits`], in record order. Ties
 /// go by the allele itself, so neither the choice nor the order depends on
-/// which read the engine yielded first.
+/// which read the engine yielded first. The alleles include the
+/// [`strand_merged_alleles`] of the columns' alleles, `reference` giving the
+/// reference base at a position.
 pub(crate) fn cluster_candidates<'a>(
     columns: impl Iterator<Item = &'a PileupMetrics>,
     floor: CandidateFloor,
+    reference: impl Fn(Pos0) -> Option<Base>,
 ) -> SmallVec<Event, MAX_EVENTS> {
-    let mut alleles: SmallVec<(Pos0, &IndelAlleleCounts), 8> = columns
+    let observed: SmallVec<Candidate, 8> = columns
         .filter_map(|column| {
             let floor = floor.at(column.pos_metrics.depth);
             Some((column.pos, floor, &column.indel_data.as_deref()?.counts))
         })
-        .flat_map(|(pos, floor, counts)| {
-            counts.alleles.iter().filter(move |a| a.total >= floor).map(move |a| (pos, a))
+        .flat_map(|(anchor, floor, counts)| {
+            counts.alleles.iter().map(move |counted| Candidate {
+                anchor,
+                allele: counted.allele.clone(),
+                total: counted.total,
+                strands: counted.strands,
+                floor,
+            })
         })
         .collect();
-    alleles.sort_by_key(|(pos, a)| (Reverse(a.total), *pos, allele_order(&a.allele)));
+    let mut alleles = strand_merged_alleles(observed, &reference);
+    alleles.retain(|candidate| candidate.total >= candidate.floor);
+    alleles.sort_by(|a, b| {
+        (Reverse(a.total), a.anchor, allele_order(&a.allele)).cmp(&(
+            Reverse(b.total),
+            b.anchor,
+            allele_order(&b.allele),
+        ))
+    });
     let mut events: SmallVec<Event, MAX_EVENTS> = SmallVec::new();
-    for (anchor, counted) in alleles {
-        let event = Event { anchor, allele: counted.allele.clone().into() };
+    for candidate in alleles {
+        let event = Event { anchor: candidate.anchor, allele: candidate.allele.into() };
         if Cluster::admits(&events, &event) {
             events.push(event);
         }
@@ -271,9 +403,557 @@ pub(crate) fn cluster_candidates<'a>(
     events
 }
 
+/// The indel alleles of `column` with the reads [`CandidateFloor`] asks for.
+fn admitted(
+    column: &PileupMetrics,
+    floor: CandidateFloor,
+) -> impl Iterator<Item = &IndelAlleleCounts> {
+    let floor = floor.at(column.pos_metrics.depth);
+    let alleles = column.indel_data.as_deref().map(|data| data.counts.alleles.as_ref());
+    alleles.unwrap_or_default().iter().filter(move |a| a.total >= floor)
+}
+
+/// An indel allele of a cluster with the fragments that carry it, by strand,
+/// and the reads its column requires of a candidate.
+#[derive(Debug, Clone)]
+struct Candidate {
+    anchor: Pos0,
+    allele: IndelAllele,
+    total: u32,
+    strands: ByStrand<u32>,
+    floor: u32,
+}
+
+impl Candidate {
+    /// Bases the allele adds to the sequence, negative for a deletion.
+    fn net_length(&self) -> i64 {
+        let len = i64::try_from(self.allele.len()).unwrap_or(i64::MAX);
+        match self.allele {
+            IndelAllele::Insertion(_) => len,
+            IndelAllele::Deletion(_) => -len,
+        }
+    }
+}
+
+/// Reads a twin's allele needs, over all its spellings, to be dropped as the
+/// converted reading of the allele it merges into: a real allele's reads all
+/// fall on one strand one time in four with two reads, one in eight with
+/// three.
+const DROP_MIN_READS: u32 = 3;
+
+/// `candidates` and the alleles their strands' spellings merge into.
+///
+/// An indel that makes or holds a methylated CpG reads differently on the
+/// two strands: OT reads show its `C` as `T`, OB reads its `G` as `A`, and
+/// the aligner may place the two spellings apart, so neither is the allele.
+/// A candidate whose allele (left-normalised, over all its spellings) (nearly)
+/// only OT reads carry and one (nearly) only OB reads carry, of the same net
+/// length and under their own floors or not, merge when their haplotypes
+/// over the pair's window merge into the one sequence both strands' reads
+/// show ([`strand_merged`]) and that is one indel against the reference.
+/// Each candidate is a twin in one merge at most, with the partner that
+/// gives the most reads, so its reads count once. One strand never merges
+/// alone, as a CpG one strand and the TAPS prior made up is no allele, nor
+/// does a spelling the other strand's reads show too.
+///
+/// A merged allele no read spells is a candidate with the reads and the
+/// highest floor of its twins, and the twins stay: a merge of single reads
+/// in a CpG-rich tract is often wrong. Where reads spell it too (often one
+/// of the twins), the twins that are not it are its converted readings:
+/// their reads are its reads, and they are dropped given [`DROP_MIN_READS`].
+fn strand_merged_alleles(
+    mut candidates: SmallVec<Candidate, 8>,
+    reference: &impl Fn(Pos0) -> Option<Base>,
+) -> SmallVec<Candidate, 8> {
+    let normalised: SmallVec<(Pos0, IndelAllele), 8> =
+        candidates.iter().map(|c| left_normalised(c.anchor, &c.allele, reference)).collect();
+    // In a tract the strands often place one allele differently, so a
+    // twin's reads are those of every spelling of its allele.
+    let pooled: SmallVec<(u32, u32, u32), 8> = normalised
+        .iter()
+        .map(|allele| {
+            let spellings = candidates.iter().zip(&normalised).filter(|(_, n)| *n == allele);
+            spellings.fold((0, 0, 0), |(total, ot, ob), (c, _)| {
+                (total + c.total, ot + c.strands.ot, ob + c.strands.ob)
+            })
+        })
+        .collect();
+    // At most a tenth on the other strand, as a sequence that strand's reads
+    // show too is no conversion; reads of unknown strand may be either.
+    let confined = |index: usize, strand: Strand| {
+        let Some(&(total, ot, ob)) = pooled.get(index) else { return false };
+        let own = match strand {
+            Strand::OT => ot,
+            Strand::OB => ob,
+        };
+        own > 0 && (total - own) * 9 <= own
+    };
+    let on =
+        |strand: Strand| candidates.iter().enumerate().filter(move |&(i, _)| confined(i, strand));
+    let mut pairs: Vec<(Candidate, usize, usize)> = Vec::new();
+    for (o, ot) in on(Strand::OT) {
+        for (b, ob) in on(Strand::OB) {
+            if ot.net_length() != ob.net_length() {
+                continue;
+            }
+            let Some((anchor, allele)) = merge_pair(ot, ob, reference) else { continue };
+            let twins = Candidate {
+                anchor,
+                allele,
+                total: ot.total + ob.total,
+                strands: ByStrand {
+                    ot: ot.strands.ot + ob.strands.ot,
+                    ob: ot.strands.ob + ob.strands.ob,
+                },
+                floor: ot.floor.max(ob.floor),
+            };
+            pairs.push((twins, o, b));
+        }
+    }
+    pairs.sort_by(|(a, ao, ab), (b, bo, bb)| {
+        (Reverse(a.total), a.anchor, allele_order(&a.allele), ao, ab).cmp(&(
+            Reverse(b.total),
+            b.anchor,
+            allele_order(&b.allele),
+            bo,
+            bb,
+        ))
+    });
+    let mut paired: SmallVec<usize, 8> = SmallVec::new();
+    let mut merged: SmallVec<(Candidate, SmallVec<usize, 4>), 2> = SmallVec::new();
+    for (twins, o, b) in pairs {
+        if paired.contains(&o) || paired.contains(&b) {
+            continue;
+        }
+        paired.extend([o, b]);
+        tracing::debug!(
+            target: "rastair::pair_hmm::verdict",
+            ot = ?candidates.get(o).map(|c| (c.anchor, &c.allele, c.strands.ot, c.strands.ob)),
+            ob = ?candidates.get(b).map(|c| (c.anchor, &c.allele, c.strands.ot, c.strands.ob)),
+            merged = ?(twins.anchor, &twins.allele),
+            total = twins.total,
+            "strand-merged candidate"
+        );
+        let same =
+            merged.iter_mut().find(|(m, _)| m.anchor == twins.anchor && m.allele == twins.allele);
+        match same {
+            Some((same, twin_indices)) => {
+                same.total += twins.total;
+                same.strands.ot += twins.strands.ot;
+                same.strands.ob += twins.strands.ob;
+                same.floor = same.floor.max(twins.floor);
+                twin_indices.extend([o, b]);
+            }
+            None => merged.push((twins, [o, b].into_iter().collect())),
+        }
+    }
+    let mut converted: SmallVec<usize, 4> = SmallVec::new();
+    for (twins, twin_indices) in merged {
+        let key = (twins.anchor, twins.allele.clone());
+        let Some(at) = normalised.iter().position(|n| *n == key) else {
+            candidates.push(twins);
+            continue;
+        };
+        // The twins' reads are the allele's whether or not the twins stay,
+        // as a merged allele no read spells has them too.
+        for twin in twin_indices.into_iter().filter(|&twin| normalised.get(twin) != Some(&key)) {
+            let reads = candidates.get(twin).map_or(0, |c| c.total);
+            if let Some(same) = candidates.get_mut(at) {
+                same.total += reads;
+                same.floor = same.floor.max(twins.floor);
+            }
+            if pooled.get(twin).is_some_and(|p| p.0 >= DROP_MIN_READS) {
+                converted.push(twin);
+            }
+        }
+    }
+    let mut index = 0..;
+    candidates.retain(|_| index.next().is_none_or(|i| !converted.contains(&i)));
+    candidates
+}
+
+/// The one left-normalised indel that `ot`'s and `ob`'s haplotypes merge
+/// into, if they merge into an indel.
+fn merge_pair(
+    ot: &Candidate,
+    ob: &Candidate,
+    reference: &impl Fn(Pos0) -> Option<Base>,
+) -> Option<(Pos0, IndelAllele)> {
+    let end = |c: &Candidate| match &c.allele {
+        IndelAllele::Deletion(deleted) => {
+            Some(c.anchor.as_u64() + u64::try_from(deleted.len()).ok()? + 1)
+        }
+        IndelAllele::Insertion(_) => Some(c.anchor.as_u64() + 1),
+    };
+    // A base either side, so a CpG across the window's edge is in it.
+    let start = ot.anchor.min(ob.anchor).as_u64().checked_sub(1)?;
+    let last = end(ot)?.max(end(ob)?) + 1;
+    let window: Vec<Base> =
+        (start..=last).map(|pos| reference(Pos0::try_from(pos).ok()?)).collect::<Option<_>>()?;
+    let haplotype = |c: &Candidate| -> Option<Vec<Base>> {
+        let at = usize::try_from(c.anchor.as_u64() - start).ok()? + 1;
+        let (head, tail) = (window.get(..at)?, window.get(at..)?);
+        Some(match &c.allele {
+            IndelAllele::Insertion(inserted) => [head, inserted, tail].concat(),
+            IndelAllele::Deletion(deleted) => [head, tail.get(deleted.len()..)?].concat(),
+        })
+    };
+    let (ot_haplotype, ob_haplotype) = (haplotype(ot)?, haplotype(ob)?);
+    let merged = strand_merged(&ot_haplotype, &ob_haplotype)?;
+    let (offset, allele) = indel_against(&window, &merged)?;
+    let anchor = Pos0::try_from(start + u64::try_from(offset).ok()?).ok()?;
+    Some(left_normalised(anchor, &allele, reference))
+}
+
+/// The one indel that turns `reference` into `haplotype`, at the window index
+/// of its anchor; `None` unless they differ by exactly one indel with an
+/// anchor in the window.
+fn indel_against(reference: &[Base], haplotype: &[Base]) -> Option<(usize, IndelAllele)> {
+    let shorter = reference.len().min(haplotype.len());
+    let prefix = reference.iter().zip(haplotype).take_while(|(a, b)| a == b).count();
+    let suffix = reference
+        .iter()
+        .rev()
+        .zip(haplotype.iter().rev())
+        .take(shorter - prefix)
+        .take_while(|(a, b)| a == b)
+        .count();
+    let anchor = prefix.checked_sub(1)?;
+    let removed = reference.get(prefix..reference.len() - suffix)?;
+    let added = haplotype.get(prefix..haplotype.len() - suffix)?;
+    match (removed.is_empty(), added.is_empty()) {
+        (true, false) => Some((anchor, IndelAllele::Insertion(added.iter().copied().collect()))),
+        (false, true) => Some((anchor, IndelAllele::Deletion(removed.iter().copied().collect()))),
+        _ => None,
+    }
+}
+
+/// `allele` at `anchor` moved left as far as the reference spells it alike,
+/// as aligners place an indel in a run.
+fn left_normalised(
+    mut anchor: Pos0,
+    allele: &IndelAllele,
+    reference: &impl Fn(Pos0) -> Option<Base>,
+) -> (Pos0, IndelAllele) {
+    let (mut bases, insertion) = match allele {
+        IndelAllele::Insertion(bases) => (bases.clone(), true),
+        IndelAllele::Deletion(bases) => (bases.clone(), false),
+    };
+    while let (Some(base), Some(&last), Some(before)) = (
+        reference(anchor),
+        bases.last(),
+        anchor.as_u32().checked_sub(1).and_then(|p| Pos0::try_from(p).ok()),
+    ) && base == last
+    {
+        bases.pop();
+        bases.insert(0, base);
+        anchor = before;
+    }
+    let allele =
+        if insertion { IndelAllele::Insertion(bases) } else { IndelAllele::Deletion(bases) };
+    (anchor, allele)
+}
+
 fn allele_order(allele: &IndelAllele) -> (u8, SmallVec<u8, 4>) {
     match allele {
         IndelAllele::Insertion(bases) => (0, bases.iter().map(|b| *b as u8).collect()),
         IndelAllele::Deletion(bases) => (1, bases.iter().map(|b| *b as u8).collect()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::call::pileup::indels::{IndelAlleleCounts, IndelCounts, IndelData};
+    use hegel::{TestCase, generators as gs};
+
+    fn bases(ascii: &[u8]) -> SmallVec<Base, 4> {
+        ascii.iter().map(|&b| Base::from(b)).collect()
+    }
+
+    fn pos(at: u32) -> Pos0 {
+        Pos0::new(at).expect("a position")
+    }
+
+    /// `sequence` as the reference from `start`.
+    fn reference_of(sequence: &[u8], start: u32) -> impl Fn(Pos0) -> Option<Base> + '_ {
+        move |at: Pos0| {
+            let index = at.as_u32().checked_sub(start)?;
+            sequence.get(usize::try_from(index).ok()?).map(|&b| Base::from(b))
+        }
+    }
+
+    /// A column at `at` whose fragments carry `allele`, `ot` on OT and `ob`
+    /// on OB.
+    fn stranded_column(at: u32, allele: IndelAllele, ot: u32, ob: u32) -> PileupMetrics {
+        let mut column = crate::call::tests::fixtures::column(at, Base::A, &[], None, &[]);
+        let counted = IndelAlleleCounts { allele, total: ot + ob, strands: ByStrand { ot, ob } };
+        let counts = IndelCounts { alleles: [counted].into_iter().collect() };
+        column.indel_data = Some(Box::new(IndelData { counts, scored: None }));
+        column
+    }
+
+    fn events(columns: &[PileupMetrics], reference: &[u8], start: u32) -> Vec<(u32, IndelAllele)> {
+        cluster_candidates(
+            columns.iter(),
+            CandidateFloor { min_reads: 2 },
+            reference_of(reference, start),
+        )
+        .into_iter()
+        .filter_map(|e| Some((e.anchor.as_u32(), e.allele.as_indel()?.clone())))
+        .collect()
+    }
+
+    /// chr4:105258295 (hg38), from 1-based 105258281: deleting `AT` from
+    /// `GACATGTG` makes `GACGTG`, a methylated CpG. OT reads show `GATGTG`
+    /// (the reference without `AC`), OB reads `GACATG` (without `TG`, under
+    /// the floor here); merged, both are the deletion of `AT`, ranked first.
+    #[test]
+    fn a_deletion_that_makes_a_cpg_is_merged_from_its_strand_spellings() {
+        const CHR4: &[u8] = b"CTGCCATTTTTGCTGACATGTGTAAAGTGATCATTTCTAA";
+        let columns = [
+            stranded_column(1014, IndelAllele::Deletion(bases(b"AC")), 3, 0),
+            stranded_column(1017, IndelAllele::Deletion(bases(b"TG")), 0, 1),
+        ];
+        assert_eq!(
+            events(&columns, CHR4, 1000),
+            [
+                (1016, IndelAllele::Deletion(bases(b"AT"))),
+                (1014, IndelAllele::Deletion(bases(b"AC")))
+            ]
+        );
+    }
+
+    /// chr3:143429763 (hg38), from 1-based 143429741: `GCG` inserted after
+    /// the `A` reads as `GTG` there on OT and as `AGC` one base to the left
+    /// on OB.
+    #[test]
+    fn an_insertion_holding_a_cpg_is_merged_from_its_strand_spellings() {
+        const CHR3: &[u8] = b"TGTGTGGAGTCCTAGTCCTCAGAGCGTGTGTAGGATGAGG";
+        let columns = [
+            stranded_column(1021, IndelAllele::Insertion(bases(b"AGC")), 0, 5),
+            stranded_column(1022, IndelAllele::Insertion(bases(b"GTG")), 4, 0),
+        ];
+        let merged = events(&columns, CHR3, 1000);
+        assert_eq!(merged.first(), Some(&(1022, IndelAllele::Insertion(bases(b"GCG")))));
+        assert_eq!(merged.len(), 3);
+    }
+
+    /// chr12:89158987 (hg38), from 1-based 89158980: `CACA` deleted from a
+    /// `CA` tract that ends in a methylated CpG. OB reads show the CpG's `G`
+    /// as `A`, so the tract one unit longer, and the aligner deletes `CACG`
+    /// at its right end. The merge is the OT spelling, which reads spell, so
+    /// the OB one is dropped as its converted reading.
+    #[test]
+    fn a_strand_spelling_of_an_observed_allele_is_dropped() {
+        const CHR12: &[u8] = b"TGTTGGATCACACACACACACACACACACACACACACACACACACACACACACACACGCAT";
+        let with_ob_reads = |ob: u32| {
+            let columns = [
+                stranded_column(1007, IndelAllele::Deletion(bases(b"CACA")), 3, 0),
+                stranded_column(1053, IndelAllele::Deletion(bases(b"CACG")), 0, ob),
+            ];
+            events(&columns, CHR12, 1000)
+        };
+        assert_eq!(with_ob_reads(3), [(1007, IndelAllele::Deletion(bases(b"CACA")))]);
+        // A real allele's two reads fall on one strand one time in four.
+        assert_eq!(with_ob_reads(2).len(), 2);
+    }
+
+    /// One read spells (one base on, as `CGGC`) the allele a one-read OT
+    /// twin and a two-read OB twin merge into; the twins are too few to drop,
+    /// but their reads are the allele's, which so outranks both (the draws
+    /// hegel first failed on).
+    #[test]
+    fn an_observed_allele_takes_the_reads_of_twins_it_keeps() {
+        let insertion = |b: &[u8]| IndelAllele::Insertion(bases(b));
+        let columns = [
+            stranded_column(1004, insertion(b"CTGG"), 1, 0),
+            stranded_column(1004, insertion(b"CCAG"), 0, 2),
+            stranded_column(1005, insertion(b"CGGC"), 0, 1),
+        ];
+        let found = events(&columns, b"NNAAACAAAAAAAA", 1000);
+        assert_eq!(found.first(), Some(&(1005, insertion(b"CGGC"))));
+        let reference = reference_of(b"NNAAACAAAAAAAA", 1000);
+        assert_eq!(
+            left_normalised(pos(1005), &insertion(b"CGGC"), &reference),
+            (pos(1004), insertion(b"CCGG"))
+        );
+    }
+
+    fn candidate(at: u32, allele: IndelAllele, total: u32, ot: u32, ob: u32) -> Candidate {
+        Candidate { anchor: pos(at), allele, total, strands: ByStrand { ot, ob }, floor: 2 }
+    }
+
+    const CHR4: &[u8] = b"CTGCCATTTTTGCTGACATGTGTAAAGTGATCATTTCTAA";
+
+    fn merged_totals(candidates: &[Candidate]) -> Vec<(u32, IndelAllele, u32)> {
+        let merged =
+            strand_merged_alleles(candidates.iter().cloned().collect(), &reference_of(CHR4, 1000));
+        merged.into_iter().map(|c| (c.anchor.as_u32(), c.allele, c.total)).collect()
+    }
+
+    /// Each twin merges once, with the partner giving the most reads, and the
+    /// allele the merge spells takes the reads of the twins it drops: the
+    /// methylated (`AC`) and unmethylated (`AT`) OT readings of deleting `AT`
+    /// both merge with the OB reading `TG`.
+    #[test]
+    fn a_twin_merges_once_and_its_reads_count_once() {
+        let at = || IndelAllele::Deletion(bases(b"AT"));
+        let candidates = [
+            candidate(1014, IndelAllele::Deletion(bases(b"AC")), 3, 3, 0),
+            candidate(1016, at(), 2, 2, 0),
+            candidate(1017, IndelAllele::Deletion(bases(b"TG")), 4, 0, 4),
+        ];
+        assert_eq!(merged_totals(&candidates), [(1016, at(), 9)]);
+    }
+
+    /// A twin has at most one read on the other strand for nine on its own,
+    /// and a read of unknown strand may be on the other.
+    #[test]
+    fn a_twin_is_confined_to_its_strand() {
+        let merges = |total: u32, ot: u32, ob: u32| {
+            let candidates = [
+                candidate(1014, IndelAllele::Deletion(bases(b"AC")), total, ot, ob),
+                candidate(1017, IndelAllele::Deletion(bases(b"TG")), 1, 0, 1),
+            ];
+            merged_totals(&candidates).iter().any(|(at, _, _)| *at == 1016)
+        };
+        assert!(merges(10, 9, 1));
+        assert!(!merges(9, 8, 1));
+        assert!(merges(10, 9, 0));
+        assert!(!merges(11, 9, 0));
+        assert!(!merges(21, 1, 0));
+    }
+
+    /// A random insertion holding a methylated CpG, read on each strand and
+    /// left-aligned like an aligner would, among one-read OB spellings of
+    /// the same length (each a possible partner of the OT twin), is the
+    /// cluster's first event, and the cluster keeps its event limit.
+    #[hegel::test]
+    fn an_insertion_holding_a_cpg_is_recovered_from_its_strand_readings(tc: TestCase) {
+        let base = |from: &[u8]| -> Base { Base::from(tc.draw(gs::sampled_from(from))) };
+        // A reference with no CpG, so every CpG a reading converts is the
+        // insertion's own; the `N`s stop left-alignment a base into the window.
+        let len = tc.draw(gs::integers::<usize>().min_value(8).max_value(40));
+        let mut reference = vec![b'N', b'N'];
+        for _ in 0..len {
+            let after_c = reference.last() == Some(&b'C');
+            reference.push(tc.draw(gs::sampled_from(if after_c { &b"ACT"[..] } else { b"ACGT" })));
+        }
+        let anchor = tc.draw(gs::integers::<usize>().min_value(2).max_value(len - 1));
+        // No CpG across either end of the insertion: it would convert a
+        // reference base, which no indel spells.
+        let mut inserted = vec![base(b"ACT")];
+        let middle = |inserted: &mut Vec<Base>| {
+            for _ in 0..tc.draw(gs::integers::<usize>().min_value(0).max_value(2)) {
+                inserted.push(base(b"ACGT"));
+            }
+        };
+        middle(&mut inserted);
+        inserted.extend([Base::C, Base::G]);
+        middle(&mut inserted);
+        inserted.push(base(b"AGT"));
+        let reference_bases: Vec<Base> = reference.iter().map(|&b| Base::from(b)).collect();
+        let (head, tail) = reference_bases.split_at(anchor + 1);
+        let haplotype = [head, &inserted, tail].concat();
+        let reading = |strand: Strand| -> Vec<Base> {
+            let at = |i: usize| haplotype.get(i).copied();
+            (0..haplotype.len())
+                .filter_map(|i| match (at(i)?, strand) {
+                    (Base::C, Strand::OT) if at(i + 1) == Some(Base::G) => Some(Base::T),
+                    (Base::G, Strand::OB) if i.checked_sub(1).and_then(at) == Some(Base::C) => {
+                        Some(Base::A)
+                    }
+                    (b, _) => Some(b),
+                })
+                .collect()
+        };
+        let start = 1000;
+        let at = reference_of(&reference, start);
+        let spelled = |strand: Strand| {
+            let (offset, allele) =
+                indel_against(&reference_bases, &reading(strand)).expect("one indel");
+            left_normalised(pos(start + u32::try_from(offset).expect("fits")), &allele, &at)
+        };
+        let (ot, ob) = (spelled(Strand::OT), spelled(Strand::OB));
+        let ot_reads = tc.draw(gs::integers::<u32>().min_value(1).max_value(20));
+        let ob_reads = tc.draw(gs::integers::<u32>().min_value(2).max_value(20));
+        let mut columns = vec![
+            stranded_column(ot.0.as_u32(), ot.1, ot_reads, 0),
+            stranded_column(ob.0.as_u32(), ob.1, 0, ob_reads),
+        ];
+        // `T`-free, so never the OT spelling, which converted a `C`.
+        for _ in 0..tc.draw(gs::integers::<usize>().min_value(0).max_value(6)) {
+            let spelling: SmallVec<Base, 4> = (0..inserted.len()).map(|_| base(b"ACG")).collect();
+            let anchor = tc.draw(gs::integers::<usize>().min_value(2).max_value(len - 1));
+            let anchor = start + u32::try_from(anchor).expect("fits");
+            columns.push(stranded_column(anchor, IndelAllele::Insertion(spelling), 0, 1));
+        }
+        let anchor = pos(start + u32::try_from(anchor).expect("fits"));
+        let truth =
+            left_normalised(anchor, &IndelAllele::Insertion(inserted.into_iter().collect()), &at);
+        let events = events(&columns, &reference, start);
+        assert!(events.len() <= MAX_EVENTS);
+        // A distractor may spell the truth elsewhere in its run.
+        let first =
+            events.first().map(|(anchor, allele)| left_normalised(pos(*anchor), allele, &at));
+        assert_eq!(first, Some(truth));
+    }
+
+    /// One strand never merges: two OT spellings, or an allele the other
+    /// strand's reads carry too, in any of its spellings, add nothing.
+    #[test]
+    fn spellings_of_one_strand_do_not_merge() {
+        const CHR4: &[u8] = b"CTGCCATTTTTGCTGACATGTGTAAAGTGATCATTTCTAA";
+        let ot_only = [
+            stranded_column(1014, IndelAllele::Deletion(bases(b"AC")), 3, 0),
+            stranded_column(1017, IndelAllele::Deletion(bases(b"TG")), 2, 0),
+        ];
+        assert_eq!(events(&ot_only, CHR4, 1000).len(), 2);
+        let balanced = [
+            stranded_column(1014, IndelAllele::Deletion(bases(b"AC")), 3, 0),
+            stranded_column(1017, IndelAllele::Deletion(bases(b"TG")), 2, 2),
+        ];
+        assert_eq!(events(&balanced, CHR4, 1000).len(), 2);
+        // chr12:3385917 leaned OB on 5 OT and 6 OB reads.
+        let leaning = [
+            stranded_column(1014, IndelAllele::Deletion(bases(b"AC")), 3, 0),
+            stranded_column(1017, IndelAllele::Deletion(bases(b"TG")), 5, 6),
+        ];
+        assert_eq!(events(&leaning, CHR4, 1000).len(), 2);
+        // OT reads place the same deletion one base on, as `GT`.
+        let placed_apart = [
+            stranded_column(1014, IndelAllele::Deletion(bases(b"AC")), 3, 0),
+            stranded_column(1017, IndelAllele::Deletion(bases(b"TG")), 0, 3),
+            stranded_column(1018, IndelAllele::Deletion(bases(b"GT")), 3, 0),
+        ];
+        assert_eq!(events(&placed_apart, CHR4, 1000).len(), 3);
+    }
+
+    /// An indel applied to a reference window and read back off it is the
+    /// indel, both left-normalised.
+    #[hegel::test]
+    fn an_applied_indel_reads_back_as_itself(tc: TestCase) {
+        let acgt = [Base::A, Base::C, Base::G, Base::T];
+        let len = tc.draw(gs::integers::<usize>().min_value(4).max_value(30));
+        let reference: Vec<Base> = (0..len).map(|_| tc.draw(gs::sampled_from(&acgt))).collect();
+        let anchor = tc.draw(gs::integers::<usize>().min_value(0).max_value(len - 2));
+        let size = tc.draw(gs::integers::<usize>().min_value(1).max_value(len - anchor - 1));
+        let (head, tail) = reference.split_at(anchor + 1);
+        let (allele, haplotype) = if tc.draw(gs::booleans()) {
+            let inserted: SmallVec<Base, 4> =
+                (0..size).map(|_| tc.draw(gs::sampled_from(&acgt))).collect();
+            let haplotype = [head, &inserted, tail].concat();
+            (IndelAllele::Insertion(inserted), haplotype)
+        } else {
+            let deleted = tail.get(..size).expect("in the window").iter().copied().collect();
+            (IndelAllele::Deletion(deleted), [head, tail.get(size..).unwrap_or_default()].concat())
+        };
+        let at = |p: Pos0| reference.get(p.as_usize()).copied();
+        let anchor = pos(u32::try_from(anchor).expect("fits"));
+        let expected = left_normalised(anchor, &allele, &at);
+        let (offset, found) = indel_against(&reference, &haplotype).expect("one indel");
+        let found_anchor = pos(u32::try_from(offset).expect("fits"));
+        assert_eq!(left_normalised(found_anchor, &found, &at), expected);
     }
 }

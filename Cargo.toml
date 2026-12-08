@@ -189,6 +189,9 @@ rust-htslib.opt-level = 3
 
 [patch.crates-io]
 rust-htslib = { version = "1.0.0", git = "https://github.com/Softleif/rust-htslib.git" }
+# compair with split insertion/deletion gap continuation, until it is released.
+compair = { git = "https://github.com/Softleif/seqair.git", branch = "feat/split-gap-tracks" }
+seqair-types = { git = "https://github.com/Softleif/seqair.git", branch = "feat/split-gap-tracks" }
 
 [profile.profiling]
 inherits = "release"

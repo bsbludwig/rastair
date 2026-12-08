@@ -362,3 +362,33 @@ Against HG001 v4.2.1 on all 22 autosomes of the same DRAGEN-aligned library, the
 | Excluding chr2, chr14 and chr15 | 0.97720965 | 0.97721208 | 0.000243 | 0 to 0.000613 |
 
 The intervals come from 10,000 paired resamples of 5 Mb genomic blocks, joining blocks crossed by an evaluation region. The two held-out recoveries were homozygous insertions at chr16:70,046,952 T>TGGC and chr18:13,593,405 T>TGTCC. The report had classified both as placement errors. The held-out interval includes zero, so this library gives limited evidence for a broader F1 gain. All 3,804,442 normalized autosomal SNV alleles and their genotypes, including phase, matched between runs.
+
+## Reconciling the two indel branches
+
+`feat/reduce_indel_error` (`a0563ca`) and `indels/report-linear-ben` (`5200068`) share `158eb06` as their merge base. The latter already ports the former's first joint-placement change. The implementation decisions below refer to the commits on those branches.
+
+| Changes | Merge decision |
+| --- | --- |
+| Joined reads, `538585e`, `c98bf9a`, `bcfa348` | Use Pascal's ordered merge of mate placements and split long joined rows away from the event and its repeat tract. Both rows still score one fragment. |
+| Stutter, `6932fbb`, `9c1af14`, `aa6f163`, `7098423` | Use the measured gap-opening and extension rates and the split insertion/deletion tracks. Keep the calibration command and the compair revision pinned in the lockfile. |
+| Indel clusters and read selection, `86f1c1a`, `2d81455`, `1f1d24c` | Use tandem-tract chains for indels, favour the mate covering more of the event when joining fails, and select reads over the affected bases. Regional placement uses the same indel chains and read-selection rule. SNVs retain their position-based context. |
+| Candidate discovery, `b75db0f`, `5a5e4f7` | Use Pascal's per-strand fragment counts and within-cluster nomination before the candidate cap. A left-normalised allele can own a record before the first retained pileup column. |
+| Joint placement, `750cc92`, `5200068`, `75d81e8`, `a0563ca` | Keep one regional pass. Ben's sequenced-flank reconstruction and fragment likelihood pooling extend the port. Both discovery stages use the same CpG spelling check. |
+| Regression tests, `ed6b1dd`, `fa47c81` | Use Pascal's haplotype-specific CIGAR shifts and the planted genotypes for the linked-indel scenario. Keep both branches' distinct synthetic tests, including the cross-store and two-allele controls. All fixtures run without the authors' HG001 files. |
+
+Pascal's per-commit measurements informed the choices for changes unique to his branch. The ordered merge produced identical calls. Splitting long joined rows traded small F1 differences for lower GPU cost, and keeping the split outside the repeat retained evidence for its length. The measured gap opens improved insertion and deletion F1 on all seven reported datasets. Dinucleotide extensions had a small loss at 10×. Direction-specific homopolymer extensions improved deletion precision, with some heterozygous deletions lost in long runs. The comparison below tests these choices together in the HG001 library.
+
+All four builds called the same DRAGEN-aligned HG001 library on CPU. The evaluation used normalized passing calls, GIAB v4.2.1 confident regions, and aardvark genotype matching across chr1–22. The comparison build without early nomination disabled only `strand_merged_alleles` in candidate selection and otherwise used the combined implementation. That build was confined to the experiment.
+
+| Implementation | Indel recall | Indel precision | Indel F1 | Truth FN | Query FP | Truth FN due to GT | Query FP due to GT |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Ben, `a0563ca` | 0.973924 | 0.980576 | 0.977239 | 12,907 | 9,527 | 2,524 | 2,316 |
+| Pascal, `5200068` | 0.976967 | 0.985205 | 0.981069 | 11,401 | 7,225 | 1,393 | 2,541 |
+| Combined without early nomination | 0.976847 | 0.985228 | 0.981020 | 11,460 | 7,213 | 1,409 | 2,553 |
+| Merged | 0.977227 | 0.985478 | 0.981335 | 11,272 | 7,092 | 1,397 | 2,536 |
+
+Keeping early nomination in the combined caller fixes a net 188 truth FN and 121 query FP. Against Pascal's tip the merged caller fixes a net 129 truth FN and 133 query FP. Its insertion F1 rises from 0.977971 to 0.978486 and deletion F1 from 0.983974 to 0.984007. Relative to Ben's tip, query FP due to genotype increase by 220 despite the overall gain in precision.
+
+Across 10,000 paired resamples of 5 Mb genomic blocks, the merged indel F1 gain in percentage points is 0.4096 over Ben's tip (95% interval 0.3857 to 0.4338), 0.0267 over Pascal's tip (0.0214 to 0.0323), and 0.0315 over the build without early nomination (0.0259 to 0.0372). These intervals describe genomic variation within this one sample and library.
+
+On the report's targeted examples, the merged caller retains exactly Ben's 24/30 section 3c and 3/3 section 4a homozygous insertions. Pascal's tip recovers 1/30 and 1/3. On an NVIDIA L4 the merged caller's 130 indel VCF records across those windows matched the CPU call in every field, including the filtered alternatives under `--all`. The merged and Pascal runs both have SNV F1 0.992735, compared with 0.992715 for Ben's tip. All 3,802,820 normalized autosomal SNV alleles and unphased genotypes match Pascal's run. At 70, the GT field differs only in phase or phasing status.

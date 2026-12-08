@@ -479,7 +479,8 @@ impl PileupMetrics {
         let spanning = column.records_overlapping(pos, pos);
         let context = ClusterContext::new(column.store(), &segment, params, &[]);
         let column = std::slice::from_mut(&mut metrics);
-        let events = cluster_candidates(column.iter(), params.indel_floor);
+        let events =
+            cluster_candidates(column.iter(), params.indel_floor, |pos| segment.base_at(pos));
         score_cluster(column, &[0], events, ClusterPass::Indels, spanning, &context, scratch);
         flush_clusters(column, scratch);
         Ok(metrics)

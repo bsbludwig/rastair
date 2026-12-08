@@ -1943,8 +1943,10 @@ fn rotating_a_cigar_gap_preserves_the_reconstructed_genotype() -> Result<()> {
     Ok(())
 }
 
+/// The strand spelling that reads show as an allele keeps its record beside
+/// the merged allele, and the indels beside it keep their phase.
 #[test]
-fn a_reconstructed_placement_cannot_displace_an_observed_candidate() -> Result<()> {
+fn an_observed_spelling_keeps_its_record_beside_the_merged_allele() -> Result<()> {
     use utils::scenario::{Hap, Scenario, Strand};
     let scenario = Scenario::new(900)
         .reference_at(297, b"CAGAGCGTGT")
@@ -1961,11 +1963,12 @@ fn a_reconstructed_placement_cannot_displace_an_observed_candidate() -> Result<(
     assert_eq!(
         indel_records(&vcf),
         [
-            (300, "G", "GAGC", "PASS", "0/1"),
-            (301, "A", "AGTG", "PASS", "0/1"),
-            (314, "AGT", "A", "low_indel_qual", "0/0"),
-            (328, "A", "AGC", "PASS", "1/1"),
-        ]
+            (300, "G", "GAGC", "low_indel_qual", "0/0"),
+            (301, "A", "AGCG", "PASS", "0|1"),
+            (314, "AGT", "A", "PASS", "1|0"),
+            (328, "A", "AGC", "PASS", "0|1"),
+        ],
+        "{vcf}"
     );
     Ok(())
 }
@@ -2046,6 +2049,25 @@ fn a_repeat_placement_spanning_two_seqair_stores_has_one_owner() -> Result<()> {
         let vcf = std::fs::read_to_string(path)?;
         assert_eq!(indel_records(&vcf), [(anchor + 1, "AACAC", "A", "PASS", "1/1")]);
     }
+    Ok(())
+}
+
+/// chr14:81315518 (hg38): `CGC` inserted after the `A` of `GACGATA`, both
+/// alleles. Methylated OT reads spell it `GCT` one base right, OB reads `CCA`
+/// two bases right; neither spelling is the inserted allele.
+#[test]
+fn a_hom_insertion_the_strands_spell_apart_is_called_once_as_itself() -> Result<()> {
+    use utils::scenario::{Hap, Scenario, Strand};
+    let mut scenario = Scenario::new(900)
+        .reference_at(300, b"CAGGTGACGATACTGGC")
+        .shift_gap(306, Strand::Top, 1)
+        .shift_gap(306, Strand::Bottom, 2)
+        .balanced(255, 505, 12);
+    for hap in Hap::BOTH {
+        scenario = scenario.insertion(306, b"CGC", hap).methylation_level(hap, 0.8, 7);
+    }
+    let vcf = call_scenario(&scenario, &[])?;
+    assert_eq!(indel_records(&vcf), [(307, "A", "ACGC", "PASS", "1/1")], "{vcf}");
     Ok(())
 }
 

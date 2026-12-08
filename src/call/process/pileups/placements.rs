@@ -131,12 +131,16 @@ fn links(
             let counts = column.indel_data.as_ref().and_then(|data| {
                 data.counts.alleles.iter().find(|a| Some(&a.allele) == event.allele.as_indel())
             });
-            if let Some(counts) = counts.filter(|c| c.strand_balance != 0) {
+            if let Some(counts) = counts {
+                let balance = i64::from(counts.strands.ot) - i64::from(counts.strands.ob);
+                if balance == 0 {
+                    continue;
+                }
                 observations.push(Seed {
                     event,
                     chain,
-                    balance: counts.strand_balance,
-                    exclusive: counts.strand_balance.abs() == i64::from(counts.total),
+                    balance,
+                    exclusive: balance.abs() == i64::from(counts.total),
                     min_fragments: floor.at(column.pos_metrics.depth),
                 });
             }
@@ -272,7 +276,7 @@ pub(super) fn rescore(
     held: &HeldReads,
     params: &PileupMappingParams,
 ) -> Result<()> {
-    let chains: Vec<_> = held.parts.iter().flat_map(|part| &part.indel_chains).collect();
+    let chains: Vec<_> = held.parts.iter().flat_map(|part| &part.placement_chains).collect();
     let links = links(segment, columns, &chains, held, params.indel_floor);
     let (regions, overflow) = regions(segment, &chains, &links)?;
     if regions.is_empty() && overflow == 0 {
@@ -294,13 +298,13 @@ pub(super) fn rescore(
             .filter(|e| lookup(e.anchor).is_none())
             .map(|e| (e.anchor, None))
             .collect();
-        let part = held
-            .parts
-            .iter()
-            .find(|part| part.columns.contains(first) && part.columns.contains(last));
+        let Some(reach) = events_reach(events) else { continue };
+        let part = held.parts.iter().find(|part| {
+            part.columns.contains(reach.start()) && part.columns.contains(reach.end())
+        });
         let mut fetched = None;
         if part.is_none() || !new.is_empty() {
-            let mut engine = fetch(readers, segment, *first, *last, params)?;
+            let mut engine = fetch(readers, segment, *reach.start(), *reach.end(), params)?;
             if !new.is_empty() {
                 while let Some(col) = engine.pileups() {
                     if let Some(dest) = new.get_mut(&col.pos()) {
@@ -326,7 +330,7 @@ pub(super) fn rescore(
             .or(fetched.as_ref())
             .ok_or_eyre("missing placement reads")?;
         let store = engine.store();
-        let records: Vec<_> = engine.records_overlapping(*first, *last).collect();
+        let records: Vec<_> = engine.records_overlapping(*reach.start(), *reach.end()).collect();
         // The mask has to cover the full read window, including soft clips.
         let mut lo = first.as_u64();
         let mut hi = last.as_u64();

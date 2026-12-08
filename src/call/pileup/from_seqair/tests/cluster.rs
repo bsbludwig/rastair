@@ -1,8 +1,10 @@
 use super::*;
 use crate::call::pair_hmm::HaplotypeRead;
 use crate::call::test_helpers::pos0;
+use crate::sequence::ReferenceWindow;
 use seqair::bam::{MateRegistration, RecordIdx, RegistrationParams, UnpairedReason};
 use seqair_types::BaseQuality;
+use std::ops::RangeInclusive;
 
 /// At the chr14 CGC insertion, the shifted GCT and CCA spellings imply
 /// the allele the baseline already has, including its equivalent rotation.
@@ -130,7 +132,7 @@ fn indel_column(pos: u32, alleles: &[(IndelAllele, u32)]) -> PileupMetrics {
         .map(|(allele, total)| IndelAlleleCounts {
             allele: allele.clone(),
             total: *total,
-            strand_balance: 0,
+            strands: default(),
         })
         .collect();
     let counts = IndelCounts { alleles };
@@ -139,7 +141,7 @@ fn indel_column(pos: u32, alleles: &[(IndelAllele, u32)]) -> PileupMetrics {
 }
 
 fn events_of(columns: &[PileupMetrics]) -> Vec<(u32, IndelAllele)> {
-    cluster_candidates(columns.iter(), CandidateFloor { min_reads: 2 })
+    cluster_candidates(columns.iter(), CandidateFloor { min_reads: 2 }, |_| None)
         .into_iter()
         .filter_map(|e| Some((e.anchor.as_u32(), e.allele.as_indel()?.clone())))
         .collect()
@@ -181,7 +183,8 @@ fn snv_at(pos: Pos0) -> SmallVec<Event, 2> {
     [Event { anchor: pos, allele: Allele::Base(Base::G) }].into_iter().collect()
 }
 
-/// Indel columns chain while each is within `CLUSTER_GAP` of the last.
+/// Indel columns chain while each is within `CLUSTER_GAP` of the previous
+/// one, whatever their alleles' tracts under [`Reach::Position`].
 #[test]
 fn indel_columns_chain_within_the_cluster_gap() {
     let columns = [
@@ -190,8 +193,140 @@ fn indel_columns_chain_within_the_cluster_gap() {
         indel_column(135, &[(deleted(b"G"), 4)]),
         indel_column(200, &[(deleted(b"TT"), 3)]),
     ];
-    let chains: Vec<&[usize]> = vec![&[0, 1, 2], &[3]];
-    assert_eq!(cluster_chains(&columns, &[0, 1, 2, 3]), chains);
+    assert_eq!(cluster_chains(&columns, &[0, 1, 2, 3], Reach::Position), [vec![0, 1, 2], vec![3]]);
+}
+
+/// The two ends of a 36 bp `AC` tract, 33 bp apart, chain: their alleles
+/// touch one tract. A column past the tract chains by position alone: at 20
+/// bp from the right end's column, not at 21.
+#[test]
+fn indel_columns_chain_over_the_tract_their_alleles_touch() {
+    let mut sequence = b"CCTTAGACACATAA".to_vec();
+    sequence.extend(b"AC".repeat(18));
+    sequence.extend(b"GTATGATTAATTTTAATTCAATAGGATCCTA");
+    let bases: Vec<Base> = sequence.iter().map(|&b| Base::from(b)).collect();
+    let reference = ReferenceWindow { bases: bases.into(), start: pos0(1000) };
+    // The tract is 1014..=1049.
+    let left = indel_column(1013, &[(deleted(b"ACAC"), 8)]);
+    let right = indel_column(1046, &[(deleted(b"CACG"), 4)]);
+    let reach = Reach::Tract { reference: &reference, floor: CandidateFloor { min_reads: 2 } };
+    let chains = cluster_chains(&[left.clone(), right.clone()], &[0, 1], reach);
+    assert_eq!(chains, [vec![0, 1]]);
+    for (past, chains) in [(1066, vec![vec![0, 1, 2]]), (1067, vec![vec![0, 1], vec![2]])] {
+        let insertion = IndelAllele::Insertion([Base::G].into_iter().collect());
+        let columns = [left.clone(), right.clone(), indel_column(past, &[(insertion, 4)])];
+        assert_eq!(cluster_chains(&columns, &[0, 1, 2], reach), chains, "{past}");
+    }
+}
+
+/// A long deletion outside any tract reaches no further than its position.
+#[test]
+fn a_long_deletion_outside_a_tract_chains_by_its_position() {
+    let bases: Vec<Base> = b"ACGTTGCAATCGGATCCATGACTGATCGGCTAGCTTACGGATCCTAGGCTAAGCTGACTAGCATCG"
+        .iter()
+        .map(|&b| Base::from(b))
+        .collect();
+    let reference = ReferenceWindow { bases: bases.into(), start: pos0(1000) };
+    let reach = Reach::Tract { reference: &reference, floor: CandidateFloor { min_reads: 2 } };
+    let long = deleted(b"TTGCAATCGGATCCATGACTGATCGGCTAG");
+    let columns = [indel_column(1002, &[(long, 5)]), indel_column(1040, &[(deleted(b"C"), 5)])];
+    assert_eq!(cluster_chains(&columns, &[0, 1], reach), [vec![0], vec![1]]);
+}
+
+/// An indel cluster's reads overlap its events, from the lowest anchor to
+/// the last base they change, not its columns: a deletion of three at 100
+/// reaches its last deleted base 103, an insertion at 120 its next base.
+#[test]
+fn an_indel_cluster_reaches_over_its_events() {
+    let events = [
+        Event {
+            anchor: pos0(120),
+            allele: IndelAllele::Insertion([Base::A].into_iter().collect()).into(),
+        },
+        Event { anchor: pos0(100), allele: deleted(b"TTT").into() },
+    ];
+    assert_eq!(events_reach(&events), Some(pos0(100)..=pos0(121)));
+    assert_eq!(events_reach(&events[1..]), Some(pos0(100)..=pos0(103)));
+    assert_eq!(events_reach(&[]), None);
+}
+
+/// [`events_reach`] is the hull of the bases its events change: it holds
+/// each event's, and each end is some event's.
+#[hegel::test]
+fn an_indel_clusters_reach_is_the_hull_of_its_events(tc: hegel::TestCase) {
+    use hegel::generators as gs;
+    let n = tc.draw(gs::integers::<usize>().min_value(1).max_value(6));
+    let events: Vec<Event> = (0..n)
+        .map(|_| {
+            let anchor = pos0(tc.draw(gs::integers::<u32>().min_value(1000).max_value(1100)));
+            let len = tc.draw(gs::integers::<usize>().min_value(1).max_value(30));
+            let bases: SmallVec<Base, 4> = std::iter::repeat_n(Base::A, len).collect();
+            let allele = if tc.draw(gs::booleans()) {
+                IndelAllele::Insertion(bases)
+            } else {
+                IndelAllele::Deletion(bases)
+            };
+            Event { anchor, allele: allele.into() }
+        })
+        .collect();
+    let reach = events_reach(&events).expect("a reach");
+    let footprint = |event: &Event| {
+        let after = match event.allele.as_indel() {
+            Some(IndelAllele::Deletion(deleted)) => deleted.len(),
+            _ => 1,
+        };
+        (event.anchor.as_u32(), event.anchor.as_u32() + u32::try_from(after).unwrap())
+    };
+    let (lo, hi) = (reach.start().as_u32(), reach.end().as_u32());
+    assert!(events.iter().map(footprint).all(|(from, to)| lo <= from && to <= hi));
+    assert!(events.iter().map(footprint).any(|(from, _)| from == lo));
+    assert!(events.iter().map(footprint).any(|(_, to)| to == hi));
+}
+
+/// Extents out of position order: a short one inside a tract column's, a
+/// later column's starting left of an earlier one's, and a far column that
+/// only a later extent reaches back to.
+#[test]
+fn chains_link_extents_out_of_position_order() {
+    let spans =
+        [(100, 100..=200), (130, 130..=130), (190, 120..=195), (260, 260..=260), (300, 210..=300)];
+    assert_eq!(chain_ranges(&spans), [0..3, 3..5]);
+    let mut reaching_back = spans.to_vec();
+    reaching_back.push((400, 90..=400));
+    assert_eq!(chain_ranges(&reaching_back), vec![0..6]);
+}
+
+/// `chain_ranges` are the connected components of the links: positions
+/// within `CLUSTER_GAP`, or overlapping extents, each holding its position.
+#[hegel::test]
+fn chain_ranges_are_the_components_of_their_links(tc: hegel::TestCase) {
+    use hegel::generators as gs;
+    let n = tc.draw(gs::integers::<usize>().max_value(12));
+    let mut pos = 0u32;
+    let mut spans = Vec::with_capacity(n);
+    for _ in 0..n {
+        pos += tc.draw(gs::integers::<u32>().min_value(1).max_value(40));
+        let left = tc.draw(gs::integers::<u32>().max_value(60));
+        let right = tc.draw(gs::integers::<u32>().max_value(60));
+        spans.push((pos, pos.saturating_sub(left)..=pos + right));
+    }
+    // Brute force: merge the classes of every linked pair.
+    let mut class: Vec<usize> = (0..n).collect();
+    for (i, (pi, ei)) in spans.iter().enumerate() {
+        for (j, (pj, ej)) in spans.iter().enumerate().skip(i + 1) {
+            let overlap = ei.start() <= ej.end() && ej.start() <= ei.end();
+            let (Some(&a), Some(&b)) = (class.get(i), class.get(j)) else { continue };
+            if (pi.abs_diff(*pj) <= 20 || overlap) && a != b {
+                class.iter_mut().filter(|c| **c == b).for_each(|c| *c = a);
+            }
+        }
+    }
+    let ranges = chain_ranges(&spans);
+    assert_eq!(ranges.iter().map(|r| r.len()).sum::<usize>(), n);
+    for (i, j) in (0..n).flat_map(|i| (0..n).map(move |j| (i, j))) {
+        let same_range = ranges.iter().any(|r| r.contains(&i) && r.contains(&j));
+        assert_eq!(same_range, class.get(i) == class.get(j), "{spans:?}");
+    }
 }
 
 /// An SNV near an indel chain is scored with the chain's indel events as
@@ -217,7 +352,11 @@ fn snvs_join_a_nearby_indel_chain_or_chain_on_their_own() {
     let chain = SnvCluster {
         columns: vec![1],
         scored: Vec::new(),
-        events: cluster_candidates(columns.get(1).into_iter(), CandidateFloor { min_reads: 2 }),
+        events: cluster_candidates(
+            columns.get(1).into_iter(),
+            CandidateFloor { min_reads: 2 },
+            |_| None,
+        ),
     };
     let clusters = snv_clusters(&columns, vec![chain], &snvs);
     let summary: Vec<(Vec<u32>, usize)> = clusters
@@ -414,7 +553,7 @@ fn placed_reads_at(
             let here = col.pos();
             let spanning = col.records_overlapping(here, here);
             let counts = &mut PairCounts::default();
-            placed = spanning_reads(col.store(), spanning, &seg, Overlaps::Join, counts)
+            placed = spanning_reads(col.store(), spanning, &seg, Overlaps::Join, &NO_FOCUS, counts)
                 .iter()
                 .flat_map(|fragment| fragment.reads.iter())
                 .map(|r| {
@@ -479,6 +618,10 @@ fn mate(qname: &[u8], pos: u32, len: u32, flags: u16) -> TestRead {
 
 /// A 240-base reference with no homopolymer over three bases and no
 /// two-base unit three times running: mates overlapping on it register.
+/// A focus no read covers, so that of two mates the one reaching further
+/// stands in.
+const NO_FOCUS: RangeInclusive<Pos0> = Pos0::ZERO..=Pos0::ZERO;
+
 const UNIQUE: &[u8] = b"CCTCATTGTAATCGTCGGTTGTCCGATAGTGCTATTCAACGTCTGTTGTACAGATTGTCCTGGTGTTATCACAGGACCTGTTAAACCATCGGACGTCAAATGATGGTCGCTCCTGCTACGGGCAGTCGAATTGGTCCGCGTGTAAATGTCTCTATCGTAGGCTCGTCCGTGAAGGCCCTGAGCAGGTGTGGGACGCGCTGGAGGAGCCGAGGACTGATTGGAGTGCTTGCCGACCCACCC";
 
 /// A read on `reference` (placed at [`HAPLOTYPE_START`]) of `bases`, aligned
@@ -549,7 +692,7 @@ fn placed_counted<T>(
     while let Some(col) = engine.pileups() {
         if col.pos().as_u64() == u64::from(first) {
             let spanning = col.records_overlapping(col.pos(), pos0(last));
-            placed = spanning_reads(col.store(), spanning, &seg, overlaps, &mut counts)
+            placed = spanning_reads(col.store(), spanning, &seg, overlaps, &NO_FOCUS, &mut counts)
                 .iter()
                 .map(|fragment| fragment.reads.iter().map(&f).collect())
                 .collect();
@@ -876,6 +1019,49 @@ fn a_pair_overlapping_inside_a_homopolymer_is_not_joined() {
     );
 }
 
+/// Mates overlapping inside an `AC` tract, read 1 spanning it and read 2
+/// starting in it and reaching further: the overlap cannot be registered.
+/// Read 1, which covers the cluster's focus (the tract), stands for the
+/// fragment; read 2 would tell no tract length from another.
+#[test]
+fn of_mates_overlapping_in_a_tract_the_one_spanning_it_is_scored() {
+    let reference = [&UNIQUE[..30], &b"AC".repeat(20), &UNIQUE[30..110]].concat();
+    let reads = [
+        mate_on(&reference, b"pair", HAPLOTYPE_START, 73, 99),
+        mate_on(&reference, b"pair", HAPLOTYPE_START + 40, 80, 147),
+    ];
+    assert_eq!(registration_on(&reference, &reads), MateRegistration::Ambiguous);
+    let tract = pos0(HAPLOTYPE_START + 29)..=pos0(HAPLOTYPE_START + 70);
+    let start = HAPLOTYPE_START;
+    let seg = segment_at(u64::from(start), &reference);
+    let params = PileupMappingParams::default();
+    let store = store_of(&reads, &params);
+    let end = start + u32::try_from(reference.len()).unwrap() - 1;
+    let mut engine = PileupEngine::new(store.prepare_for_pileup().input, span(start, end));
+    let col = engine.pileups().expect("a column");
+    let spanning = col.records_overlapping(col.pos(), pos0(end));
+    let mut counts = PairCounts::default();
+    let scored: Vec<Vec<(u64, u64)>> =
+        spanning_reads(col.store(), spanning, &seg, Overlaps::Join, &tract, &mut counts)
+            .iter()
+            .map(|f| f.reads.iter().map(|r| (r.start.as_u64(), r.end.as_u64())).collect())
+            .collect();
+    assert_eq!(scored, [vec![(1000, 1072)]]);
+    let further = spanning_reads(
+        col.store(),
+        col.records_overlapping(col.pos(), pos0(end)),
+        &seg,
+        Overlaps::Join,
+        &NO_FOCUS,
+        &mut counts,
+    );
+    let further: Vec<(u64, u64)> = further
+        .iter()
+        .flat_map(|f| f.reads.iter().map(|r| (r.start.as_u64(), r.end.as_u64())))
+        .collect();
+    assert_eq!(further, [(1040, 1119)], "without a focus the mate reaching further");
+}
+
 /// Every pair outcome is counted in its own slot.
 #[test]
 fn every_pair_outcome_has_its_slot() {
@@ -1071,7 +1257,7 @@ fn a_pair_the_segment_cannot_join_is_its_further_mate() {
         if col.pos().as_u64() == u64::from(start + 10) {
             let spanning = col.records_overlapping(col.pos(), pos0(start + 80));
             let counts = &mut PairCounts::default();
-            placed = spanning_reads(col.store(), spanning, &seg, Overlaps::Join, counts)
+            placed = spanning_reads(col.store(), spanning, &seg, Overlaps::Join, &NO_FOCUS, counts)
                 .iter()
                 .flat_map(|fragment| fragment.reads.iter())
                 .map(|r| (r.start.as_u64(), r.end.as_u64(), r.bases.clone(), r.joined.is_some()))
@@ -1709,6 +1895,145 @@ fn a_registered_pair_is_one_read_of_its_molecule(tc: hegel::TestCase) {
     assert_eq!(placed, [vec![(u64::from(first), u64::from(last), bases, b"pair".to_vec())]]);
 }
 
+/// A registered pair longer than either mate goes to the kernel as two rows
+/// of the joined read, cut where the forward mate's bases end or the reverse
+/// mate's start, whichever lies further from the events; one row where both
+/// lie as far, or a mate reads the whole molecule.
+#[hegel::test(test_cases = crate::pinned::cases(1000))]
+fn a_joined_read_longer_than_its_mates_is_cut_into_two_rows(tc: hegel::TestCase) {
+    use hegel::generators as gs;
+    let pair = tc.draw(overlapping_pair());
+    tc.assume(matches!(registration_on(UNIQUE, &pair.reads), MateRegistration::Registered(_)));
+    let first =
+        tc.draw(gs::integers::<i32>().min_value(0).max_value(i32::try_from(UNIQUE.len()).unwrap()));
+    let focus = first..=first + tc.draw(gs::integers::<i32>().min_value(0).max_value(20));
+    let placed = placed_with(UNIQUE, &pair.reads, pair.span(), Overlaps::Join, |r| {
+        r.haplotype_rows(pos0(HAPLOTYPE_START), &focus)
+    });
+    let (bases, quals) = pair.joined();
+    let offset = i32::try_from(pair.from).unwrap();
+    let at = |cut: usize| offset + i32::try_from(cut).unwrap();
+    let row = |range: Range<usize>| {
+        let placements = range
+            .clone()
+            .map(|index| pair_hmm::Placement { window: at(index), index: index - range.start })
+            .collect();
+        HaplotypeRead::new(
+            &bases[range.clone()],
+            &quals[range.clone()],
+            at(range.start),
+            pair.strand,
+        )
+        .expect("a read")
+        .joined(placements, pair_hmm::MateIndels::Gapless)
+    };
+    let (forward_end, reverse_start) = (pair.forward.len(), pair.len - pair.reverse.len());
+    let expected: Vec<HaplotypeRead> = if forward_end == pair.len || reverse_start == 0 {
+        vec![row(0..pair.len)]
+    } else {
+        // The cut lies between window indices `at(cut) - 1` and `at(cut)`.
+        let distance = |cut: usize| {
+            let edge = f64::from(at(cut)) - 0.5;
+            (f64::from(*focus.start()) - edge).max(edge - f64::from(*focus.end())).max(0.0)
+        };
+        let (forward, reverse) = (distance(forward_end), distance(reverse_start));
+        if forward == reverse {
+            vec![row(0..pair.len)]
+        } else {
+            let cut = if forward > reverse { forward_end } else { reverse_start };
+            vec![row(0..cut), row(cut..pair.len)]
+        }
+    };
+    assert_eq!(placed.len(), 1, "one fragment");
+    assert_eq!(placed[0].len(), 1, "one joined read");
+    assert_eq!(&placed[0][0][..], expected.as_slice());
+}
+
+/// The rows of a cut joined read place its bases as the whole joined read
+/// does: where the whole read has one base at a window index, exactly one
+/// row has it there; mates with an indel of up to 40 bases, any focus.
+#[hegel::test(test_cases = crate::pinned::cases(300))]
+fn the_rows_of_a_joined_read_place_its_bases_as_it_does(tc: hegel::TestCase) {
+    use hegel::generators as gs;
+    let pair = tc.draw(indel_pair(40));
+    let first = tc.draw(gs::integers::<i32>().min_value(0).max_value(600));
+    let focus = first..=first + tc.draw(gs::integers::<i32>().min_value(0).max_value(30));
+    let placed = placed_with(&pair.reference, &pair.reads, pair.over, Overlaps::Join, |r| {
+        r.joined.is_some().then(|| {
+            let whole = r.haplotype_read(pos0(HAPLOTYPE_START)).expect("a haplotype read");
+            (whole, r.haplotype_rows(pos0(HAPLOTYPE_START), &focus))
+        })
+    });
+    let Some((whole, rows)) = placed.into_iter().flatten().flatten().next() else {
+        tc.assume(false);
+        return;
+    };
+    for q in 0..i64::try_from(pair.reference.len()).unwrap() {
+        if let Some(base) = whole.base_at(q) {
+            let in_rows: Vec<Base> = rows.iter().filter_map(|row| row.base_at(q)).collect();
+            assert_eq!(in_rows, [base], "window index {q}");
+        }
+    }
+}
+
+/// The span an event shows a row cut: the bases it touches, and every
+/// tandem run reaching them.
+#[test]
+fn an_event_span_takes_the_tract_it_lies_in() {
+    let window: Vec<Base> = b"ACGATTTTTTTTGCACACACAGT".iter().map(|&b| Base::from(b)).collect();
+    let at = |anchor: u32, allele: Allele| Event { anchor: pos0(HAPLOTYPE_START + anchor), allele };
+    let span = |event| event_span(&window, &event, pos0(HAPLOTYPE_START));
+    assert_eq!(span(at(1, Allele::Base(Base::A))), Some(1..=1), "a lone SNV");
+    assert_eq!(span(at(3, deleted(b"T").into())), Some(3..=11), "the anchor and the poly-T");
+    assert_eq!(span(at(6, deleted(b"T").into())), Some(4..=11), "inside it");
+    let insertion = IndelAllele::Insertion([Base::C, Base::A].into_iter().collect());
+    assert_eq!(span(at(12, insertion.into())), Some(12..=20), "the anchor and the CA repeat");
+}
+
+/// An event's span is mirrored with the window: a strand and its mirror cut
+/// a joined read alike.
+#[hegel::test]
+fn an_event_span_is_mirrored_with_its_window(tc: hegel::TestCase) {
+    use hegel::generators as gs;
+    let len = tc.draw(gs::integers::<usize>().min_value(4).max_value(60));
+    let alphabet = tc.draw(gs::integers::<usize>().min_value(1).max_value(4));
+    let window: Vec<Base> = (0..len)
+        .map(|_| {
+            [Base::A, Base::C, Base::G, Base::T]
+                [tc.draw(gs::integers::<usize>().max_value(alphabet - 1))]
+        })
+        .collect();
+    let mirror: Vec<Base> = window.iter().rev().copied().collect();
+    let last = i64::try_from(len).unwrap() - 1;
+    let kind = tc.draw(gs::integers::<u8>().max_value(2));
+    let deleted_len = tc.draw(gs::integers::<usize>().min_value(1).max_value(len - 2));
+    // The bases the event touches, `first..=touched_last`, both in the window.
+    let touched = match kind {
+        0 => 0,
+        1 => deleted_len + 1,
+        _ => 1,
+    };
+    let first = tc.draw(gs::integers::<usize>().max_value(len - 1 - touched));
+    let allele = |kind| -> Allele {
+        match kind {
+            0 => Allele::Base(Base::A),
+            1 => IndelAllele::Deletion(std::iter::repeat_n(Base::A, deleted_len).collect()).into(),
+            _ => IndelAllele::Insertion([Base::A].into_iter().collect()).into(),
+        }
+    };
+    let start = pos0(HAPLOTYPE_START);
+    let event = |anchor: i64| Event {
+        anchor: start.checked_add_offset(seqair_types::Offset::new(anchor)).unwrap(),
+        allele: allele(kind),
+    };
+    let first = i64::try_from(first).unwrap();
+    let mirrored_anchor = last - first - i64::try_from(touched).unwrap();
+    let span = event_span(&window, &event(first), start).expect("a span");
+    let mirrored = event_span(&mirror, &event(mirrored_anchor), start).expect("a span");
+    let back = |i: i32| i32::try_from(last).unwrap() - i;
+    assert_eq!(back(*mirrored.end())..=back(*mirrored.start()), span);
+}
+
 /// The qualities of a registered pair's joined read: each mate's own where
 /// it alone reads a base, [`joined_base`]'s where both do.
 #[hegel::test(test_cases = crate::pinned::cases(1000))]
@@ -1921,14 +2246,16 @@ struct PairCase {
 
 /// Two mates of any shape near each other, on any strands, on a reference
 /// with or without a repeat, scored at a cluster over both. Per the module
-/// doc's table: one joined read or the mate reaching further (of two
-/// ending together the one starting earlier, then the earlier in the store)
-/// when registered, both when apart, and for any other outcome
-/// the mate reaching further when their placed spans share a base, else
-/// both; mates of different strands are the mate reaching further. The pair
+/// doc's table: one joined read or the mate standing in (covering more of a
+/// drawn focus, then reaching further; of two ending together the one
+/// starting earlier, then the earlier in the store) when registered, both
+/// when apart, and for any other outcome the mate standing in when their
+/// placed spans share a base, else both; mates of different strands are the
+/// mate reaching further. The pair
 /// counts once, in its outcome's slot, in the indel row when either CIGAR
 /// has one; a mate of unknown strand leaves the other alone, uncounted.
 fn pair_case(tc: &hegel::TestCase) -> PairCase {
+    use hegel::generators as gs;
     let (reference, reads) = drawn_pair(tc);
     let params = drawn_params(tc);
     let reads = reads.map(|read| read.with_mapq(held_mapq(tc, &params)));
@@ -1944,8 +2271,11 @@ fn pair_case(tc: &hegel::TestCase) -> PairCase {
     spanning.sort_unstable();
     assert_eq!(spanning.len(), 2, "both mates over the cluster");
     let mut counts = PairCounts::default();
+    let focus_start = tc.draw(gs::integers::<u32>().min_value(HAPLOTYPE_START).max_value(last));
+    let focus_end = focus_start + tc.draw(gs::integers::<u32>().max_value(60));
+    let focus = pos0(focus_start)..=pos0(focus_end);
     let fragments =
-        spanning_reads(store, spanning.iter().copied(), &seg, Overlaps::Join, &mut counts);
+        spanning_reads(store, spanning.iter().copied(), &seg, Overlaps::Join, &focus, &mut counts);
     let scored: Vec<(u64, u64, RecordIdx, bool)> = fragments
         .iter()
         .flat_map(|fragment| fragment.reads.iter())
@@ -1968,6 +2298,17 @@ fn pair_case(tc: &hegel::TestCase) -> PairCase {
     // The one ending later, of two ending together the one starting earlier,
     // of one span the earlier in the store.
     let further = if (b.1, std::cmp::Reverse(b.0)) > (a.1, std::cmp::Reverse(a.0)) { b } else { a };
+    // The one covering more of the focus stands in, of two alike the one
+    // reaching further.
+    let seen = |r: &(u64, u64, RecordIdx, bool)| {
+        let (from, to) = (r.0.max(u64::from(focus_start)), r.1.min(u64::from(focus_end)));
+        (to + 1).saturating_sub(from)
+    };
+    let standing = match seen(&a).cmp(&seen(&b)) {
+        std::cmp::Ordering::Greater => a,
+        std::cmp::Ordering::Less => b,
+        std::cmp::Ordering::Equal => further,
+    };
     let strand = |idx: RecordIdx| store.record(idx).expect("a record").extra().strand;
     let (sa, sb) = (strand(spanning[0]), strand(spanning[1]));
     let indel = reads.iter().any(|r| {
@@ -1995,7 +2336,7 @@ fn pair_case(tc: &hegel::TestCase) -> PairCase {
                 }
                 MateRegistration::Registered(_) => {
                     count(PairOutcome::Unplaced);
-                    vec![further]
+                    vec![standing]
                 }
                 MateRegistration::Apart => {
                     count(PairOutcome::Apart);
@@ -2015,7 +2356,7 @@ fn pair_case(tc: &hegel::TestCase) -> PairCase {
                         }
                         _ => PairOutcome::Unpaired,
                     });
-                    if shared { vec![further] } else { vec![a, b] }
+                    if shared { vec![standing] } else { vec![a, b] }
                 }
             }
         }
@@ -2278,8 +2619,14 @@ fn clipped_pair_case(tc: &hegel::TestCase) -> (PairCase, [Option<BasesAndQuals>;
     let registration = store.register_mate(spanning[0], &RegistrationParams::default());
     tc.assume(matches!(registration, MateRegistration::Registered(_)));
     let mut counts = PairCounts::default();
-    let fragments =
-        spanning_reads(store, spanning.iter().copied(), &seg, Overlaps::Join, &mut counts);
+    let fragments = spanning_reads(
+        store,
+        spanning.iter().copied(),
+        &seg,
+        Overlaps::Join,
+        &NO_FOCUS,
+        &mut counts,
+    );
     let placed = || fragments.iter().flat_map(|fragment| fragment.reads.iter());
     let scored: Vec<(u64, u64, RecordIdx, bool)> = placed()
         .map(|r| (r.start.as_u64(), r.end.as_u64(), r.rec.idx(), r.joined.is_some()))
@@ -2459,12 +2806,13 @@ impl IndelPair {
     }
 }
 
-/// A joined read is dropped and counted once in `unexplained_joined_rows`,
-/// under whether either mate's CIGAR has an indel, exactly when it is more
-/// than half a band longer than its window ([`IndelPair::joined_excess`]);
-/// otherwise it is scored and not counted. Pairs cut from a molecule with an
-/// indel of up to 40 bases, scored against an SNV at the forward mate's
-/// first base.
+/// Each kernel row of a joined read that no haplotype explains is dropped
+/// and counted once in `unexplained_joined_rows`, under whether either
+/// mate's CIGAR has an indel; the fragment is scored while a row is left. A
+/// joined read the kernel gets as one row is dropped exactly when it is more
+/// than half a band longer than its window ([`IndelPair::joined_excess`]).
+/// Pairs cut from a molecule with an indel of up to 40 bases, scored against
+/// an SNV at the forward mate's first base.
 #[hegel::test(test_cases = crate::pinned::cases(1000))]
 fn an_unexplained_joined_read_is_counted_and_dropped(tc: hegel::TestCase) {
     let pair = tc.draw(indel_pair(40));
@@ -2490,13 +2838,22 @@ fn an_unexplained_joined_read_is_counted_and_dropped(tc: hegel::TestCase) {
     let before = counted();
     let scores = scores_on(&pair.reference, &pair.reads, events, pair.over);
     let after = counted();
-    let rows = scores.map_or(0, |scores| scores.reads().len());
-    let mut expected = [0, 0];
-    if dropped {
-        expected[usize::from(indels == pair_hmm::MateIndels::Indel)] = 1;
+    let scored = scores.map_or(0, |scores| scores.reads().len());
+    let built: usize = placed_with(&pair.reference, &pair.reads, pair.over, Overlaps::Join, |r| {
+        let at = i32::try_from(first - HAPLOTYPE_START).unwrap();
+        r.haplotype_rows(pos0(HAPLOTYPE_START), &(at..=at)).len()
+    })
+    .into_iter()
+    .flatten()
+    .sum();
+    let slot = usize::from(indels == pair_hmm::MateIndels::Indel);
+    let counted = [after[0] - before[0], after[1] - before[1]];
+    assert_eq!(counted[1 - slot], 0, "counted under the other class");
+    let dropped_rows = usize::try_from(counted[slot]).unwrap();
+    assert_eq!(scored, usize::from(dropped_rows < built), "{dropped_rows} of {built} rows dropped");
+    if built == 1 {
+        assert_eq!(dropped_rows, usize::from(dropped), "excess {}", pair.joined_excess());
     }
-    assert_eq!(rows, usize::from(!dropped), "excess {}", pair.joined_excess());
-    assert_eq!([after[0] - before[0], after[1] - before[1]], expected);
 }
 
 /// Why a mate of a pair is not scored with it.
@@ -2656,15 +3013,16 @@ fn broken_pair_case(tc: &hegel::TestCase) -> (BrokenPair, FragmentKeys, OutcomeC
     while let Some(col) = engine.pileups() {
         if col.pos().as_u64() >= u64::from(first) {
             let spanning = col.records_overlapping(pos0(first), pos0(last));
-            scored = spanning_reads(col.store(), spanning, &seg, Overlaps::Join, &mut counts)
-                .iter()
-                .map(|fragment| {
-                    let key = |r: &PlacedRead<'_>| {
-                        (r.rec.pos.as_u64(), r.rec.flags.raw(), r.joined.is_some())
-                    };
-                    fragment.reads.iter().map(key).collect::<Vec<_>>()
-                })
-                .collect();
+            scored =
+                spanning_reads(col.store(), spanning, &seg, Overlaps::Join, &NO_FOCUS, &mut counts)
+                    .iter()
+                    .map(|fragment| {
+                        let key = |r: &PlacedRead<'_>| {
+                            (r.rec.pos.as_u64(), r.rec.flags.raw(), r.joined.is_some())
+                        };
+                        fragment.reads.iter().map(key).collect::<Vec<_>>()
+                    })
+                    .collect();
             break;
         }
     }

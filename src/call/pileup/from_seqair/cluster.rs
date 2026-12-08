@@ -1,9 +1,10 @@
 //! A cluster scored by the pair-HMM, and its scores handed to its columns.
 //!
 //! [`score_cluster`] scores a cluster once through the sub-segment's
-//! [`ClusterContext`], over the reads `records_overlapping(first, last)`
-//! returns; the engine's store stays valid until it is reclaimed. Every column
-//! of a cluster shares its `Arc<HaplotypeScores>`.
+//! [`ClusterContext`], over the reads `records_overlapping` returns: for an
+//! indel cluster over its events ([`events_reach`]), for an SNV cluster over
+//! its first to last column. The engine's store stays valid until it is
+//! reclaimed. Every column of a cluster shares its `Arc<HaplotypeScores>`.
 //!
 //! - [`WindowMask`]: positions of the sub-segment's kept columns with at least
 //!   `MIN_READS` reads of a base TAPS cannot explain are `Base::Unknown` in the
@@ -21,36 +22,46 @@
 //!   |---|---|
 //!   | `Registered` | one read joined at the registered offset, adapter left out |
 //!   | `Apart` | two reads of one fragment |
-//!   | any other | the mate reaching further, or two reads if they share no base |
+//!   | any other | the mate covering more of the focus, else the one reaching further; two reads if they share no base |
 //!
-//!   A joined read ([`Joined`]) is the forward mate's scored bases and then
-//!   the reverse mate's past them, so the molecule is scored once and a tract
-//!   that a mate's end falls in is counted whole, which two reads with free
-//!   ends cannot do. A base both mates read takes [`joined_base`]'s quality:
-//!   agreeing mates add their evidence up to the agreed-error bound, Q38,
-//!   disagreeing ones keep the odds between them. Registration takes the
+//!   The focus is the span of the cluster's events widened over their tandem
+//!   tracts ([`event_span`]), found on the reference before any read is
+//!   placed, so that it does not depend on which reads the cluster's columns
+//!   reach. Inside a tract the mate reaching further can start in it while
+//!   its mate spans it, and only the spanning mate tells one tract length
+//!   from another.
+//!
+//!   A joined read ([`Joined`]) is the forward mate's scored bases and then the
+//!   reverse mate's past them, so the molecule is scored once and a tract that
+//!   a mate's end falls in is counted whole, which two reads with free ends
+//!   cannot do. A joined read longer than either mate goes to the kernel as two
+//!   rows ([`PlacedRead::haplotype_rows`]), cut at the overlap's edge further
+//!   from the cluster's events: on the GPU a launch takes as long as its
+//!   longest row, and on chr12 at 26x uncut joined rows took 55 % more GPU time
+//!   for 6 % more cells. A base both mates read takes [`joined_base`]'s
+//!   quality: agreeing mates add their evidence up to the agreed-error bound,
+//!   Q38, disagreeing ones keep the odds between them. Registration takes the
 //!   offset whose bases score best, at least 12 (agreements less three per
-//!   disagreement), when no other offset stands beside it: a rival scoring
-//!   8 or more, an offset the alignments imply, or a tandem copy of up to 64
-//!   bases at the overlap, each dismissed only when the reads hold at least
-//!   12 more evidence for the best over the positions both pair. Inside a
-//!   repeat whose flanks the overlap does not reach a copy more or fewer
-//!   fits as well, and a join would invent the tract's length. A best offset
-//!   under which a mate's aligned bases read at least 12 past the other's
-//!   5' end makes the pair `Outward`. Adapter is what lies past the other
-//!   mate's 5' end (`Registration::template`); a reverse mate whose 5' end a
-//!   pipeline trimmed before alignment makes the forward mate's genomic
-//!   bases past it look like adapter, and they are left out. The kernel places the joined
-//!   read from the forward mate's first scored base; the CpG profile reads
-//!   each of its bases where a mate's alignment puts it
-//!   ([`pair_hmm::Placement`]), none where the two mates' alignments put
-//!   different bases, so an indel either mate's CIGAR spells moves no base.
-//!   A base a mate aligned without the molecule's indel is misplaced as that
-//!   alignment misplaces it. A pair whose scored bases leave a gap on the
-//!   segment (each mate's clips run off it) is its further mate.
-//!   `--keep-overlapping-reads` scores both mates whole instead, as the
-//!   columns then count them. Mates guessed onto different strands cannot
-//!   share one haplotype's score; the mate reaching further stands for such a
+//!   disagreement), when no other offset stands beside it: a rival scoring 8 or
+//!   more, an offset the alignments imply, or a tandem copy of up to 64 bases
+//!   at the overlap, each dismissed only when the reads hold at least 12 more
+//!   evidence for the best over the positions both pair. Inside a repeat whose
+//!   flanks the overlap does not reach a copy more or fewer fits as well, and a
+//!   join would invent the tract's length. A best offset under which a mate's
+//!   aligned bases read at least 12 past the other's 5' end makes the pair
+//!   `Outward`. Adapter is what lies past the other mate's 5' end
+//!   (`Registration::template`); a reverse mate whose 5' end a pipeline trimmed
+//!   before alignment makes the forward mate's genomic bases past it look like
+//!   adapter, and they are left out. The kernel places the joined read from the
+//!   forward mate's first scored base; the CpG profile reads each of its bases
+//!   where a mate's alignment puts it ([`pair_hmm::Placement`]), none where the
+//!   two mates' alignments put different bases, so an indel either mate's CIGAR
+//!   spells moves no base. A base a mate aligned without the molecule's indel
+//!   is misplaced as that alignment misplaces it. A pair whose scored bases
+//!   leave a gap on the segment (each mate's clips run off it) is its further
+//!   mate. `--keep-overlapping-reads` scores both mates whole instead, as the
+//!   columns then count them. Mates guessed onto different strands cannot share
+//!   one haplotype's score; the mate reaching further stands for such a
 //!   fragment.
 //! - Reads: MAPQ at least the column minimum, a known strand, soft clips
 //!   included where the segment's reference reaches them, from the store
@@ -65,7 +76,7 @@
 //!   Lines come from every worker: take the largest value of each field.
 
 use super::{ClusterPass, ColumnScratch, gpu};
-use crate::call::pileup::indels::Scored;
+use crate::call::pileup::indels::{IndelAllele, Scored};
 use crate::{
     call::{
         pair_hmm::{
@@ -86,7 +97,8 @@ use seqair::bam::{
 };
 use seqair_types::{Base, BaseQuality, IupacBase, MappingQuality, Offset, Pos0, SmallVec, Strand};
 use std::{
-    ops::Range,
+    cmp::Ordering,
+    ops::{Range, RangeInclusive},
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering::Relaxed},
@@ -250,22 +262,66 @@ fn prepare_cluster(
     if events.is_empty() {
         return None;
     }
-    let ClusterContext { store, segment, mask, params } = context;
+    let ClusterContext { store, segment, params, .. } = context;
     // A substitution scored as an event is no unexplained mismatch.
     let events_here: SmallVec<Pos0, MAX_EVENTS> = events
         .iter()
         .filter(|event| event.allele.as_indel().is_none())
         .map(|event| event.anchor)
         .collect();
-    let fragments = spanning_reads(store, spanning, segment, Overlaps::of(params), counts);
+    let first = events.iter().map(|event| event.anchor).min()?;
+    let last = events.iter().map(|event| event.anchor).max()?;
+    let reach = Offset::new(FOCUS_REACH);
+    let around = masked_reference(
+        context,
+        &events_here,
+        first.saturating_sub_offset(reach)..=last.saturating_add_offset(reach),
+    )?;
+    let spans = || events.iter().filter_map(|event| event_span(&around.1, event, around.0));
+    let genomic = |i: i32| around.0.checked_add_offset(Offset::new(i64::from(i)));
+    let focus = genomic(*spans().min_by_key(|span| *span.start())?.start())?
+        ..=genomic(*spans().max_by_key(|span| *span.end())?.end())?;
+    let fragments = spanning_reads(store, spanning, segment, Overlaps::of(params), &focus, counts);
     let placed = || fragments.iter().flat_map(|fragment| fragment.reads.iter());
     let window_start = placed().map(|r| r.start).min()?;
     let window_end = placed().map(|r| r.end).max()?;
-    let reference = segment
+    let (window_start, window) =
+        masked_reference(context, &events_here, window_start..=window_end)?;
+    let in_window = |pos: Pos0| i32::try_from((pos - window_start).get()).ok();
+    let last_index = i32::try_from(window.len()).ok()?.checked_sub(1)?;
+    let focus = in_window(*focus.start())?.max(0)..=in_window(*focus.end())?.min(last_index);
+    let fragments: Vec<_> = fragments
+        .iter()
+        .filter_map(|fragment| fragment.haplotype_fragment(window_start, &focus))
+        .collect();
+    pair_hmm::prepare(
+        &window,
+        window_start,
+        events,
+        fragments,
+        params.variant_calling.conversion_model(),
+    )
+}
+
+/// How far from its outermost anchors a cluster looks for the tracts its
+/// events lie in: past a read's length a tract concerns no read.
+const FOCUS_REACH: i64 = 512;
+
+/// The reference over `range`, as much of it as the segment holds, with the
+/// masked positions unknown but for `events_here`, and the position it starts at.
+fn masked_reference(
+    context: &ClusterContext<'_>,
+    events_here: &[Pos0],
+    range: RangeInclusive<Pos0>,
+) -> Option<(Pos0, Vec<Base>)> {
+    let ClusterContext { segment, mask, .. } = context;
+    let start = (*range.start()).max(Pos0::try_from(segment.region.start).ok()?);
+    let from = segment.pos_to_idx(start).ok()?;
+    let to = segment.pos_to_idx(*range.end()).ok()?.min(segment.sequence.len().checked_sub(1)?);
+    let genomic = |i: usize| start.checked_add_offset(Offset::new(i64::try_from(i).ok()?));
+    let bases = segment
         .sequence
-        .get(segment.pos_to_idx(window_start).ok()?..=segment.pos_to_idx(window_end).ok()?)?;
-    let genomic = |i: usize| window_start.checked_add_offset(Offset::new(i64::try_from(i).ok()?));
-    let window: Vec<Base> = reference
+        .get(from..=to)?
         .iter()
         .enumerate()
         .map(|(i, &b)| {
@@ -274,15 +330,106 @@ fn prepare_cluster(
             if masked { Base::Unknown } else { Base::from(b) }
         })
         .collect();
-    let fragments: Vec<_> =
-        fragments.iter().filter_map(|fragment| fragment.haplotype_fragment(window_start)).collect();
-    pair_hmm::prepare(
-        &window,
-        window_start,
-        events,
-        fragments,
-        params.variant_calling.conversion_model(),
-    )
+    Some((start, bases))
+}
+
+/// The longest tandem-repeat unit [`event_span`] widens over, the gap model's.
+const TRACT_MAX_UNIT: i32 = 8;
+
+/// The window indices `event` touches, from its anchor to the base after an
+/// indel (both flanks, as its strand mirror spells them too), widened over
+/// every tandem run of up to [`TRACT_MAX_UNIT`]-base units, two copies or
+/// more, that reaches them: a row cut inside the tract would hold it whole
+/// in neither row. Masked positions end a run.
+pub(super) fn event_span(
+    window: &[Base],
+    event: &Event,
+    window_start: Pos0,
+) -> Option<RangeInclusive<i32>> {
+    let footprint = event_footprint(event, window_start)?;
+    let runs = tandem_runs(window, &footprint, 2);
+    Some(runs.map_or(footprint.clone(), |runs| {
+        (*footprint.start()).min(*runs.start())..=(*footprint.end()).max(*runs.end())
+    }))
+}
+
+/// The window indices `event` touches, from its anchor to the base after an
+/// indel.
+pub(super) fn event_footprint(event: &Event, window_start: Pos0) -> Option<RangeInclusive<i32>> {
+    let footprint = genomic_footprint(event)?;
+    let at = |pos: Pos0| i32::try_from((pos - window_start).get()).ok();
+    Some(at(*footprint.start())?..=at(*footprint.end())?)
+}
+
+/// The positions `event` touches, from its anchor to the base after an indel.
+fn genomic_footprint(event: &Event) -> Option<RangeInclusive<Pos0>> {
+    let len = match event.allele.as_indel() {
+        None => 0,
+        Some(IndelAllele::Deletion(deleted)) => deleted.len().checked_add(1)?,
+        Some(IndelAllele::Insertion(_)) => 1,
+    };
+    Some(event.anchor..=event.anchor.checked_add_offset(Offset::new(i64::try_from(len).ok()?))?)
+}
+
+/// The positions an indel cluster's reads must overlap: from its lowest
+/// anchor to the last base an event changes (a deletion's last deleted
+/// base, the base after an insertion, which sits between it and its
+/// anchor), however far its chain of columns reaches. In a tract, reads
+/// starting beyond those bases start inside it: such a read only bounds the
+/// tract's length from below, and often carries the slipped flank as a long
+/// soft clip, so it tips a genotype towards a stutter allele (a `1/1`
+/// deletion to `1/2` with one unit more, or a `1/2` to the longer allele's
+/// `1/1`). A read starting right after an insertion's anchor is kept: its
+/// leading clip holds the inserted bases.
+pub(crate) fn events_reach(events: &[Event]) -> Option<RangeInclusive<Pos0>> {
+    let last_changed = |event: &Event| {
+        let len = match event.allele.as_indel() {
+            None => 0,
+            Some(IndelAllele::Deletion(deleted)) => deleted.len(),
+            Some(IndelAllele::Insertion(_)) => 1,
+        };
+        event.anchor.checked_add_offset(Offset::new(i64::try_from(len).ok()?))
+    };
+    let first = events.iter().map(|event| event.anchor).min()?;
+    Some(first..=events.iter().filter_map(last_changed).max()?)
+}
+
+/// The window indices of the tandem runs of up to [`TRACT_MAX_UNIT`]-base
+/// units, `min_copies` copies or more, that reach `footprint`; `None` when
+/// there is none. Masked positions end a run.
+pub(super) fn tandem_runs(
+    window: &[Base],
+    footprint: &RangeInclusive<i32>,
+    min_copies: i32,
+) -> Option<RangeInclusive<i32>> {
+    let (first, last) = (*footprint.start(), *footprint.end());
+    let base = |i: i32| {
+        usize::try_from(i).ok().and_then(|i| window.get(i)).filter(|&&b| b != Base::Unknown)
+    };
+    let mut runs: Option<(i32, i32)> = None;
+    for unit in 1..=TRACT_MAX_UNIT {
+        // A run is the indices `i` whose base the one `unit` later repeats.
+        let same = |i: i32| base(i).is_some_and(|b| base(i + unit) == Some(b));
+        let mut i = first - unit;
+        while i <= last {
+            if same(i) {
+                let (mut from, mut to) = (i, i);
+                while same(from - 1) {
+                    from -= 1;
+                }
+                while same(to + 1) {
+                    to += 1;
+                }
+                if to - from + 1 >= (min_copies - 1) * unit {
+                    let (lo, hi) = runs.unwrap_or((from, to + unit));
+                    runs = Some((lo.min(from), hi.max(to + unit)));
+                }
+                i = to;
+            }
+            i += 1;
+        }
+    }
+    runs.map(|(lo, hi)| lo..=hi)
 }
 
 /// How a cluster scores the two mates of a pair that overlap.
@@ -434,29 +581,103 @@ impl<'store> PlacedRead<'store> {
         Some((bases, quals))
     }
 
+    /// The kernel rows of this read: one, or two for a joined read longer
+    /// than either mate, so that no row is longer than a read; on the GPU a
+    /// launch takes as long as its longest row. The cut is where one mate's
+    /// bases end or the other's start, whichever lies further from `focus`,
+    /// the window span of the cluster's events with their tracts
+    /// ([`event_span`]); mates that abut are cut where they meet. The
+    /// overlap, scored at the joined qualities, goes to the row beside the
+    /// events, and a tract there stays in one row where a mate holds it
+    /// whole. Edges as far from the events leave the read whole, so that a
+    /// strand's mirror is cut as the strand is.
+    pub(super) fn haplotype_rows(
+        &self,
+        window_start: Pos0,
+        focus: &RangeInclusive<i32>,
+    ) -> SmallVec<HaplotypeRead, MAX_MATES> {
+        self.rows(window_start, Some(focus)).unwrap_or_default()
+    }
+
+    /// This read as one kernel row, joined mates uncut.
+    #[cfg(test)]
     pub(super) fn haplotype_read(&self, window_start: Pos0) -> Option<HaplotypeRead> {
+        self.rows(window_start, None)?.into_iter().next()
+    }
+
+    /// [`Self::haplotype_rows`], a joined read cut only with a `focus`.
+    fn rows(
+        &self,
+        window_start: Pos0,
+        focus: Option<&RangeInclusive<i32>>,
+    ) -> Option<SmallVec<HaplotypeRead, MAX_MATES>> {
         let (bases, quals) = self.bases_and_quals()?;
         let in_window = |pos: Pos0| i32::try_from((pos - window_start).get()).ok();
-        let read = HaplotypeRead::new(
-            &bases,
-            &quals,
-            in_window(self.start).filter(|&offset| offset >= 0)?,
-            self.strand,
-        )
-        .inspect_err(|error| warn!(%error, pos = %self.start, "Read not scored by the pair-HMM"))
-        .ok()?;
-        let Some(joined) = &self.joined else { return Some(read) };
+        let offset = in_window(self.start).filter(|&offset| offset >= 0)?;
+        let row = |range: Range<usize>, offset: i32| {
+            HaplotypeRead::new(bases.get(range.clone())?, quals.get(range)?, offset, self.strand)
+                .inspect_err(
+                    |error| warn!(%error, pos = %self.start, "Read not scored by the pair-HMM"),
+                )
+                .ok()
+        };
+        let Some(joined) = &self.joined else {
+            return Some(row(0..bases.len(), offset).into_iter().collect());
+        };
         let placements = self.placements(joined, window_start)?;
         let indels = if self.rec.indel_bases > 0 || joined.rec.indel_bases > 0 {
             MateIndels::Indel
         } else {
             MateIndels::Gapless
         };
-        Some(read.joined(placements, indels))
+        let part = |range: Range<usize>, offset: i32| {
+            let placements = placements
+                .iter()
+                .filter(|p| range.contains(&p.index))
+                .map(|p| Placement { window: p.window, index: p.index - range.start })
+                .collect();
+            Some(row(range, offset)?.joined(placements, indels))
+        };
+        let len = bases.len();
+        let Some(focus) = focus.filter(|_| len > self.bases.len().max(joined.bases.len())) else {
+            return Some(part(0..len, offset).into_iter().collect());
+        };
+        // Where the base at joined index `cut` sits: as the first base a mate
+        // places at or past it, less the bases between.
+        let starts_at = |cut: usize| {
+            let placed = placements.iter().filter(|p| p.index >= cut).min_by_key(|p| p.index);
+            placed.map_or(offset.checked_add(i32::try_from(cut).ok()?), |p| {
+                p.window.checked_sub(i32::try_from(p.index - cut).ok()?)
+            })
+        };
+        // Twice the distance from the cut, between window indices `at - 1`
+        // and `at`, to the focus: the same for a cut and its strand mirror.
+        let distance =
+            |at: i32| (2 * focus.start() - 2 * at + 1).max(2 * at - 1 - 2 * focus.end()).max(0);
+        let forward_end = self.bases.len();
+        let reverse_start =
+            usize::try_from(i64::try_from(joined.bases.start).ok()?.checked_add(joined.offset)?)
+                .ok()?
+                .checked_sub(self.bases.start)?;
+        let cuts = [forward_end, reverse_start]
+            .map(|cut| (0 < cut && cut < len).then(|| Some((cut, starts_at(cut)?))).flatten());
+        let (cut, at) = match cuts {
+            // Mates that abut have one edge.
+            [Some(a), Some(b)] if a.0 == b.0 => a,
+            [Some(a), Some(b)] => match distance(a.1).cmp(&distance(b.1)) {
+                Ordering::Greater => a,
+                Ordering::Less => b,
+                // Neither edge is the one beside the events.
+                Ordering::Equal => return Some(part(0..len, offset).into_iter().collect()),
+            },
+            [Some(cut), None] | [None, Some(cut)] => cut,
+            [None, None] => return Some(part(0..len, offset).into_iter().collect()),
+        };
+        Some([part(0..cut, offset), part(cut..len, at)].into_iter().flatten().collect())
     }
 
     /// Where each mate's alignment puts the joined read's bases it reads, as
-    /// window indices from `window_start`.
+    /// window indices from `window_start`, in order.
     fn placements(&self, joined: &Joined<'store>, window_start: Pos0) -> Option<Vec<Placement>> {
         let aligned = |rec: RecordRef<'store, RastairReadExtras>| {
             rec.slim()
@@ -465,21 +686,34 @@ impl<'store> PlacedRead<'store> {
                 .ok()
         };
         let in_window = |pos: Pos0| i32::try_from((pos - window_start).get()).ok();
-        let mut placements = Vec::with_capacity(joined.end.saturating_sub(self.bases.start));
+        let mut forward = Vec::with_capacity(self.bases.len());
         for pair in aligned(self.rec)?.matches_only() {
             let i = pair.qpos.as_usize();
             if self.bases.contains(&i) {
                 let index = i - self.bases.start;
-                placements.push(Placement { window: in_window(pair.rpos)?, index });
+                forward.push(Placement { window: in_window(pair.rpos)?, index });
             }
         }
+        let mut reverse = Vec::with_capacity(joined.bases.len());
         for pair in aligned(joined.rec)?.matches_only() {
             let k = pair.qpos.as_usize();
             if joined.bases.contains(&k) {
                 let i = usize::try_from(i64::try_from(k).ok()?.checked_add(joined.offset)?).ok()?;
                 let index = i.checked_sub(self.bases.start)?;
-                placements.push(Placement { window: in_window(pair.rpos)?, index });
+                reverse.push(Placement { window: in_window(pair.rpos)?, index });
             }
+        }
+        // An alignment reads its bases in reference order, so each mate's
+        // placements are in order and one merge orders them all.
+        let mut placements = Vec::with_capacity(forward.len() + reverse.len());
+        let (mut forward, mut reverse) =
+            (forward.into_iter().peekable(), reverse.into_iter().peekable());
+        while let Some(next) = match (forward.peek(), reverse.peek()) {
+            (Some(f), Some(r)) if r < f => reverse.next(),
+            (Some(_), _) => forward.next(),
+            (None, _) => reverse.next(),
+        } {
+            placements.push(next);
         }
         Some(placements)
     }
@@ -488,16 +722,21 @@ impl<'store> PlacedRead<'store> {
     /// [`RecordStore::register_mate`] relates them: joined into one read at
     /// the registered offset, two reads when they are apart, and when their
     /// overlap cannot be registered (in a repeat, too short to check, or
-    /// disagreeing) the mate reaching further if their placed spans share a
-    /// base, else both.
-    fn pair(self, mate: Self, counts: &mut PairCounts) -> SmallVec<Self, MAX_MATES> {
+    /// disagreeing) the mate [`standing_in`] for `focus` if their placed
+    /// spans share a base, else both.
+    fn pair(
+        self,
+        mate: Self,
+        focus: &RangeInclusive<Pos0>,
+        counts: &mut PairCounts,
+    ) -> SmallVec<Self, MAX_MATES> {
         let store = self.rec.store();
         let params = RegistrationParams::default();
         let registration = store.register_mate(self.rec.idx(), &params);
         let indels = mate_indels(&self, &mate);
         let both = |a: Self, b: Self| -> SmallVec<Self, MAX_MATES> { [a, b].into_iter().collect() };
         let furthest = |a: Self, b: Self| -> SmallVec<Self, MAX_MATES> {
-            std::iter::once(further(a, b)).collect()
+            std::iter::once(standing_in(a, b, focus)).collect()
         };
         let refused = |a: Self, b: Self, outcome| {
             let apart = b.start > a.end || b.end < a.start;
@@ -590,6 +829,7 @@ impl<'store> PlacedFragment<'store> {
     fn of(
         reads: SmallVec<PlacedRead<'store>, MAX_MATES>,
         overlaps: Overlaps,
+        focus: &RangeInclusive<Pos0>,
         counts: &mut PairCounts,
     ) -> Self {
         let strands_agree = reads.first().map(|r| r.strand) == reads.get(1).map(|r| r.strand);
@@ -613,15 +853,19 @@ impl<'store> PlacedFragment<'store> {
         let (Some(a), Some(b)) = (reads.next(), reads.next()) else {
             return Self { reads: SmallVec::new() };
         };
-        Self { reads: a.pair(b, counts) }
+        Self { reads: a.pair(b, focus, counts) }
     }
 
     /// The fragment as the kernel scores it: its mates placed on the window,
     /// named by the qname hash, at the lower of its mates' MAPQ. `None` when
     /// no mate can be placed.
-    fn haplotype_fragment(&self, window_start: Pos0) -> Option<HaplotypeFragment> {
+    fn haplotype_fragment(
+        &self,
+        window_start: Pos0,
+        focus: &RangeInclusive<i32>,
+    ) -> Option<HaplotypeFragment> {
         let mates: SmallVec<HaplotypeRead, MAX_MATES> =
-            self.reads.iter().filter_map(|read| read.haplotype_read(window_start)).collect();
+            self.reads.iter().flat_map(|read| read.haplotype_rows(window_start, focus)).collect();
         if mates.is_empty() {
             return None;
         }
@@ -648,6 +892,27 @@ fn by_reach<'store>(
 /// The read of `a` and `b` reaching further ([`by_reach`]).
 fn further<'store>(a: PlacedRead<'store>, b: PlacedRead<'store>) -> PlacedRead<'store> {
     by_reach(a, b).0
+}
+
+/// The read of `a` and `b` that stands for their fragment: the one covering
+/// more of `focus`, the span the cluster's haplotypes differ over with its
+/// tracts, then the one reaching further. Inside a tract, the mate reaching
+/// further can start in it and tell no allele from another while its mate
+/// spans it.
+fn standing_in<'store>(
+    a: PlacedRead<'store>,
+    b: PlacedRead<'store>,
+    focus: &RangeInclusive<Pos0>,
+) -> PlacedRead<'store> {
+    let seen = |read: &PlacedRead<'_>| {
+        let (from, to) = (read.start.max(*focus.start()), read.end.min(*focus.end()));
+        (to - from).get().max(-1)
+    };
+    match seen(&a).cmp(&seen(&b)) {
+        Ordering::Greater => a,
+        Ordering::Less => b,
+        Ordering::Equal => further(a, b),
+    }
 }
 
 /// Whether either of `a` and `b` has an insertion or deletion in its CIGAR.
@@ -807,6 +1072,7 @@ pub(super) fn spanning_reads<'store>(
     spanning: impl Iterator<Item = RecordIdx>,
     segment: &Segment,
     overlaps: Overlaps,
+    focus: &RangeInclusive<Pos0>,
     counts: &mut PairCounts,
 ) -> Vec<PlacedFragment<'store>> {
     let mut reads: Vec<PlacedRead<'store>> = spanning
@@ -823,7 +1089,7 @@ pub(super) fn spanning_reads<'store>(
         while let Some(mate) = reads.next_if(|next| next.rec.fragment_idx() == fragment) {
             mates.push(mate);
         }
-        fragments.push(PlacedFragment::of(mates, overlaps, counts));
+        fragments.push(PlacedFragment::of(mates, overlaps, focus, counts));
     }
     fragments
 }
