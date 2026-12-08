@@ -14,11 +14,6 @@ fn record_at(vcf: &str, pos: usize) -> Option<&str> {
         .find(|line| line.split('\t').nth(1) == Some(&pos))
 }
 
-/// An INFO value of a VCF data line, by key.
-fn info_field<'a>(line: &'a str, key: &str) -> Option<&'a str> {
-    line.split('\t').nth(7)?.split(';').find_map(|entry| entry.strip_prefix(key)?.strip_prefix('='))
-}
-
 fn integers(value: &str) -> Result<Vec<u32>> {
     value
         .split(',')
@@ -359,10 +354,7 @@ fn a_deletion_the_strands_spell_apart_is_called_as_itself() -> Result<()> {
 fn an_insertion_the_strands_spell_apart_is_called_as_itself() -> Result<()> {
     const ANCHOR: usize = 300;
     let scenario = Scenario::new(800)
-        .reference_at(
-            ANCHOR - 28,
-            b"TGAGTGTGTGTGGAGTCCTAGTCCTCAGAGCGTGTGTAGGATGAGGCTTCTGCATCAATG",
-        )
+        .reference_at(ANCHOR - 28, b"TGAGTGTGTGTGGAGTCCTAGTCCTCAGAGCGTGTGTAGGATGAGGCTTCTGCATCAATG")
         .insertion(ANCHOR, b"GCG", Hap::One)
         .methylated(Hap::One)
         .aligned_on(Hap::One, Strand::Bottom, ANCHOR, ANCHOR - 1)

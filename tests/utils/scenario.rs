@@ -192,7 +192,7 @@ impl Scenario {
         self
     }
 
-    /// Reads of `hap` on `strand` keep their bases but have the CIGAR gap of
+    /// Methylated reads of `hap` on `strand` keep their bases but have the CIGAR gap of
     /// the indel after `from` placed after `to`, as an aligner places a
     /// methylated read of an indel that makes a CpG: deleting `AT` from
     /// `GACATG` makes `GACGTG`, which methylated OT reads show as `GATGTG`,
@@ -202,6 +202,15 @@ impl Scenario {
     pub fn aligned_on(mut self, hap: Hap, strand: Strand, from: usize, to: usize) -> Self {
         self.respellings.push(Respelling { hap, strand, from, to });
         self
+    }
+
+    /// `aligned_on` for both haplotypes: methylated reads on `strand` have the
+    /// CIGAR gap of the indel after `anchor` placed after `anchor + shift`.
+    pub fn shift_gap(self, anchor: usize, strand: Strand, shift: isize) -> Self {
+        let to = anchor.saturating_add_signed(shift);
+        Hap::BOTH
+            .into_iter()
+            .fold(self, |scenario, hap| scenario.aligned_on(hap, strand, anchor, to))
     }
 
     /// Every CpG on `hap`, including any its variants create, is methylated.
@@ -417,7 +426,11 @@ impl Scenario {
                 _ => cigar.push(op),
             }
         }
-        for respelling in self.respellings.iter().filter(|r| r.hap == hap && r.strand == strand) {
+        // An unconverted read spells the allele as the reference does, and the
+        // aligner places it as it places the allele.
+        let respellings =
+            self.respellings.iter().filter(|r| methylated && r.hap == hap && r.strand == strand);
+        for respelling in respellings {
             move_gap(&mut cigar, start, respelling)?;
         }
         Ok((seq, CigarString(cigar.into())))
@@ -599,7 +612,6 @@ impl Scenario {
     fn indel_at(&self, pos: usize, hap: Hap) -> Option<&Indel> {
         self.indels.get(&pos)?.get(hap.index())?.as_ref()
     }
-
 }
 
 /// Move the gap of a read starting at `start` that follows reference
