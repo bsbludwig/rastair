@@ -40,7 +40,8 @@ use crate::{
         pileup::from_seqair::{
             CandidateFloor, ClusterContext, ClusterPass, ColumnDraft, ColumnScratch,
             DenovoNeighbour, Reach, SnvCluster, SnvColumn, cascade_events, cluster_candidates,
-            cluster_chains, flush_clusters, plain_reference_column, score_cluster, snv_clusters,
+            cluster_chains, events_reach, flush_clusters, plain_reference_column, score_cluster,
+            snv_clusters,
         },
         require_tags::TagRequirement,
         variant_calling::{IndelParams, VariantCallingParams},
@@ -398,8 +399,10 @@ pub fn get_pileups_held(
         for (positions, events) in chains {
             let chain: Vec<usize> =
                 positions.iter().filter_map(|pos| index_of(pileup_metrics, pos)).collect();
+            let Some(reach) = events_reach(&events) else { continue };
+            let spanning = guard.records_overlapping(*reach.start(), *reach.end());
             let pass = ClusterPass::Indels;
-            score_on(pileup_metrics, &chain, &chain, events, pass, &guard, &context, &mut scratch);
+            score_cluster(pileup_metrics, &chain, events, pass, spanning, &context, &mut scratch);
         }
         // The SNV pass takes its indel context by position: tracts join an
         // indel's spellings, which an SNV's context does not need.

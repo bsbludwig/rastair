@@ -31,5 +31,5 @@ pub(crate) use candidates::{
     CASCADE_MIN_SCORE, CandidateFloor, ClusterPass, Reach, SnvCluster, SnvColumn, cascade_events,
     cluster_candidates, cluster_chains, snv_clusters,
 };
-pub(crate) use cluster::{ClusterContext, flush_clusters, score_cluster};
+pub(crate) use cluster::{ClusterContext, events_reach, flush_clusters, score_cluster};
 pub(crate) use column::{ColumnDraft, ColumnScratch, DenovoNeighbour, plain_reference_column};

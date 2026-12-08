@@ -1,9 +1,10 @@
 //! A cluster scored by the pair-HMM, and its scores handed to its columns.
 //!
 //! [`score_cluster`] scores a cluster once through the sub-segment's
-//! [`ClusterContext`], over the reads `records_overlapping(first, last)`
-//! returns; the engine's store stays valid until it is reclaimed. Every column
-//! of a cluster shares its `Arc<HaplotypeScores>`.
+//! [`ClusterContext`], over the reads `records_overlapping` returns: for an
+//! indel cluster over its events ([`events_reach`]), for an SNV cluster over
+//! its first to last column. The engine's store stays valid until it is
+//! reclaimed. Every column of a cluster shares its `Arc<HaplotypeScores>`.
 //!
 //! - [`WindowMask`]: positions of the sub-segment's kept columns with at least
 //!   `MIN_READS` reads of a base TAPS cannot explain are `Base::Unknown` in the
@@ -355,15 +356,42 @@ pub(super) fn event_span(
 /// The window indices `event` touches, from its anchor to the base after an
 /// indel.
 pub(super) fn event_footprint(event: &Event, window_start: Pos0) -> Option<RangeInclusive<i32>> {
-    let first = i32::try_from((event.anchor - window_start).get()).ok()?;
-    let last = first.checked_add(match event.allele.as_indel() {
+    let footprint = genomic_footprint(event)?;
+    let at = |pos: Pos0| i32::try_from((pos - window_start).get()).ok();
+    Some(at(*footprint.start())?..=at(*footprint.end())?)
+}
+
+/// The positions `event` touches, from its anchor to the base after an indel.
+fn genomic_footprint(event: &Event) -> Option<RangeInclusive<Pos0>> {
+    let len = match event.allele.as_indel() {
         None => 0,
-        Some(IndelAllele::Deletion(deleted)) => {
-            i32::try_from(deleted.len()).ok()?.checked_add(1)?
-        }
+        Some(IndelAllele::Deletion(deleted)) => deleted.len().checked_add(1)?,
         Some(IndelAllele::Insertion(_)) => 1,
-    })?;
-    Some(first..=last)
+    };
+    Some(event.anchor..=event.anchor.checked_add_offset(Offset::new(i64::try_from(len).ok()?))?)
+}
+
+/// The positions an indel cluster's reads must overlap: from its lowest
+/// anchor to the last base an event changes (a deletion's last deleted
+/// base, the base after an insertion, which sits between it and its
+/// anchor), however far its chain of columns reaches. In a tract, reads
+/// starting beyond those bases start inside it: such a read only bounds the
+/// tract's length from below, and often carries the slipped flank as a long
+/// soft clip, so it tips a genotype towards a stutter allele (a `1/1`
+/// deletion to `1/2` with one unit more, or a `1/2` to the longer allele's
+/// `1/1`). A read starting right after an insertion's anchor is kept: its
+/// leading clip holds the inserted bases.
+pub(crate) fn events_reach(events: &[Event]) -> Option<RangeInclusive<Pos0>> {
+    let last_changed = |event: &Event| {
+        let len = match event.allele.as_indel() {
+            None => 0,
+            Some(IndelAllele::Deletion(deleted)) => deleted.len(),
+            Some(IndelAllele::Insertion(_)) => 1,
+        };
+        event.anchor.checked_add_offset(Offset::new(i64::try_from(len).ok()?))
+    };
+    let first = events.iter().map(|event| event.anchor).min()?;
+    Some(first..=events.iter().filter_map(last_changed).max()?)
 }
 
 /// The window indices of the tandem runs of up to [`TRACT_MAX_UNIT`]-base

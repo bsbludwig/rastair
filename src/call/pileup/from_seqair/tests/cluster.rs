@@ -190,6 +190,56 @@ fn a_long_deletion_outside_a_tract_chains_by_its_position() {
     assert_eq!(cluster_chains(&columns, &[0, 1], reach), [vec![0], vec![1]]);
 }
 
+/// An indel cluster's reads overlap its events, from the lowest anchor to
+/// the last base they change, not its columns: a deletion of three at 100
+/// reaches its last deleted base 103, an insertion at 120 its next base.
+#[test]
+fn an_indel_cluster_reaches_over_its_events() {
+    let events = [
+        Event {
+            anchor: pos0(120),
+            allele: IndelAllele::Insertion([Base::A].into_iter().collect()).into(),
+        },
+        Event { anchor: pos0(100), allele: deleted(b"TTT").into() },
+    ];
+    assert_eq!(events_reach(&events), Some(pos0(100)..=pos0(121)));
+    assert_eq!(events_reach(&events[1..]), Some(pos0(100)..=pos0(103)));
+    assert_eq!(events_reach(&[]), None);
+}
+
+/// [`events_reach`] is the hull of the bases its events change: it holds
+/// each event's, and each end is some event's.
+#[hegel::test]
+fn an_indel_clusters_reach_is_the_hull_of_its_events(tc: hegel::TestCase) {
+    use hegel::generators as gs;
+    let n = tc.draw(gs::integers::<usize>().min_value(1).max_value(6));
+    let events: Vec<Event> = (0..n)
+        .map(|_| {
+            let anchor = pos0(tc.draw(gs::integers::<u32>().min_value(1000).max_value(1100)));
+            let len = tc.draw(gs::integers::<usize>().min_value(1).max_value(30));
+            let bases: SmallVec<Base, 4> = std::iter::repeat_n(Base::A, len).collect();
+            let allele = if tc.draw(gs::booleans()) {
+                IndelAllele::Insertion(bases)
+            } else {
+                IndelAllele::Deletion(bases)
+            };
+            Event { anchor, allele: allele.into() }
+        })
+        .collect();
+    let reach = events_reach(&events).expect("a reach");
+    let footprint = |event: &Event| {
+        let after = match event.allele.as_indel() {
+            Some(IndelAllele::Deletion(deleted)) => deleted.len(),
+            _ => 1,
+        };
+        (event.anchor.as_u32(), event.anchor.as_u32() + u32::try_from(after).unwrap())
+    };
+    let (lo, hi) = (reach.start().as_u32(), reach.end().as_u32());
+    assert!(events.iter().map(footprint).all(|(from, to)| lo <= from && to <= hi));
+    assert!(events.iter().map(footprint).any(|(from, _)| from == lo));
+    assert!(events.iter().map(footprint).any(|(_, to)| to == hi));
+}
+
 /// Extents out of position order: a short one inside a tract column's, a
 /// later column's starting left of an earlier one's, and a far column that
 /// only a later extent reaches back to.
