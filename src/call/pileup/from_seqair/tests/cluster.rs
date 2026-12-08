@@ -4,6 +4,7 @@ use crate::call::test_helpers::pos0;
 use crate::sequence::ReferenceWindow;
 use seqair::bam::{MateRegistration, RecordIdx, RegistrationParams, UnpairedReason};
 use seqair_types::BaseQuality;
+use std::ops::RangeInclusive;
 
 /// Three reads insert `GA`, three do not; all six are scored, each
 /// under its own fragment.
@@ -459,7 +460,7 @@ fn placed_reads_at(
             let here = col.pos();
             let spanning = col.records_overlapping(here, here);
             let counts = &mut PairCounts::default();
-            placed = spanning_reads(col.store(), spanning, &seg, Overlaps::Join, counts)
+            placed = spanning_reads(col.store(), spanning, &seg, Overlaps::Join, &NO_FOCUS, counts)
                 .iter()
                 .flat_map(|fragment| fragment.reads.iter())
                 .map(|r| {
@@ -524,6 +525,10 @@ fn mate(qname: &[u8], pos: u32, len: u32, flags: u16) -> TestRead {
 
 /// A 240-base reference with no homopolymer over three bases and no
 /// two-base unit three times running: mates overlapping on it register.
+/// A focus no read covers, so that of two mates the one reaching further
+/// stands in.
+const NO_FOCUS: RangeInclusive<Pos0> = Pos0::ZERO..=Pos0::ZERO;
+
 const UNIQUE: &[u8] = b"CCTCATTGTAATCGTCGGTTGTCCGATAGTGCTATTCAACGTCTGTTGTACAGATTGTCCTGGTGTTATCACAGGACCTGTTAAACCATCGGACGTCAAATGATGGTCGCTCCTGCTACGGGCAGTCGAATTGGTCCGCGTGTAAATGTCTCTATCGTAGGCTCGTCCGTGAAGGCCCTGAGCAGGTGTGGGACGCGCTGGAGGAGCCGAGGACTGATTGGAGTGCTTGCCGACCCACCC";
 
 /// A read on `reference` (placed at [`HAPLOTYPE_START`]) of `bases`, aligned
@@ -594,7 +599,7 @@ fn placed_counted<T>(
     while let Some(col) = engine.pileups() {
         if col.pos().as_u64() == u64::from(first) {
             let spanning = col.records_overlapping(col.pos(), pos0(last));
-            placed = spanning_reads(col.store(), spanning, &seg, overlaps, &mut counts)
+            placed = spanning_reads(col.store(), spanning, &seg, overlaps, &NO_FOCUS, &mut counts)
                 .iter()
                 .map(|fragment| fragment.reads.iter().map(&f).collect())
                 .collect();
@@ -921,6 +926,49 @@ fn a_pair_overlapping_inside_a_homopolymer_is_not_joined() {
     );
 }
 
+/// Mates overlapping inside an `AC` tract, read 1 spanning it and read 2
+/// starting in it and reaching further: the overlap cannot be registered.
+/// Read 1, which covers the cluster's focus (the tract), stands for the
+/// fragment; read 2 would tell no tract length from another.
+#[test]
+fn of_mates_overlapping_in_a_tract_the_one_spanning_it_is_scored() {
+    let reference = [&UNIQUE[..30], &b"AC".repeat(20), &UNIQUE[30..110]].concat();
+    let reads = [
+        mate_on(&reference, b"pair", HAPLOTYPE_START, 73, 99),
+        mate_on(&reference, b"pair", HAPLOTYPE_START + 40, 80, 147),
+    ];
+    assert_eq!(registration_on(&reference, &reads), MateRegistration::Ambiguous);
+    let tract = pos0(HAPLOTYPE_START + 29)..=pos0(HAPLOTYPE_START + 70);
+    let start = HAPLOTYPE_START;
+    let seg = segment_at(u64::from(start), &reference);
+    let params = PileupMappingParams::default();
+    let store = store_of(&reads, &params);
+    let end = start + u32::try_from(reference.len()).unwrap() - 1;
+    let mut engine = PileupEngine::new(store.prepare_for_pileup().input, span(start, end));
+    let col = engine.pileups().expect("a column");
+    let spanning = col.records_overlapping(col.pos(), pos0(end));
+    let mut counts = PairCounts::default();
+    let scored: Vec<Vec<(u64, u64)>> =
+        spanning_reads(col.store(), spanning, &seg, Overlaps::Join, &tract, &mut counts)
+            .iter()
+            .map(|f| f.reads.iter().map(|r| (r.start.as_u64(), r.end.as_u64())).collect())
+            .collect();
+    assert_eq!(scored, [vec![(1000, 1072)]]);
+    let further = spanning_reads(
+        col.store(),
+        col.records_overlapping(col.pos(), pos0(end)),
+        &seg,
+        Overlaps::Join,
+        &NO_FOCUS,
+        &mut counts,
+    );
+    let further: Vec<(u64, u64)> = further
+        .iter()
+        .flat_map(|f| f.reads.iter().map(|r| (r.start.as_u64(), r.end.as_u64())))
+        .collect();
+    assert_eq!(further, [(1040, 1119)], "without a focus the mate reaching further");
+}
+
 /// Every pair outcome is counted in its own slot.
 #[test]
 fn every_pair_outcome_has_its_slot() {
@@ -1116,7 +1164,7 @@ fn a_pair_the_segment_cannot_join_is_its_further_mate() {
         if col.pos().as_u64() == u64::from(start + 10) {
             let spanning = col.records_overlapping(col.pos(), pos0(start + 80));
             let counts = &mut PairCounts::default();
-            placed = spanning_reads(col.store(), spanning, &seg, Overlaps::Join, counts)
+            placed = spanning_reads(col.store(), spanning, &seg, Overlaps::Join, &NO_FOCUS, counts)
                 .iter()
                 .flat_map(|fragment| fragment.reads.iter())
                 .map(|r| (r.start.as_u64(), r.end.as_u64(), r.bases.clone(), r.joined.is_some()))
@@ -2105,14 +2153,16 @@ struct PairCase {
 
 /// Two mates of any shape near each other, on any strands, on a reference
 /// with or without a repeat, scored at a cluster over both. Per the module
-/// doc's table: one joined read or the mate reaching further (of two
-/// ending together the one starting earlier, then the earlier in the store)
-/// when registered, both when apart, and for any other outcome
-/// the mate reaching further when their placed spans share a base, else
-/// both; mates of different strands are the mate reaching further. The pair
+/// doc's table: one joined read or the mate standing in (covering more of a
+/// drawn focus, then reaching further; of two ending together the one
+/// starting earlier, then the earlier in the store) when registered, both
+/// when apart, and for any other outcome the mate standing in when their
+/// placed spans share a base, else both; mates of different strands are the
+/// mate reaching further. The pair
 /// counts once, in its outcome's slot, in the indel row when either CIGAR
 /// has one; a mate of unknown strand leaves the other alone, uncounted.
 fn pair_case(tc: &hegel::TestCase) -> PairCase {
+    use hegel::generators as gs;
     let (reference, reads) = drawn_pair(tc);
     let params = drawn_params(tc);
     let reads = reads.map(|read| read.with_mapq(held_mapq(tc, &params)));
@@ -2128,8 +2178,11 @@ fn pair_case(tc: &hegel::TestCase) -> PairCase {
     spanning.sort_unstable();
     assert_eq!(spanning.len(), 2, "both mates over the cluster");
     let mut counts = PairCounts::default();
+    let focus_start = tc.draw(gs::integers::<u32>().min_value(HAPLOTYPE_START).max_value(last));
+    let focus_end = focus_start + tc.draw(gs::integers::<u32>().max_value(60));
+    let focus = pos0(focus_start)..=pos0(focus_end);
     let fragments =
-        spanning_reads(store, spanning.iter().copied(), &seg, Overlaps::Join, &mut counts);
+        spanning_reads(store, spanning.iter().copied(), &seg, Overlaps::Join, &focus, &mut counts);
     let scored: Vec<(u64, u64, RecordIdx, bool)> = fragments
         .iter()
         .flat_map(|fragment| fragment.reads.iter())
@@ -2152,6 +2205,17 @@ fn pair_case(tc: &hegel::TestCase) -> PairCase {
     // The one ending later, of two ending together the one starting earlier,
     // of one span the earlier in the store.
     let further = if (b.1, std::cmp::Reverse(b.0)) > (a.1, std::cmp::Reverse(a.0)) { b } else { a };
+    // The one covering more of the focus stands in, of two alike the one
+    // reaching further.
+    let seen = |r: &(u64, u64, RecordIdx, bool)| {
+        let (from, to) = (r.0.max(u64::from(focus_start)), r.1.min(u64::from(focus_end)));
+        (to + 1).saturating_sub(from)
+    };
+    let standing = match seen(&a).cmp(&seen(&b)) {
+        std::cmp::Ordering::Greater => a,
+        std::cmp::Ordering::Less => b,
+        std::cmp::Ordering::Equal => further,
+    };
     let strand = |idx: RecordIdx| store.record(idx).expect("a record").extra().strand;
     let (sa, sb) = (strand(spanning[0]), strand(spanning[1]));
     let indel = reads.iter().any(|r| {
@@ -2179,7 +2243,7 @@ fn pair_case(tc: &hegel::TestCase) -> PairCase {
                 }
                 MateRegistration::Registered(_) => {
                     count(PairOutcome::Unplaced);
-                    vec![further]
+                    vec![standing]
                 }
                 MateRegistration::Apart => {
                     count(PairOutcome::Apart);
@@ -2199,7 +2263,7 @@ fn pair_case(tc: &hegel::TestCase) -> PairCase {
                         }
                         _ => PairOutcome::Unpaired,
                     });
-                    if shared { vec![further] } else { vec![a, b] }
+                    if shared { vec![standing] } else { vec![a, b] }
                 }
             }
         }
@@ -2462,8 +2526,14 @@ fn clipped_pair_case(tc: &hegel::TestCase) -> (PairCase, [Option<BasesAndQuals>;
     let registration = store.register_mate(spanning[0], &RegistrationParams::default());
     tc.assume(matches!(registration, MateRegistration::Registered(_)));
     let mut counts = PairCounts::default();
-    let fragments =
-        spanning_reads(store, spanning.iter().copied(), &seg, Overlaps::Join, &mut counts);
+    let fragments = spanning_reads(
+        store,
+        spanning.iter().copied(),
+        &seg,
+        Overlaps::Join,
+        &NO_FOCUS,
+        &mut counts,
+    );
     let placed = || fragments.iter().flat_map(|fragment| fragment.reads.iter());
     let scored: Vec<(u64, u64, RecordIdx, bool)> = placed()
         .map(|r| (r.start.as_u64(), r.end.as_u64(), r.rec.idx(), r.joined.is_some()))
@@ -2850,15 +2920,16 @@ fn broken_pair_case(tc: &hegel::TestCase) -> (BrokenPair, FragmentKeys, OutcomeC
     while let Some(col) = engine.pileups() {
         if col.pos().as_u64() >= u64::from(first) {
             let spanning = col.records_overlapping(pos0(first), pos0(last));
-            scored = spanning_reads(col.store(), spanning, &seg, Overlaps::Join, &mut counts)
-                .iter()
-                .map(|fragment| {
-                    let key = |r: &PlacedRead<'_>| {
-                        (r.rec.pos.as_u64(), r.rec.flags.raw(), r.joined.is_some())
-                    };
-                    fragment.reads.iter().map(key).collect::<Vec<_>>()
-                })
-                .collect();
+            scored =
+                spanning_reads(col.store(), spanning, &seg, Overlaps::Join, &NO_FOCUS, &mut counts)
+                    .iter()
+                    .map(|fragment| {
+                        let key = |r: &PlacedRead<'_>| {
+                            (r.rec.pos.as_u64(), r.rec.flags.raw(), r.joined.is_some())
+                        };
+                        fragment.reads.iter().map(key).collect::<Vec<_>>()
+                    })
+                    .collect();
             break;
         }
     }
