@@ -1716,6 +1716,91 @@ fn a_joined_read_longer_than_its_mates_is_cut_into_two_rows(tc: hegel::TestCase)
     assert_eq!(&placed[0][0][..], expected.as_slice());
 }
 
+/// The rows of a cut joined read place its bases as the whole joined read
+/// does: where the whole read has one base at a window index, exactly one
+/// row has it there; mates with an indel of up to 40 bases, any focus.
+#[hegel::test(test_cases = crate::pinned::cases(300))]
+fn the_rows_of_a_joined_read_place_its_bases_as_it_does(tc: hegel::TestCase) {
+    use hegel::generators as gs;
+    let pair = tc.draw(indel_pair(40));
+    let first = tc.draw(gs::integers::<i32>().min_value(0).max_value(600));
+    let focus = first..=first + tc.draw(gs::integers::<i32>().min_value(0).max_value(30));
+    let placed = placed_with(&pair.reference, &pair.reads, pair.over, Overlaps::Join, |r| {
+        r.joined.is_some().then(|| {
+            let whole = r.haplotype_read(pos0(HAPLOTYPE_START)).expect("a haplotype read");
+            (whole, r.haplotype_rows(pos0(HAPLOTYPE_START), &focus))
+        })
+    });
+    let Some((whole, rows)) = placed.into_iter().flatten().flatten().next() else {
+        tc.assume(false);
+        return;
+    };
+    for q in 0..i64::try_from(pair.reference.len()).unwrap() {
+        if let Some(base) = whole.base_at(q) {
+            let in_rows: Vec<Base> = rows.iter().filter_map(|row| row.base_at(q)).collect();
+            assert_eq!(in_rows, [base], "window index {q}");
+        }
+    }
+}
+
+/// The span an event shows a row cut: the bases it touches, and every
+/// tandem run reaching them.
+#[test]
+fn an_event_span_takes_the_tract_it_lies_in() {
+    let window: Vec<Base> = b"ACGATTTTTTTTGCACACACAGT".iter().map(|&b| Base::from(b)).collect();
+    let at = |anchor: u32, allele: Allele| Event { anchor: pos0(HAPLOTYPE_START + anchor), allele };
+    let span = |event| event_span(&window, &event, pos0(HAPLOTYPE_START));
+    assert_eq!(span(at(1, Allele::Base(Base::A))), Some(1..=1), "a lone SNV");
+    assert_eq!(span(at(3, deleted(b"T").into())), Some(3..=11), "the anchor and the poly-T");
+    assert_eq!(span(at(6, deleted(b"T").into())), Some(4..=11), "inside it");
+    let insertion = IndelAllele::Insertion([Base::C, Base::A].into_iter().collect());
+    assert_eq!(span(at(12, insertion.into())), Some(12..=20), "the anchor and the CA repeat");
+}
+
+/// An event's span is mirrored with the window: a strand and its mirror cut
+/// a joined read alike.
+#[hegel::test]
+fn an_event_span_is_mirrored_with_its_window(tc: hegel::TestCase) {
+    use hegel::generators as gs;
+    let len = tc.draw(gs::integers::<usize>().min_value(4).max_value(60));
+    let alphabet = tc.draw(gs::integers::<usize>().min_value(1).max_value(4));
+    let window: Vec<Base> = (0..len)
+        .map(|_| {
+            [Base::A, Base::C, Base::G, Base::T]
+                [tc.draw(gs::integers::<usize>().max_value(alphabet - 1))]
+        })
+        .collect();
+    let mirror: Vec<Base> = window.iter().rev().copied().collect();
+    let last = i64::try_from(len).unwrap() - 1;
+    let kind = tc.draw(gs::integers::<u8>().max_value(2));
+    let deleted_len = tc.draw(gs::integers::<usize>().min_value(1).max_value(len - 2));
+    // The bases the event touches, `first..=touched_last`, both in the window.
+    let touched = match kind {
+        0 => 0,
+        1 => deleted_len + 1,
+        _ => 1,
+    };
+    let first = tc.draw(gs::integers::<usize>().max_value(len - 1 - touched));
+    let allele = |kind| -> Allele {
+        match kind {
+            0 => Allele::Base(Base::A),
+            1 => IndelAllele::Deletion(std::iter::repeat_n(Base::A, deleted_len).collect()).into(),
+            _ => IndelAllele::Insertion([Base::A].into_iter().collect()).into(),
+        }
+    };
+    let start = pos0(HAPLOTYPE_START);
+    let event = |anchor: i64| Event {
+        anchor: start.checked_add_offset(seqair_types::Offset::new(anchor)).unwrap(),
+        allele: allele(kind),
+    };
+    let first = i64::try_from(first).unwrap();
+    let mirrored_anchor = last - first - i64::try_from(touched).unwrap();
+    let span = event_span(&window, &event(first), start).expect("a span");
+    let mirrored = event_span(&mirror, &event(mirrored_anchor), start).expect("a span");
+    let back = |i: i32| i32::try_from(last).unwrap() - i;
+    assert_eq!(back(*mirrored.end())..=back(*mirrored.start()), span);
+}
+
 /// The qualities of a registered pair's joined read: each mate's own where
 /// it alone reads a base, [`joined_base`]'s where both do.
 #[hegel::test(test_cases = crate::pinned::cases(1000))]
@@ -2500,7 +2585,8 @@ fn an_unexplained_joined_read_is_counted_and_dropped(tc: hegel::TestCase) {
     let after = counted();
     let scored = scores.map_or(0, |scores| scores.reads().len());
     let built: usize = placed_with(&pair.reference, &pair.reads, pair.over, Overlaps::Join, |r| {
-        r.haplotype_rows(pos0(HAPLOTYPE_START), &(0..=0)).len()
+        let at = i32::try_from(first - HAPLOTYPE_START).unwrap();
+        r.haplotype_rows(pos0(HAPLOTYPE_START), &(at..=at)).len()
     })
     .into_iter()
     .flatten()

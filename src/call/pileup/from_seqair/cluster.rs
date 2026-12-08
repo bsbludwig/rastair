@@ -278,13 +278,9 @@ fn prepare_cluster(
             if masked { Base::Unknown } else { Base::from(b) }
         })
         .collect();
-    let in_window = |pos: Pos0| i32::try_from((pos - window_start).get()).ok();
-    let reach = |event: &Event| {
-        let len = event.allele.as_indel().map_or(0, IndelAllele::len);
-        event.anchor.checked_add_offset(Offset::new(i64::try_from(len).ok()?))
-    };
-    let focus = in_window(events.iter().map(|event| event.anchor).min()?)?
-        ..=in_window(events.iter().filter_map(reach).max()?)?;
+    let spans = || events.iter().filter_map(|event| event_span(&window, event, window_start));
+    let focus = *spans().min_by_key(|span| *span.start())?.start()
+        ..=*spans().max_by_key(|span| *span.end())?.end();
     let fragments: Vec<_> = fragments
         .iter()
         .filter_map(|fragment| fragment.haplotype_fragment(window_start, &focus))
@@ -296,6 +292,56 @@ fn prepare_cluster(
         fragments,
         params.variant_calling.conversion_model(),
     )
+}
+
+/// The longest tandem-repeat unit [`event_span`] widens over, the gap model's.
+const TRACT_MAX_UNIT: i32 = 8;
+
+/// The window indices `event` touches, from its anchor to the base after an
+/// indel (both flanks, as its strand mirror spells them too), widened over
+/// every tandem run of up to [`TRACT_MAX_UNIT`]-base units, two copies or
+/// more, that reaches them: a row cut inside the tract would hold it whole
+/// in neither row. Masked positions end a run.
+pub(super) fn event_span(
+    window: &[Base],
+    event: &Event,
+    window_start: Pos0,
+) -> Option<RangeInclusive<i32>> {
+    let first = i32::try_from((event.anchor - window_start).get()).ok()?;
+    let last = first.checked_add(match event.allele.as_indel() {
+        None => 0,
+        Some(IndelAllele::Deletion(deleted)) => {
+            i32::try_from(deleted.len()).ok()?.checked_add(1)?
+        }
+        Some(IndelAllele::Insertion(_)) => 1,
+    })?;
+    let base = |i: i32| {
+        usize::try_from(i).ok().and_then(|i| window.get(i)).filter(|&&b| b != Base::Unknown)
+    };
+    let (mut lo, mut hi) = (first, last);
+    for unit in 1..=TRACT_MAX_UNIT {
+        // A run is the indices `i` whose base the one `unit` later repeats.
+        let same = |i: i32| base(i).is_some_and(|b| base(i + unit) == Some(b));
+        let mut i = first - unit;
+        while i <= last {
+            if same(i) {
+                let (mut from, mut to) = (i, i);
+                while same(from - 1) {
+                    from -= 1;
+                }
+                while same(to + 1) {
+                    to += 1;
+                }
+                if to - from + 1 >= unit {
+                    lo = lo.min(from);
+                    hi = hi.max(to + unit);
+                }
+                i = to;
+            }
+            i += 1;
+        }
+    }
+    Some(lo..=hi)
 }
 
 /// How a cluster scores the two mates of a pair that overlap.
@@ -451,11 +497,12 @@ impl<'store> PlacedRead<'store> {
     /// than either mate, so that no row is longer than a read; on the GPU a
     /// launch takes as long as its longest row. The cut is where one mate's
     /// bases end or the other's start, whichever lies further from `focus`,
-    /// the window span of the cluster's events: the overlap, scored at the
-    /// joined qualities, goes to the row beside the events, and a tract there
-    /// stays in one row where a mate holds it whole. Edges as far from the
-    /// events leave the read whole, so that a strand's mirror is cut as the
-    /// strand is.
+    /// the window span of the cluster's events with their tracts
+    /// ([`event_span`]); mates that abut are cut where they meet. The
+    /// overlap, scored at the joined qualities, goes to the row beside the
+    /// events, and a tract there stays in one row where a mate holds it
+    /// whole. Edges as far from the events leave the read whole, so that a
+    /// strand's mirror is cut as the strand is.
     pub(super) fn haplotype_rows(
         &self,
         window_start: Pos0,
@@ -527,6 +574,8 @@ impl<'store> PlacedRead<'store> {
         let cuts = [forward_end, reverse_start]
             .map(|cut| (0 < cut && cut < len).then(|| Some((cut, starts_at(cut)?))).flatten());
         let (cut, at) = match cuts {
+            // Mates that abut have one edge.
+            [Some(a), Some(b)] if a.0 == b.0 => a,
             [Some(a), Some(b)] => match distance(a.1).cmp(&distance(b.1)) {
                 Ordering::Greater => a,
                 Ordering::Less => b,
