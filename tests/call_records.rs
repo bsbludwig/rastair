@@ -363,3 +363,20 @@ fn an_insertion_the_strands_spell_apart_is_called_as_itself() -> Result<()> {
     assert_eq!(indel_records(&vcf), [(ANCHOR, "A", "AGCG", true)], "{vcf}");
     Ok(())
 }
+
+/// The chr14 insertion on one allele, every read methylated: no read spells
+/// it, and its left-normalised anchor lies left of every column a read gives
+/// the sub-segment, so the record needs a column of its own there.
+#[test]
+fn a_merged_allele_left_of_every_column_is_called() -> Result<()> {
+    let scenario = Scenario::new(900)
+        .reference_at(300, b"CAGGTGACGATACTGGC")
+        .insertion(306, b"CGC", Hap::One)
+        .shift_gap(306, Strand::Top, 1)
+        .shift_gap(306, Strand::Bottom, 2)
+        .methylated(Hap::One)
+        .balanced(255, 505, 12);
+    let vcf = call_scenario(&scenario, &[])?;
+    assert_eq!(indel_records(&vcf), [(306, "A", "ACGC", true)], "{vcf}");
+    Ok(())
+}

@@ -325,6 +325,7 @@ pub fn get_pileups_held(
         // Indel columns are scored once the sub-segment's columns are all
         // drafted, so the haplotype window knows the variants around them.
         let sub_segment_start = columns.kept.len();
+        let owned_from = seqair_seg.core_span().start.max(start);
         while let Some(col) = guard.pileups() {
             let pos = col.pos().as_u64();
             if !region.contains(pos) {
@@ -374,7 +375,7 @@ pub fn get_pileups_held(
             // the sub-segment).
             let mut kept = SmallVec::new();
             for event in events.drain(..) {
-                if columns.indel_anchor(event.anchor, sub_segment_start)? {
+                if columns.indel_anchor(event.anchor, sub_segment_start, owned_from)? {
                     positions.push(event.anchor);
                     kept.push(event);
                 }
@@ -539,14 +540,15 @@ impl<'s> Columns<'s> {
     /// Whether a kept column at or after `from` is at `anchor` to write an
     /// indel record, after inserting one where there was none: a
     /// strand-merged allele can sit where no read's alignment put an indel.
-    /// Only between the sub-segment's first and last kept column: later ones
-    /// are still to come, and earlier ones belong to the sub-segment before.
-    fn indel_anchor(&mut self, anchor: Pos0, from: usize) -> Result<bool> {
+    /// Only from `owned_from`, the sub-segment's first position, after any
+    /// column the sub-segment before kept, to its last kept column: later
+    /// ones are still to come. A merged allele can lie left of every kept
+    /// column, as its spellings are right of it.
+    fn indel_anchor(&mut self, anchor: Pos0, from: usize, owned_from: Pos0) -> Result<bool> {
+        let before = from.checked_sub(1).and_then(|i| self.kept.get(i)).map(|p| p.pos);
         let sub_segment = self.kept.get(from..).unwrap_or_default();
-        let (Some(first), Some(last)) = (sub_segment.first(), sub_segment.last()) else {
-            return Ok(false);
-        };
-        if !(first.pos..=last.pos).contains(&anchor) {
+        let Some(last) = sub_segment.last() else { return Ok(false) };
+        if anchor < owned_from || before.is_some_and(|pos| anchor <= pos) || anchor > last.pos {
             return Ok(false);
         }
         let at = match sub_segment.binary_search_by_key(&anchor, |p| p.pos) {
