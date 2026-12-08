@@ -39,7 +39,7 @@ use crate::{
         pair_hmm::{Event, MAX_EVENTS},
         pileup::from_seqair::{
             CandidateFloor, ClusterContext, ClusterPass, ColumnDraft, ColumnScratch,
-            DenovoNeighbour, SnvCluster, SnvColumn, cascade_events, cluster_candidates,
+            DenovoNeighbour, Reach, SnvCluster, SnvColumn, cascade_events, cluster_candidates,
             cluster_chains, flush_clusters, plain_reference_column, score_cluster, snv_clusters,
         },
         require_tags::TagRequirement,
@@ -157,7 +157,7 @@ struct HeldPart {
     indel_chains: Vec<IndelChain>,
 }
 
-/// An indel cluster's columns, by position, and the events scored over them.
+/// An indel chain's columns by [`Reach::Position`], and its candidate events.
 struct IndelChain {
     positions: Vec<Pos0>,
     events: SmallVec<Event, MAX_EVENTS>,
@@ -255,7 +255,7 @@ pub fn get_pileups_held(
 
     // Install the reference window so compute() can do mismatch inference.
     let customize = readers.inner_mut().customize_mut();
-    customize.reference = Some(ref_window);
+    customize.reference = Some(ref_window.clone());
     customize.read_flags = params.read_flags.clone();
     customize.pairing = params.pairing();
     customize.min_mapq = params.quality.min_mapq;
@@ -359,17 +359,23 @@ pub fn get_pileups_held(
             params,
             pileup_metrics.get(sub_segment_start..).unwrap_or_default(),
         );
-        let mut indel_chains = Vec::new();
-        for chain in cluster_chains(pileup_metrics, &pending_indels) {
+        let reach = Reach::Tract { reference: &ref_window, floor: params.indel_floor };
+        for chain in cluster_chains(pileup_metrics, &pending_indels, reach) {
             let columns = chain.iter().filter_map(|&i| pileup_metrics.get(i));
             let events = cluster_candidates(columns, params.indel_floor);
-            if params.engine == Engine::PairHmm {
-                let positions = chain.iter().filter_map(|&i| pileup_metrics.get(i).map(|p| p.pos));
-                indel_chains
-                    .push(IndelChain { positions: positions.collect(), events: events.clone() });
-            }
             let pass = ClusterPass::Indels;
-            score_on(pileup_metrics, chain, chain, events, pass, &guard, &context, &mut scratch);
+            score_on(pileup_metrics, &chain, &chain, events, pass, &guard, &context, &mut scratch);
+        }
+        // The SNV pass takes its indel context by position: tracts join an
+        // indel's spellings, which an SNV's context does not need.
+        let mut indel_chains = Vec::new();
+        if params.engine == Engine::PairHmm {
+            for chain in cluster_chains(pileup_metrics, &pending_indels, Reach::Position) {
+                let columns = chain.iter().filter_map(|&i| pileup_metrics.get(i));
+                let events = cluster_candidates(columns.clone(), params.indel_floor);
+                let positions = columns.map(|p| p.pos).collect();
+                indel_chains.push(IndelChain { positions, events });
+            }
         }
         // Before the next sub-segment's reads are loaded: a launch's prepared
         // reads held across that load cost 100 MB at 73x, and almost every

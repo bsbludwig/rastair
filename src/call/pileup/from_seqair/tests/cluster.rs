@@ -1,6 +1,7 @@
 use super::*;
 use crate::call::pair_hmm::HaplotypeRead;
 use crate::call::test_helpers::pos0;
+use crate::sequence::ReferenceWindow;
 use seqair::bam::{MateRegistration, RecordIdx, RegistrationParams, UnpairedReason};
 use seqair_types::BaseQuality;
 
@@ -134,7 +135,8 @@ fn snv_at(pos: Pos0) -> SmallVec<Event, 2> {
     [Event { anchor: pos, allele: Allele::Base(Base::G) }].into_iter().collect()
 }
 
-/// Indel columns chain while each is within `CLUSTER_GAP` of the last.
+/// Indel columns chain while each is within `CLUSTER_GAP` of the previous
+/// one, whatever their alleles' tracts under [`Reach::Position`].
 #[test]
 fn indel_columns_chain_within_the_cluster_gap() {
     let columns = [
@@ -143,8 +145,90 @@ fn indel_columns_chain_within_the_cluster_gap() {
         indel_column(135, &[(deleted(b"G"), 4)]),
         indel_column(200, &[(deleted(b"TT"), 3)]),
     ];
-    let chains: Vec<&[usize]> = vec![&[0, 1, 2], &[3]];
-    assert_eq!(cluster_chains(&columns, &[0, 1, 2, 3]), chains);
+    assert_eq!(cluster_chains(&columns, &[0, 1, 2, 3], Reach::Position), [vec![0, 1, 2], vec![3]]);
+}
+
+/// The two ends of a 36 bp `AC` tract, 33 bp apart, chain: their alleles
+/// touch one tract. A column past the tract chains by position alone: at 20
+/// bp from the right end's column, not at 21.
+#[test]
+fn indel_columns_chain_over_the_tract_their_alleles_touch() {
+    let mut sequence = b"CCTTAGACACATAA".to_vec();
+    sequence.extend(b"AC".repeat(18));
+    sequence.extend(b"GTATGATTAATTTTAATTCAATAGGATCCTA");
+    let bases: Vec<Base> = sequence.iter().map(|&b| Base::from(b)).collect();
+    let reference = ReferenceWindow { bases: bases.into(), start: pos0(1000) };
+    // The tract is 1014..=1049.
+    let left = indel_column(1013, &[(deleted(b"ACAC"), 8)]);
+    let right = indel_column(1046, &[(deleted(b"CACG"), 4)]);
+    let reach = Reach::Tract { reference: &reference, floor: CandidateFloor { min_reads: 2 } };
+    let chains = cluster_chains(&[left.clone(), right.clone()], &[0, 1], reach);
+    assert_eq!(chains, [vec![0, 1]]);
+    for (past, chains) in [(1066, vec![vec![0, 1, 2]]), (1067, vec![vec![0, 1], vec![2]])] {
+        let insertion = IndelAllele::Insertion([Base::G].into_iter().collect());
+        let columns = [left.clone(), right.clone(), indel_column(past, &[(insertion, 4)])];
+        assert_eq!(cluster_chains(&columns, &[0, 1, 2], reach), chains, "{past}");
+    }
+}
+
+/// A long deletion outside any tract reaches no further than its position.
+#[test]
+fn a_long_deletion_outside_a_tract_chains_by_its_position() {
+    let bases: Vec<Base> = b"ACGTTGCAATCGGATCCATGACTGATCGGCTAGCTTACGGATCCTAGGCTAAGCTGACTAGCATCG"
+        .iter()
+        .map(|&b| Base::from(b))
+        .collect();
+    let reference = ReferenceWindow { bases: bases.into(), start: pos0(1000) };
+    let reach = Reach::Tract { reference: &reference, floor: CandidateFloor { min_reads: 2 } };
+    let long = deleted(b"TTGCAATCGGATCCATGACTGATCGGCTAG");
+    let columns = [indel_column(1002, &[(long, 5)]), indel_column(1040, &[(deleted(b"C"), 5)])];
+    assert_eq!(cluster_chains(&columns, &[0, 1], reach), [vec![0], vec![1]]);
+}
+
+/// Extents out of position order: a short one inside a tract column's, a
+/// later column's starting left of an earlier one's, and a far column that
+/// only a later extent reaches back to.
+#[test]
+fn chains_link_extents_out_of_position_order() {
+    let spans =
+        [(100, 100..=200), (130, 130..=130), (190, 120..=195), (260, 260..=260), (300, 210..=300)];
+    assert_eq!(chain_ranges(&spans), [0..3, 3..5]);
+    let mut reaching_back = spans.to_vec();
+    reaching_back.push((400, 90..=400));
+    assert_eq!(chain_ranges(&reaching_back), vec![0..6]);
+}
+
+/// `chain_ranges` are the connected components of the links: positions
+/// within `CLUSTER_GAP`, or overlapping extents, each holding its position.
+#[hegel::test]
+fn chain_ranges_are_the_components_of_their_links(tc: hegel::TestCase) {
+    use hegel::generators as gs;
+    let n = tc.draw(gs::integers::<usize>().max_value(12));
+    let mut pos = 0u32;
+    let mut spans = Vec::with_capacity(n);
+    for _ in 0..n {
+        pos += tc.draw(gs::integers::<u32>().min_value(1).max_value(40));
+        let left = tc.draw(gs::integers::<u32>().max_value(60));
+        let right = tc.draw(gs::integers::<u32>().max_value(60));
+        spans.push((pos, pos.saturating_sub(left)..=pos + right));
+    }
+    // Brute force: merge the classes of every linked pair.
+    let mut class: Vec<usize> = (0..n).collect();
+    for (i, (pi, ei)) in spans.iter().enumerate() {
+        for (j, (pj, ej)) in spans.iter().enumerate().skip(i + 1) {
+            let overlap = ei.start() <= ej.end() && ej.start() <= ei.end();
+            let (Some(&a), Some(&b)) = (class.get(i), class.get(j)) else { continue };
+            if (pi.abs_diff(*pj) <= 20 || overlap) && a != b {
+                class.iter_mut().filter(|c| **c == b).for_each(|c| *c = a);
+            }
+        }
+    }
+    let ranges = chain_ranges(&spans);
+    assert_eq!(ranges.iter().map(|r| r.len()).sum::<usize>(), n);
+    for (i, j) in (0..n).flat_map(|i| (0..n).map(move |j| (i, j))) {
+        let same_range = ranges.iter().any(|r| r.contains(&i) && r.contains(&j));
+        assert_eq!(same_range, class.get(i) == class.get(j), "{spans:?}");
+    }
 }
 
 /// An SNV near an indel chain is scored with the chain's indel events as

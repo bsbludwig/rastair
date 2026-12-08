@@ -307,6 +307,16 @@ pub(super) fn event_span(
     event: &Event,
     window_start: Pos0,
 ) -> Option<RangeInclusive<i32>> {
+    let footprint = event_footprint(event, window_start)?;
+    let runs = tandem_runs(window, &footprint, 2);
+    Some(runs.map_or(footprint.clone(), |runs| {
+        (*footprint.start()).min(*runs.start())..=(*footprint.end()).max(*runs.end())
+    }))
+}
+
+/// The window indices `event` touches, from its anchor to the base after an
+/// indel.
+pub(super) fn event_footprint(event: &Event, window_start: Pos0) -> Option<RangeInclusive<i32>> {
     let first = i32::try_from((event.anchor - window_start).get()).ok()?;
     let last = first.checked_add(match event.allele.as_indel() {
         None => 0,
@@ -315,10 +325,22 @@ pub(super) fn event_span(
         }
         Some(IndelAllele::Insertion(_)) => 1,
     })?;
+    Some(first..=last)
+}
+
+/// The window indices of the tandem runs of up to [`TRACT_MAX_UNIT`]-base
+/// units, `min_copies` copies or more, that reach `footprint`; `None` when
+/// there is none. Masked positions end a run.
+pub(super) fn tandem_runs(
+    window: &[Base],
+    footprint: &RangeInclusive<i32>,
+    min_copies: i32,
+) -> Option<RangeInclusive<i32>> {
+    let (first, last) = (*footprint.start(), *footprint.end());
     let base = |i: i32| {
         usize::try_from(i).ok().and_then(|i| window.get(i)).filter(|&&b| b != Base::Unknown)
     };
-    let (mut lo, mut hi) = (first, last);
+    let mut runs: Option<(i32, i32)> = None;
     for unit in 1..=TRACT_MAX_UNIT {
         // A run is the indices `i` whose base the one `unit` later repeats.
         let same = |i: i32| base(i).is_some_and(|b| base(i + unit) == Some(b));
@@ -332,16 +354,16 @@ pub(super) fn event_span(
                 while same(to + 1) {
                     to += 1;
                 }
-                if to - from + 1 >= unit {
-                    lo = lo.min(from);
-                    hi = hi.max(to + unit);
+                if to - from + 1 >= (min_copies - 1) * unit {
+                    let (lo, hi) = runs.unwrap_or((from, to + unit));
+                    runs = Some((lo.min(from), hi.max(to + unit)));
                 }
                 i = to;
             }
             i += 1;
         }
     }
-    Some(lo..=hi)
+    runs.map(|(lo, hi)| lo..=hi)
 }
 
 /// How a cluster scores the two mates of a pair that overlap.

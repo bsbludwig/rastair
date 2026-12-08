@@ -1,8 +1,11 @@
 //! Which alleles a cluster scores, and which columns form one.
 //!
 //! Indel columns are not scored while they are built. After a sub-segment's
-//! column loop, kept indel columns within `CLUSTER_GAP` of the previous one
-//! form a cluster (chained, so it can be longer).
+//! column loop, kept indel columns within `CLUSTER_GAP` of each other, or
+//! whose candidate alleles touch one tandem tract, form a cluster (chained, so
+//! it can be longer; [`cluster_chains`]). A segment or sub-segment edge still
+//! cuts a cluster, so a tract that crosses one is scored in two pieces; the
+//! exposure is the tract's length, no longer `CLUSTER_GAP`.
 //!
 //! - [`cluster_candidates`]: a cluster's events are its columns' alleles
 //!   [`CandidateFloor`] admits (`--min-indel-ao`), ranked by read count, then
@@ -28,18 +31,23 @@
 //!   neighbourhood share a cluster, so only chains of more events than a
 //!   cluster holds cost more.
 
+use super::cluster::{event_footprint, tandem_runs};
 use crate::call::pileup::indels::{IndelAllele, IndelAlleleCounts};
+use crate::sequence::ReferenceWindow;
 use crate::{
     call::pair_hmm::{Allele, Cluster, Event, MAX_EVENTS, SNV_CLUSTER_EVENTS},
     metrics::{Alt, PileupMetrics},
 };
 use seqair_types::{Pos0, SmallVec};
-use std::cmp::Reverse;
+use std::{
+    cmp::Reverse,
+    ops::{Range, RangeInclusive},
+};
 
 /// Columns closer than this are one cluster: their alleles are often the
 /// aligner's different spellings of one tract event, or two events one
-/// allele carries, and either needs them scored together. 6, 12 and 20 bp
-/// are alike on chr12 at both depths, 20 a shade better at 73x.
+/// allele carries, and either needs them scored together. 6, 12 and 20 bp are alike on chr12 at both depths, 20 a
+/// shade better at 73x.
 const CLUSTER_GAP: u32 = 20;
 
 /// Which of a column's results a cluster's scores become.
@@ -53,18 +61,110 @@ pub(crate) enum ClusterPass {
     Snvs,
 }
 
-/// `columns` (indices into `pileups`, ascending) cut into chains of
-/// neighbours within [`CLUSTER_GAP`].
-pub(crate) fn cluster_chains<'a>(
+/// Copies of a unit a run needs to be a tract [`cluster_chains`] reaches
+/// over. A run of two copies is at most 16 bp, which the position rule
+/// covers, and in the random sequence between tracts two-copy runs of short
+/// units are common enough that, unioned around a footprint, they would link
+/// columns no aligner spelling relates.
+const TRACT_MIN_COPIES: i32 = 3;
+
+/// How far a column reaches for others to chain with.
+#[derive(Clone, Copy)]
+pub(crate) enum Reach<'r> {
+    /// Columns within [`CLUSTER_GAP`] of each other.
+    Position,
+    /// Also columns whose tracts overlap: a column's tract is the tandem runs
+    /// of [`TRACT_MIN_COPIES`] or more that its alleles [`CandidateFloor`]
+    /// admits touch.
+    Tract { reference: &'r ReferenceWindow, floor: CandidateFloor },
+}
+
+/// `columns` (indices into `pileups`, ascending) cut into chains, two columns
+/// linked when their positions lie within [`CLUSTER_GAP`] or, under
+/// [`Reach::Tract`], when their tracts overlap. The spellings of one
+/// tandem-tract event then share a chain however long the tract: where TAPS
+/// converts the base past a tract, the aligner puts the event at the tract's
+/// left end on one strand and at its right end on the other.
+pub(crate) fn cluster_chains(
     pileups: &[PileupMetrics],
-    columns: &'a [usize],
-) -> Vec<&'a [usize]> {
-    let pos = |i: usize| pileups.get(i).map(|p| p.pos);
-    columns
-        .chunk_by(|&a, &b| {
-            pos(a).zip(pos(b)).is_some_and(|(a, b)| b.as_u32().abs_diff(a.as_u32()) <= CLUSTER_GAP)
+    columns: &[usize],
+    reach: Reach<'_>,
+) -> Vec<Vec<usize>> {
+    let placed: Vec<(usize, u32, RangeInclusive<u32>)> = columns
+        .iter()
+        .filter_map(|&i| {
+            let column = pileups.get(i)?;
+            let pos = column.pos.as_u32();
+            let extent = match reach {
+                Reach::Position => pos..=pos,
+                Reach::Tract { reference, floor } => tract_extent(column, reference, floor),
+            };
+            Some((i, pos, extent))
         })
+        .collect();
+    let spans: Vec<(u32, RangeInclusive<u32>)> =
+        placed.iter().map(|(_, pos, extent)| (*pos, extent.clone())).collect();
+    chain_ranges(&spans)
+        .into_iter()
+        .map(|range| placed.get(range).unwrap_or_default().iter().map(|(i, ..)| *i).collect())
         .collect()
+}
+
+/// The index ranges of `spans` that form chains. Each span is a position and
+/// an extent holding it, ascending by position; two are linked when their
+/// positions lie within [`CLUSTER_GAP`] or their extents overlap. Since an
+/// extent holds its position, a chain is a run of neighbours.
+pub(super) fn chain_ranges(spans: &[(u32, RangeInclusive<u32>)]) -> Vec<Range<usize>> {
+    // Extents are not ordered like positions, so an extent link crosses a cut
+    // when any extent before it reaches any extent after it.
+    let mut from: Vec<u32> = spans
+        .iter()
+        .rev()
+        .scan(u32::MAX, |min, (_, extent)| {
+            *min = (*min).min(*extent.start());
+            Some(*min)
+        })
+        .collect();
+    from.reverse();
+    let mut ranges = Vec::new();
+    let mut start = 0;
+    let mut previous: Option<(u32, u32)> = None;
+    for (k, ((pos, extent), &from)) in spans.iter().zip(&from).enumerate() {
+        if let Some((previous, reach)) = previous
+            && pos.abs_diff(previous) > CLUSTER_GAP
+            && reach < from
+        {
+            ranges.push(start..k);
+            start = k;
+        }
+        let reach = previous.map_or(*extent.end(), |(_, reach)| reach.max(*extent.end()));
+        previous = Some((*pos, reach));
+    }
+    if start < spans.len() {
+        ranges.push(start..spans.len());
+    }
+    ranges
+}
+
+/// The column's position and the tandem runs of [`TRACT_MIN_COPIES`] or more
+/// that its admitted indel alleles touch; not the alleles' own footprint, so
+/// that a long deletion outside a tract reaches no further than its position.
+fn tract_extent(
+    column: &PileupMetrics,
+    reference: &ReferenceWindow,
+    floor: CandidateFloor,
+) -> RangeInclusive<u32> {
+    let pos = column.pos.as_u32();
+    let start = i64::from(reference.start.as_u32());
+    let genomic = |i: i32| u32::try_from(start + i64::from(i)).ok();
+    admitted(column, floor)
+        .filter_map(|counted| {
+            let event = Event { anchor: column.pos, allele: counted.allele.clone().into() };
+            let footprint = event_footprint(&event, reference.start)?;
+            let runs = tandem_runs(&reference.bases, &footprint, TRACT_MIN_COPIES)?;
+            Some(genomic(*runs.start())?..=genomic(*runs.end())?)
+        })
+        .fold(pos..=pos, |a, b| (*a.start()).min(*b.start())..=(*a.end()).max(*b.end()))
 }
 
 /// An SNV cluster to score: its columns (indices into the pileups,
@@ -86,7 +186,8 @@ pub(crate) struct SnvColumn {
 
 /// The SNV clusters of a sub-segment, one per SNV column, those of equal
 /// events merged. An SNV column within [`CLUSTER_GAP`] of one of the
-/// `indel_chains` (each with the events the indel pass scored) whose events
+/// `indel_chains` (chained by [`Reach::Position`], each with its candidate
+/// events) whose events
 /// it admits takes those as context, the nearest such chain; the other SNV
 /// columns chain among themselves. Then each column takes its nearest
 /// neighbours among the SNV columns of its chain or indel context while
@@ -251,15 +352,8 @@ pub(crate) fn cluster_candidates<'a>(
     columns: impl Iterator<Item = &'a PileupMetrics>,
     floor: CandidateFloor,
 ) -> SmallVec<Event, MAX_EVENTS> {
-    let mut alleles: SmallVec<(Pos0, &IndelAlleleCounts), 8> = columns
-        .filter_map(|column| {
-            let floor = floor.at(column.pos_metrics.depth);
-            Some((column.pos, floor, &column.indel_data.as_deref()?.counts))
-        })
-        .flat_map(|(pos, floor, counts)| {
-            counts.alleles.iter().filter(move |a| a.total >= floor).map(move |a| (pos, a))
-        })
-        .collect();
+    let mut alleles: SmallVec<(Pos0, &IndelAlleleCounts), 8> =
+        columns.flat_map(|column| admitted(column, floor).map(move |a| (column.pos, a))).collect();
     alleles.sort_by_key(|(pos, a)| (Reverse(a.total), *pos, allele_order(&a.allele)));
     let mut events: SmallVec<Event, MAX_EVENTS> = SmallVec::new();
     for (anchor, counted) in alleles {
@@ -269,6 +363,16 @@ pub(crate) fn cluster_candidates<'a>(
         }
     }
     events
+}
+
+/// The indel alleles of `column` with the reads [`CandidateFloor`] asks for.
+fn admitted(
+    column: &PileupMetrics,
+    floor: CandidateFloor,
+) -> impl Iterator<Item = &IndelAlleleCounts> {
+    let floor = floor.at(column.pos_metrics.depth);
+    let alleles = column.indel_data.as_deref().map(|data| data.counts.alleles.as_ref());
+    alleles.unwrap_or_default().iter().filter(move |a| a.total >= floor)
 }
 
 fn allele_order(allele: &IndelAllele) -> (u8, SmallVec<u8, 4>) {
