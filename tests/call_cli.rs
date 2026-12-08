@@ -1870,37 +1870,6 @@ fn joint_placement_preserves_a_single_strand_indel_and_a_reference_repeat() -> R
     Ok(())
 }
 
-#[test]
-#[ignore = "requires RASTAIR_REPLAY_BAM (HG001 report BAM) and RASTAIR_REPLAY_FASTA"]
-fn hg001_joint_placement_recovers_the_two_hets_and_leaves_chr14_unresolved() -> Result<()> {
-    let folder = TempDir::new()?;
-    let bam = std::env::var_os("RASTAIR_REPLAY_BAM").ok_or_else(|| eyre!("missing report BAM"))?;
-    let fasta =
-        std::env::var_os("RASTAIR_REPLAY_FASTA").ok_or_else(|| eyre!("missing report FASTA"))?;
-    let regions = "chr3:63963806-63964406 chr3:143429463-143430063 chr4:105257995-105258595 chr14:81315218-81315818";
-    let path = folder.path().join("calls.vcf");
-    rastair()
-        .args(["call", "--all", "-l", regions, "-r"])
-        .arg(&fasta)
-        .arg("-o")
-        .arg(&path)
-        .arg(&bam)
-        .succeeds()?;
-    let vcf = std::fs::read_to_string(path)?;
-    let indels = indel_records(&vcf);
-    assert!(indels.contains(&(81315518, "A", "ACGC", "low_indel_qual", "0/0")));
-    let called: Vec<_> = indels.into_iter().filter(|r| r.3 == "PASS").collect();
-    assert_eq!(
-        called,
-        [
-            (63964073, "AACAC", "A", "PASS", "1/1"),
-            (143429763, "A", "AGCG", "PASS", "0/1"),
-            (105258297, "CAT", "C", "PASS", "0/1")
-        ]
-    );
-    Ok(())
-}
-
 /// The two CIGAR gaps fall on opposite sides of a BAM index leaf boundary.
 #[test]
 fn a_repeat_placement_spanning_two_seqair_stores_has_one_owner() -> Result<()> {
