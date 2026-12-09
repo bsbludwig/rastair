@@ -108,6 +108,16 @@ fn one_allele_reads(
         return decided;
     }
     let columns = [(first, first_base), (next, next_base)];
+    let revised = columns.iter().any(|(col, _)| {
+        col.pos_metrics
+            .genotype
+            .as_ref()
+            .and_then(|g| g.source.likelihoods())
+            .is_some_and(|gl| gl.phase_linked)
+    });
+    if revised && let Some(together) = from_phase(first, first_base, next, next_base) {
+        return together;
+    }
     let holds = |scores: &HaplotypeScores, column: &PileupMetrics| {
         let called = column.alts.iter().filter(|alt| alt.called());
         called.into_iter().all(|alt| scores.base_event_at(column.pos, alt.base).is_some())
@@ -148,8 +158,25 @@ fn one_allele_reads(
         scores.base_events_at(pos).find(|&e| hap.carries(e)) == allele
     };
     let both = |hap: HapIdx| reads(hap, first.pos, at_first) && reads(hap, next.pos, at_next);
-    verdict
-        .has_haplotype(held, both)
+    // In a revised pair of heterozygotes, each base is present on exactly
+    // one allele. The first-pass cluster can still prefer a homozygote.
+    let together = if revised {
+        verdict
+            .compare_haplotype(
+                held,
+                |pair| {
+                    let (a, b) = pair.haplotypes();
+                    reads(a, first.pos, at_first) != reads(b, first.pos, at_first)
+                        && reads(a, next.pos, at_next) != reads(b, next.pos, at_next)
+                },
+                both,
+            )
+            .filter(|order| !order.is_eq())
+            .map(|order| order.is_gt())
+    } else {
+        verdict.has_haplotype(held, both)
+    };
+    together
         .or_else(|| from_phase(first, first_base, next, next_base))
         .unwrap_or_else(|| assumed_pairing(first, first_base, next, next_base))
 }
@@ -396,6 +423,54 @@ mod tests {
         mark_called_cpgs(None, &mut c, Some(&g));
         mark_called_cpgs(Some(&c), &mut g, None);
         assert!(c.unconfounded.contains(CpgSide::C) && g.unconfounded.contains(CpgSide::G));
+    }
+
+    /// The local reads favour C on both alleles. Once its genotype is revised,
+    /// the adjacent A/G het must put just one of its bases beside C.
+    #[test]
+    fn a_revised_het_uses_each_neighbours_allele_once() {
+        use crate::call::pair_hmm::{Cluster, GenotypeLikelihoods, ReadScores, row4};
+        use std::sync::Arc;
+        let mut c = called(1000, T, C, true, None);
+        let mut g = called(1001, A, G, false, None);
+        let events = [
+            Event { anchor: c.pos, allele: Allele::Base(C) },
+            Event { anchor: g.pos, allele: Allele::Base(G) },
+        ];
+        let cluster = Cluster::new(events.into_iter().collect()).expect("two SNVs");
+        let reads = (0..24)
+            .map(|i| {
+                let hap = if i < 2 {
+                    0
+                } else if i < 13 {
+                    1
+                } else {
+                    3
+                };
+                let mut scores = row4([-4.0; 4]);
+                *scores.get_mut(hap).expect("test haplotype") = 0.0;
+                ReadScores::new(None, seqair_types::MappingQuality::from_byte(60), scores)
+            })
+            .collect();
+        c.snv_scores =
+            Some(Arc::new(HaplotypeScores::new(cluster.clone(), reads).expect("scored reads")));
+        c.pos_metrics.genotype = c.call_engine_genotype();
+        let gt = c.pos_metrics.genotype.as_mut().expect("called C");
+        assert!(gt.revise_hom_alt(GenotypeLikelihoods::biallelic([-20.0, 0.0, -3.0])));
+        assert_ne!(one_allele_reads(&c, C, &g, G), one_allele_reads(&c, C, &g, A));
+        let mut tied = c.clone();
+        let read =
+            ReadScores::new(None, seqair_types::MappingQuality::from_byte(60), row4([0.0; 4]));
+        tied.snv_scores =
+            Some(Arc::new(HaplotypeScores::new(cluster, Box::new([read])).expect("tied pairs")));
+        assert!(one_allele_reads(&tied, C, &g, G));
+        assert!(!one_allele_reads(&tied, C, &g, A));
+        c.phase = Some(Box::new(RecordPhases { snv: Some(call(1001, 1, 30)), indel: None }));
+        for (first, expected) in [(0, false), (1, true)] {
+            g.phase =
+                Some(Box::new(RecordPhases { snv: Some(call(1001, first, 30)), indel: None }));
+            assert_eq!(one_allele_reads(&c, C, &g, G), expected);
+        }
     }
 
     #[test]

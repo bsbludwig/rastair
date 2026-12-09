@@ -6,6 +6,7 @@ This is the changelog for Rastair 2.
 
 Calling:
 
+- Read pairs linking a biallelic homozygous alternate SNP or indel to independent heterozygous markers can correct its genotype to heterozygous. The linked likelihood must favour one alternate copy by at least tenfold over both homozygotes.
 - Where two overlapping mates show different bases at a position, the base of higher quality is counted; read 1's only when the qualities are equal. Read 1's base was counted whatever its quality.
 - Pileups are read by [seqair](https://github.com/Softleif/seqair) instead of htslib.
   Along with some other changes, this should be another great performance improvement for Rastair.

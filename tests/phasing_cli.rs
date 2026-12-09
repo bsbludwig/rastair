@@ -436,3 +436,102 @@ fn phasing_accuracy_on_an_na12878_slice() -> Result<()> {
     assert!(accuracy.phased_wrongly == 0, "non-hets phased: {accuracy:?}");
     Ok(())
 }
+
+#[test]
+fn dosage_diagnostic_uses_the_other_het_and_preserves_records() -> Result<()> {
+    let dir = TempDir::new()?;
+    let scenario = two_sites_in_trans();
+    let existing = call_scenario_in(dir.path(), &scenario, &[])?;
+    let fasta = scenario.write_fasta(dir.path())?;
+    let revised = dir.path().join("diagnostic.vcf");
+    let output = rastair()
+        .env("RASTAIR_LOG", "rastair::phasing::dosage=debug")
+        .args(["call", "--fasta-file"])
+        .arg(fasta)
+        .arg(dir.path().join("reads.bam"))
+        .arg(scenario.region())
+        .arg("--vcf")
+        .arg(&revised)
+        .output()?;
+    let diagnostic = String::from_utf8(output.stderr)?;
+    ensure!(output.status.success(), "{diagnostic}");
+    let records = |text: &str| {
+        text.lines().filter(|r| !r.starts_with('#')).map(str::to_owned).collect::<Vec<_>>()
+    };
+    assert_eq!(records(&existing), records(&std::fs::read_to_string(revised)?));
+    for pos in [SITE_A, SITE_B] {
+        let line = diagnostic
+            .lines()
+            .filter_map(|line| line.split_once("dosage\t").map(|(_, r)| r))
+            .find(|r| r.split('\t').nth(1).and_then(|p| p.parse::<usize>().ok()) == Some(pos + 1))
+            .ok_or_else(|| eyre!("missing diagnostic at {pos}: {diagnostic}"))?;
+        let fields: Vec<_> = line.split('\t').collect();
+        assert!(fields.get(5).ok_or_else(|| eyre!("missing links"))?.parse::<usize>()? > 1);
+        let het = |i: usize| -> Result<f64> {
+            Ok(fields.get(i).ok_or_else(|| eyre!("missing GL"))?.parse()?)
+        };
+        assert!(het(10)? > het(7)? + 1.0, "{line}");
+    }
+    Ok(())
+}
+
+/// The same 24 alternate and four reference fragments support a homozygote
+/// until a balanced marker on the other mate identifies the reference allele.
+#[test]
+fn an_independent_marker_revises_an_imbalanced_homozygote() -> Result<()> {
+    for indel in [false, true] {
+        for linked in [false, true] {
+            let mut scenario = Scenario::new(1000).reference_at(SITE_B, b"CG");
+            scenario = if indel {
+                scenario.insertion(SITE_B, b"ACT", Hap::Two)
+            } else {
+                scenario.het(SITE_B, b'A', Hap::Two).methylated(Hap::One)
+            };
+            if linked {
+                scenario = scenario.snv(SITE_A, Hap::One);
+            }
+            for strand in [Strand::Top, Strand::Bottom] {
+                scenario = scenario
+                    .pairs_to(Hap::One, strand, LEFT, RIGHT, 2)
+                    .pairs_to(Hap::Two, strand, LEFT, RIGHT, 12)
+                    .pairs_to(Hap::One, strand, LEFT, 210, 10);
+            }
+            let text = call_scenario(&scenario, &["--vcf-format-fields=GT,GQ,PL,M5mC"])?;
+            let record = text
+                .lines()
+                .find(|line| {
+                    line.split('\t').nth(1).and_then(|pos| pos.parse::<usize>().ok())
+                        == Some(SITE_B + 1)
+                        && line.split('\t').nth(4).is_some_and(|alt| alt != ".")
+                })
+                .ok_or_else(|| eyre!("missing variant, indel={indel}, linked={linked}"))?;
+            let gt = format_field(record, "GT");
+            if linked {
+                let expected = if indel { "0/1" } else { "1|0" };
+                assert_eq!(gt, Some(expected), "{record}");
+                if !indel {
+                    assert_eq!(
+                        format_field(record, "M5mC").and_then(|v| v.parse::<f32>().ok()),
+                        Some(1.0),
+                        "{record}"
+                    );
+                }
+                let pl = format_field(record, "PL")
+                    .ok_or_else(|| eyre!("missing PL"))?
+                    .split(',')
+                    .map(str::parse::<u32>)
+                    .collect::<Result<Vec<_>, _>>()?;
+                assert!(matches!(pl.as_slice(), [r, 0, a] if *r >= 10 && *a >= 10), "{record}");
+                assert!(
+                    format_field(record, "GQ")
+                        .and_then(|v| v.parse::<u32>().ok())
+                        .is_some_and(|v| v >= 7),
+                    "{record}"
+                );
+            } else {
+                assert_eq!(gt, Some("1/1"), "{record}");
+            }
+        }
+    }
+    Ok(())
+}

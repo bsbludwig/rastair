@@ -20,6 +20,11 @@
 //! region. They cast no vote, and `call` warns once per run, since a missing
 //! qname is a whole-file property (CRAM with `RN=false`).
 //!
+//! **Dosage.** Before emitting blocks, `dosage` reviews homozygous alternate
+//! calls against the first-pass markers. Revisions cannot supply evidence for
+//! one another. The final solve can include revised SNVs that pass the marker
+//! gates. Revised indels remain unphased.
+//!
 //! **Blocks.** [`phase_segment`] runs before the overlap trim, because a site
 //! in the overlap links reads reaching into the core, and takes the segment's
 //! `is_core` predicate: each block is anchored on its first emitted site, so
@@ -65,13 +70,14 @@ use seqair_types::{MappingQuality, Pos0, Pos1};
 use std::num::NonZeroU64;
 use tracing::{debug, warn};
 
+mod dosage;
 mod problem;
 mod solver;
 
 pub use problem::DepthScale;
-use problem::{SiteAllele, build_problem};
+use problem::SiteAllele;
 use solver::DEFAULT_MIN_SWITCH_QUALITY;
-use solver::{PhasedSite, solve};
+use solver::PhasedSite;
 
 /// CLI parameters for phasing.
 #[derive(Debug, Clone, Default, clap::Args, serde::Serialize, serde::Deserialize)]
@@ -264,8 +270,7 @@ pub fn phase_segment(
     depth_scale: DepthScale,
     min_switch_quality: Cost,
 ) {
-    let problem = build_problem(pileups, depth_scale);
-    let solution = solve(&problem, min_switch_quality.into());
+    let (problem, solution) = dosage::phase(pileups, &is_core, depth_scale, min_switch_quality);
 
     let mut calls: Vec<(usize, SiteKind, PhaseCall)> = Vec::new();
     let mut taken = FxHashSet::default();

@@ -134,7 +134,6 @@ impl<T> SiteMap<T> {
         self.0.len()
     }
 
-    #[cfg(test)]
     pub(crate) fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
@@ -581,6 +580,19 @@ pub struct PhaseProblem {
 /// Collect a segment's heterozygous sites and the fragments linking them.
 #[must_use]
 pub fn build_problem(pileups: &[PileupMetrics], scale: DepthScale) -> PhaseProblem {
+    collect_problem(pileups, scale, false)
+}
+
+/// A fragment with a single trusted marker can still link it to a candidate under review.
+pub(super) fn with_singletons(pileups: &[PileupMetrics], scale: DepthScale) -> PhaseProblem {
+    collect_problem(pileups, scale, true)
+}
+
+fn collect_problem(
+    pileups: &[PileupMetrics],
+    scale: DepthScale,
+    keep_singletons: bool,
+) -> PhaseProblem {
     let mut builder = Builder::default();
 
     'columns: for (pileup_idx, pileup) in pileups.iter().enumerate() {
@@ -600,6 +612,9 @@ pub fn build_problem(pileups: &[PileupMetrics], scale: DepthScale) -> PhaseProbl
     }
 
     let mut problem = builder.finish();
+    if !keep_singletons {
+        problem.fragments.retain(|fragment| fragment.supports.len() > 1);
+    }
     let guards = guards(&problem.sites, pileups, scale);
     for index in problem.sites.indices() {
         problem.sites[index].guard = guards[index];
@@ -641,8 +656,7 @@ impl Builder {
         fragment.supports.push(AlleleSupport { site: site_index, allele, cost });
     }
 
-    fn finish(mut self) -> PhaseProblem {
-        self.fragments.retain(|fragment| fragment.supports.len() > 1);
+    fn finish(self) -> PhaseProblem {
         PhaseProblem { sites: self.sites, fragments: self.fragments }
     }
 }

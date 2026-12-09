@@ -103,7 +103,11 @@ impl PileupMetrics {
         let log10 = verdict.genotype_likelihoods(&events, |event| {
             self.alt_here(scores, called, event).is_none() && verdict.is_called(event)
         })?;
-        Some(AltLikelihoods { alts: scored.iter().map(|&(index, _)| index).collect(), log10 })
+        Some(AltLikelihoods {
+            alts: scored.iter().map(|&(index, _)| index).collect(),
+            log10,
+            phase_linked: false,
+        })
     }
 
     /// The alts marked `called`, by their 1-based index.
@@ -301,6 +305,24 @@ pub struct EstimatedGenotype {
     pub source: GenotypeSource,
 }
 
+impl EstimatedGenotype {
+    pub(crate) fn revise_hom_alt(&mut self, log10: GenotypeLikelihoods) -> bool {
+        let (GenotypeTag::HomAlt(alt), GenotypeSource::Engine(source)) =
+            (self.genotype, &mut self.source)
+        else {
+            return false;
+        };
+        if source.alts.as_ref() != [alt] {
+            return false;
+        }
+        self.genotype = GenotypeTag::RefHet(alt);
+        self.quality = log10.quality(GtAllele::Ref, GtAllele::Alt(NonZeroU8::MIN));
+        source.log10 = log10;
+        source.phase_linked = true;
+        true
+    }
+}
+
 /// What a genotype was estimated from.
 #[derive(Debug, Clone)]
 pub enum GenotypeSource {
@@ -326,6 +348,8 @@ impl GenotypeSource {
 pub struct AltLikelihoods {
     pub alts: SmallVec<NonZeroU8, 2>,
     pub log10: GenotypeLikelihoods,
+    /// Independent marker evidence revised the first-pass homozygote.
+    pub(crate) phase_linked: bool,
 }
 
 impl AltLikelihoods {

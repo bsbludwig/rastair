@@ -111,6 +111,7 @@ use crate::utils::MappingQualityExt;
 use seqair_types::{Base, MappingQuality, Phred, Pos0, SmallVec};
 use std::num::NonZeroU8;
 
+mod dosage;
 mod scoring;
 pub(crate) use scoring::{Gap, gap_open_qual};
 pub use scoring::{
@@ -1147,18 +1148,30 @@ impl Verdict {
         held: impl Fn(EventIdx) -> bool,
         is: impl Fn(HapIdx) -> bool,
     ) -> Option<bool> {
+        self.compare_haplotype(held, |_| true, is).map(|order| !order.is_lt())
+    }
+
+    /// Compare the summed likelihoods with and without the haplotype among
+    /// pairs compatible with the genotypes already called.
+    pub(crate) fn compare_haplotype(
+        &self,
+        held: impl Fn(EventIdx) -> bool,
+        allowed: impl Fn(HapPair) -> bool,
+        is: impl Fn(HapIdx) -> bool,
+    ) -> Option<std::cmp::Ordering> {
         let held: SmallVec<(EventIdx, bool), MAX_EVENTS> =
             (0..self.margins.len()).filter_map(EventIdx::new).map(|e| (e, held(e))).collect();
         let (mut with, mut without) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
         for &(pair, score) in &self.pair_scores {
-            if held.iter().any(|&(event, carried)| pair.carries(event) != carried) {
+            if !allowed(pair) || held.iter().any(|&(event, carried)| pair.carries(event) != carried)
+            {
                 continue;
             }
             let (low, high) = pair.haplotypes();
             let slot = if is(low) || is(high) { &mut with } else { &mut without };
             *slot = log10_sum(*slot, score);
         }
-        (with.is_finite() || without.is_finite()).then_some(with >= without)
+        (with.is_finite() || without.is_finite()).then(|| with.total_cmp(&without))
     }
 
     /// Whether `event` is called present: what [`Self::genotype_likelihoods`]
