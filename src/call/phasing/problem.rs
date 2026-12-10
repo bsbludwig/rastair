@@ -150,6 +150,17 @@ impl<T> SiteMap<T> {
     }
 }
 
+impl Sites {
+    /// The sites at positions `from` to `to`, both included: a binary search,
+    /// since sites are ascending by position.
+    pub(super) fn within(&self, from: u64, to: u64) -> impl Iterator<Item = SiteIndex> + '_ {
+        let start = self.0.partition_point(|site| site.pos.as_u64() < from);
+        let sites = self.0.get(start..).unwrap_or_default();
+        let end = start + sites.partition_point(|site| site.pos.as_u64() <= to);
+        (start..end).filter_map(|index| u32::try_from(index).ok().map(SiteIndex))
+    }
+}
+
 /// A problem a test assembled by hand.
 #[cfg(test)]
 impl<T> From<Vec<T>> for SiteMap<T> {

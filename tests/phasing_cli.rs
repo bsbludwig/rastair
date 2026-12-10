@@ -535,3 +535,61 @@ fn an_independent_marker_revises_an_imbalanced_homozygote() -> Result<()> {
     }
     Ok(())
 }
+
+/// A homozygous call casts no phase vote, so markers on either side of it,
+/// which no fragment joins, stay two blocks. The fragments linking it to
+/// either one alone do not favour one copy tenfold; both blocks together, each
+/// oriented on its own, do.
+#[test]
+fn markers_on_both_sides_combine_their_evidence() -> Result<()> {
+    const SITE_C: usize = 720;
+    for indel in [false, true] {
+        for (left, right) in [(true, false), (false, true), (true, true)] {
+            let mut scenario = Scenario::new(1100).reference_at(SITE_B, b"CG");
+            scenario = if indel {
+                scenario.insertion(SITE_B, b"ACT", Hap::Two)
+            } else {
+                scenario.het(SITE_B, b'A', Hap::Two).methylated(Hap::One)
+            };
+            if left {
+                scenario = scenario.snv(SITE_A, Hap::One);
+            }
+            if right {
+                scenario = scenario.snv(SITE_C, Hap::One);
+            }
+            // Six fragments link the candidate to each marker, sixteen to neither.
+            for strand in [Strand::Top, Strand::Bottom] {
+                scenario = scenario
+                    .pairs_to(Hap::One, strand, LEFT, RIGHT, 1)
+                    .pairs_to(Hap::Two, strand, LEFT, RIGHT, 2)
+                    .pairs_to(Hap::One, strand, LEFT, 210, 1)
+                    .pairs_to(Hap::One, strand, 400, 650, 1)
+                    .pairs_to(Hap::Two, strand, 400, 650, 2)
+                    .pairs_to(Hap::One, strand, 650, 900, 1)
+                    .pairs_to(Hap::Two, strand, 400, 520, 8);
+            }
+            let text = call_scenario(&scenario, &["--vcf-format-fields=GT,GQ,PL"])?;
+            let record = text
+                .lines()
+                .find(|line| {
+                    line.split('\t').nth(1).and_then(|pos| pos.parse::<usize>().ok())
+                        == Some(SITE_B + 1)
+                        && line.split('\t').nth(4).is_some_and(|alt| alt != ".")
+                })
+                .ok_or_else(|| eyre!("missing variant, indel={indel}, {left} {right}"))?;
+            let gt = format_field(record, "GT").map(|gt| gt.replace('|', "/"));
+            if left && right {
+                assert!(matches!(gt.as_deref(), Some("0/1" | "1/0")), "{record}");
+                let pl = format_field(record, "PL")
+                    .ok_or_else(|| eyre!("missing PL"))?
+                    .split(',')
+                    .map(str::parse::<u32>)
+                    .collect::<Result<Vec<_>, _>>()?;
+                assert!(matches!(pl.as_slice(), [r, 0, a] if *r >= 10 && *a >= 10), "{record}");
+            } else {
+                assert_eq!(gt.as_deref(), Some("1/1"), "{record}");
+            }
+        }
+    }
+    Ok(())
+}

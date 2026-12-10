@@ -113,6 +113,7 @@ use std::num::NonZeroU8;
 
 mod dosage;
 mod scoring;
+pub(crate) use dosage::Linkage;
 pub(crate) use scoring::{Gap, gap_open_qual};
 pub use scoring::{
     HaplotypeFragment, HaplotypeRead, HaplotypeScratch, MAX_MATES, MISSING_QUAL, MateIndels,

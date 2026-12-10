@@ -21,8 +21,9 @@
 //! qname is a whole-file property (CRAM with `RN=false`).
 //!
 //! **Dosage.** Before emitting blocks, `dosage` reviews homozygous alternate
-//! calls against the first-pass markers. Revisions cannot supply evidence for
-//! one another. The final solve can include revised SNVs that pass the marker
+//! calls against the first-pass markers, every block a candidate's fragments
+//! reach oriented on its own. Revisions cannot supply evidence for one
+//! another. The final solve can include revised SNVs that pass the marker
 //! gates. Revised indels remain unphased.
 //!
 //! **Blocks.** [`phase_segment`] runs before the overlap trim, because a site
