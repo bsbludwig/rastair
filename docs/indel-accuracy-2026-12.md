@@ -442,3 +442,35 @@ On the same 22 HG001 autosomes at 30× and 10×, the release binary made exactly
 | 10× | Indel | 55,977 → 55,632 | 27,245 → 26,920 | 13,884 → 13,520 | 4,520 → 4,534 | 0.912786 → 0.913516 |
 
 SNV rows were identical at both depths. Indel errors fell on 20 of 22 autosomes at 30× (one rose, one was unchanged) and on all 22 at 10×. Linked fragments reached 21,198 candidates at 30× and 7,178 at 10×, and 813 and 780 were revised. Of the revised records inside the confident regions, 177 became correct and 6 became wrong at 30×, against 350 and 15 at 10×; 612 and 383 revisions lay outside the regions, mostly in long tracts GIAB leaves out. None of the 45 protected loci (sections 3c and 4a and the 12 pinned windows) changed. The reach is bounded by linkage: at the chr20 example no fragment reached a marker. chr20 at 30× took 1:23 with 1.12 GB peak RSS on a node other than the baseline's, so this is not a timing comparison; the review only computes the two-allele likelihoods for homozygous indels with a sibling at their anchor. [Summary](</users/ludwig/ikb109/sharedscratch/compound-enT9rA/summary.tsv>) · [Changed calls](</users/ludwig/ikb109/sharedscratch/compound-enT9rA/changes.tsv>) · [Classification](</users/ludwig/ikb109/sharedscratch/compound-enT9rA/classify.log>)
+
+## Phase review of every indel genotype
+
+**Why phase, not a better stutter model.** After the two-length change, 5,716 homopolymer tracts of 10 or more bases were still wrong at 30× in the confident regions, and rastair already made fewer errors there than DRAGEN on the same alignments (7,096 against 7,513 in runs of 10+ at 30×; 40,598 against 43,967 at 10×). The spanning reads favoured rastair's wrong alleles at 2,432 of those tracts and were even at 692, and a genotyper counting read lengths alone did worse than rastair. In A/T runs of 13–15 bases 26 % of fragments show a wrong length, at 16–18 bases 37 %, at 19–21 bases 44 %, more often one unit short than one long. The two mates of a fragment agree on the wrong length (they disagree at 2–6 % of fragments in runs of 10 or more), so it is PCR stutter in the molecule, not sequencing error. Its rate varies between loci far beyond the binomial, and 1–3 bp of flanking sequence explains only 15–33 % of that. Duplicates are marked (5 % of reads), and the 5×–40× replicates are downsamples of one library pool, so per-locus rates could not be checked across libraries. Phase is the evidence outside the read counts: stutter falls on both chromosomes, an allele on one. [Homopolymer strata](</users/ludwig/ikb109/sharedscratch/hp-GNkbv7/strat.log>) · [Stutter by locus](</users/ludwig/ikb109/sharedscratch/hp-GNkbv7/stutter_var.log>) · [Mates](</users/ludwig/ikb109/sharedscratch/hp-GNkbv7/mates.log>)
+
+**Change.** Every indel column that is not itself a phase site and has no called SNV is reviewed: over the reference and its scored indels (one record, up to two alleles at one anchor), the linked genotype likelihoods replace the first pass's genotype with their likeliest when it leads every other tenfold and does not on the reads alone. This includes the one-way `1/1 → 0/1` rule and the two-length rule above. The reference sequence is not available to the phasing step, so the review is not limited to repeats; outside them the reads usually decide alone. `RASTAIR_LOG=rastair::phasing::indels=debug` writes each reviewed column with its unlinked and linked likelihoods.
+
+**Results** (aardvark, genotype level, against the two-length build):
+
+| Depth | Type | Truth FN | Query FP | False homozygotes | False heterozygotes | F1 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 30× | Indel | 11,101 → 10,327 | 6,801 → 6,929 | 2,223 → 2,229 | 1,404 → 1,386 | 0.981808 → 0.982478 |
+| 30× | Insertion | 7,053 → 6,675 | 3,003 → 3,077 | 1,183 → 1,186 | 855 → 841 | 0.978892 → 0.979547 |
+| 30× | Deletion | 4,048 → 3,652 | 3,798 → 3,852 | 1,040 → 1,043 | 549 → 545 | 0.984543 → 0.985228 |
+| 10× | Indel | 55,632 → 53,584 | 26,920 → 27,136 | 13,520 → 13,548 | 4,534 → 4,480 | 0.913516 → 0.915612 |
+
+SNV rows changed only by aardvark's matching (2 and 3 fewer FP). Indel errors fell on all 22 autosomes at both depths. By direction, with the error records within 5 bp before and after each change (most changes lie outside the confident regions, where nothing is counted):
+
+| Depth | Change | Records changed | Outside the regions | Errors before → after |
+| --- | --- | ---: | ---: | ---: |
+| 30× | `0/0 → 0/1` | 4,565 | 3,703 | 789 → 231 |
+| 30× | `0/1 → 0/0` | 446 | 392 | 57 → 15 |
+| 30× | `0/1 → 1/1` | 288 | 261 | 22 → 8 |
+| 30× | `0/1 → 1/2` or `0/0 → 1/2` | 361 | 296 | 69 → 41 |
+| 30× | in runs of 10+, any | 3,093 | 2,530 | 509 → 127 |
+| 10× | `0/0 → 0/1` | 4,887 | 2,634 | 2,029 → 439 |
+| 10× | `0/1 → 0/0` | 461 | 291 | 182 → 18 |
+| 10× | `0/1 → 1/1` | 316 | 222 | 87 → 54 |
+| 10× | `0/1 → 1/2` or `0/0 → 1/2` | 238 | 153 | 88 → 45 |
+| 10× | in runs of 10+, any | 4,053 | 2,264 | 1,634 → 347 |
+
+Every direction removes errors; promotions of an uncalled indel to `0/1` carry most of the gain and add most of the 128 (30×) and 216 (10×) new false calls. Three alternating chr20 runs per build on one node took 73.1–76.3 s against 73.1–76.4 s for the two-length build, peak RSS 1.13–1.15 GB for both. Methylation output beside revised indels was not evaluated. [Summary](</users/ludwig/ikb109/sharedscratch/fullreview-1E3SEW/report.log>) · [Changed calls](</users/ludwig/ikb109/sharedscratch/fullreview-1E3SEW/changes.tsv>) · [By direction](</users/ludwig/ikb109/sharedscratch/fullreview-1E3SEW/directions.tsv>) · [Timing](</users/ludwig/ikb109/sharedscratch/fullreview-1E3SEW/timing/times.tsv>)

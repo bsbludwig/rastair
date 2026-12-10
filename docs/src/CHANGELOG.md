@@ -7,7 +7,7 @@ This is the changelog for Rastair 2.
 Calling:
 
 - Read pairs linking a biallelic homozygous alternate SNP or indel to independent heterozygous markers can correct its genotype to heterozygous. The linked likelihood must favour one alternate copy by at least tenfold over both homozygotes. Markers in separate phase blocks contribute together, each block oriented on its own.
-- The same linked fragments can turn a homozygous indel into a `1/2` with a second, uncalled indel at its anchor, most often two lengths one repeat unit apart that stutter left indistinguishable read by read. The linked likelihood must favour the compound het by at least tenfold over every other genotype, which the reads alone do not. On HG001, indel F1 rises from 0.98146 to 0.98181 at 30x and from 0.91279 to 0.91352 at 10x, with SNV calls unchanged.
+- The same linked fragments can revise an unphased indel's genotype in any direction: an uncalled indel becomes `0/1`, a het becomes `0/0` or `1/1`, or two lengths at one position become one `1/2`. In long repeats PCR stutter makes read counts ambiguous, but stutter falls on both chromosomes and an allele on one. The linked likelihood must favour the new genotype by at least tenfold over every other, which the reads alone do not. On HG001, indel F1 rises from 0.98146 to 0.98248 at 30x and from 0.91279 to 0.91561 at 10x, with SNV calls unchanged.
 - Where two overlapping mates show different bases at a position, the base of higher quality is counted; read 1's only when the qualities are equal. Read 1's base was counted whatever its quality.
 - Pileups are read by [seqair](https://github.com/Softleif/seqair) instead of htslib.
   Along with some other changes, this should be another great performance improvement for Rastair.

@@ -20,11 +20,11 @@
 //! region. They cast no vote, and `call` warns once per run, since a missing
 //! qname is a whole-file property (CRAM with `RN=false`).
 //!
-//! **Dosage.** Before emitting blocks, `dosage` reviews homozygous alternate
-//! calls against the first-pass markers, every block a candidate's fragments
-//! reach oriented on its own: to one copy, or, for an indel with a second,
-//! uncalled indel at its anchor, to the compound het of the two. Revisions
-//! cannot supply evidence for one another. The final solve can include revised SNVs that pass the marker
+//! **Dosage.** Before emitting blocks, `dosage` reviews homozygous SNVs and
+//! unphased indel columns against the first-pass markers, every block a
+//! candidate's fragments reach oriented on its own: an SNV to one copy, an
+//! indel to whichever genotype of its alleles the linked fragments decide.
+//! Revisions cannot supply evidence for one another. The final solve can include revised SNVs that pass the marker
 //! gates. Revised indels remain unphased.
 //!
 //! **Blocks.** [`phase_segment`] runs before the overlap trim, because a site
