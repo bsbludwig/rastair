@@ -593,3 +593,72 @@ fn markers_on_both_sides_combine_their_evidence() -> Result<()> {
     }
     Ok(())
 }
+
+/// `+TT` and `+TTT` in a run of sixteen `T`s differ by one slip, which costs a
+/// read under the other length little, so eight fragments of one length and
+/// three of the other call the first homozygous and leave the second at a low
+/// `QUAL`. Fragments linking both to a marker SNV put each length on its own
+/// chromosome: one `1/2` record.
+#[test]
+fn a_marker_turns_a_homozygous_length_into_a_compound_het() -> Result<()> {
+    let mut tract = b"A".to_vec();
+    tract.extend([b'T'; 16]);
+    tract.push(b'G');
+    for linked in [false, true] {
+        let mut scenario = Scenario::new(1000)
+            .reference_at(SITE_B, &tract)
+            .insertion(SITE_B, b"TT", Hap::One)
+            .insertion(SITE_B, b"TTT", Hap::Two);
+        if linked {
+            scenario = scenario.snv(SITE_A, Hap::One);
+        }
+        for strand in [Strand::Top, Strand::Bottom] {
+            scenario = scenario
+                .pairs_to(Hap::One, strand, LEFT, RIGHT, 8)
+                .pairs_to(Hap::Two, strand, LEFT, RIGHT, 3)
+                .pairs_to(Hap::One, strand, LEFT, 210, 4)
+                .pairs_to(Hap::Two, strand, LEFT, 210, 4);
+        }
+        let text = call_scenario(&scenario, &["--vcf-format-fields=GT,GQ,PL"])?;
+        let records: Vec<(&str, &str, &str, Option<&str>)> = text
+            .lines()
+            .filter(|line| !line.starts_with('#'))
+            .filter_map(|line| {
+                let columns: Vec<&str> = line.split('\t').collect();
+                (columns.get(1)?.parse::<usize>().ok()? == SITE_B + 1).then_some((
+                    *columns.get(4)?,
+                    *columns.get(5)?,
+                    *columns.get(6)?,
+                    format_field(line, "GT"),
+                ))
+            })
+            .collect();
+        let [(alt, qual, filter, gt)] = records.as_slice() else {
+            panic!("one record at the run, linked={linked}:\n{text}");
+        };
+        if linked {
+            assert_eq!((*alt, *filter, *gt), ("ATT,ATTT", "PASS", Some("1/2")), "{text}");
+            let pl = records_pl(&text, SITE_B + 1)?;
+            assert!(matches!(pl.as_slice(), [_, _, _, _, 0, _]), "{pl:?}");
+            assert!(pl.iter().filter(|&&p| p != 0).all(|&p| p >= 10), "{pl:?}");
+        } else {
+            assert_eq!((*alt, *filter, *gt), ("ATT", "PASS", Some("1/1")), "{text}");
+        }
+        assert!(qual.parse::<f64>()? >= 10.0, "{text}");
+    }
+    Ok(())
+}
+
+/// The `PL` of the variant record at the 1-based `pos`.
+fn records_pl(vcf: &str, pos: usize) -> Result<Vec<u32>> {
+    let record = vcf
+        .lines()
+        .filter(|line| !line.starts_with('#'))
+        .find(|line| line.split('\t').nth(1).and_then(|p| p.parse().ok()) == Some(pos))
+        .ok_or_else(|| eyre!("no record at {pos}"))?;
+    Ok(format_field(record, "PL")
+        .ok_or_else(|| eyre!("missing PL"))?
+        .split(',')
+        .map(str::parse::<u32>)
+        .collect::<Result<_, _>>()?)
+}

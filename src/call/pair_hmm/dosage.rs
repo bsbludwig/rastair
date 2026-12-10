@@ -13,6 +13,42 @@ impl GenotypeLikelihoods {
     pub(crate) fn biallelic(scores: [f64; 3]) -> Self {
         Self(scores.into_iter().collect())
     }
+
+    /// Every genotype's `log10` in `GL` order.
+    pub(crate) fn log10(&self) -> &[f64] {
+        &self.0
+    }
+
+    /// `log10` of how much likelier the genotype `a/b` is than the likeliest
+    /// other: negative when another leads.
+    pub(crate) fn lead(&self, a: GtAllele, b: GtAllele) -> f64 {
+        let index = Self::index(a, b);
+        let own = self.0.get(index).copied().unwrap_or(f64::NEG_INFINITY);
+        let other = self
+            .0
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| i != index)
+            .map(|(_, &score)| score)
+            .fold(f64::NEG_INFINITY, f64::max);
+        own - other
+    }
+
+    /// The likeliest genotype carrying `allele` over the likeliest without
+    /// it: the record's [`Margin`] of that allele, over genotypes rather than
+    /// accounts.
+    pub(crate) fn presence(&self, allele: GtAllele) -> Margin {
+        let (mut with, mut without) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
+        for high in 0..self.alleles() {
+            for low in 0..=high {
+                let Some(&score) = self.0.get(Self::slot(low, high)) else { continue };
+                let number = usize::from(allele.number());
+                let slot = if low == number || high == number { &mut with } else { &mut without };
+                *slot = slot.max(score);
+            }
+        }
+        Margin(with - without)
+    }
 }
 
 /// Fragments tied to phase blocks: each with its block, and the chance that it
@@ -104,12 +140,28 @@ impl HaplotypeScores {
     /// `log10` likelihoods of zero, one and two copies of `event` with every
     /// other event held at its first-pass presence: without and with `linkage`.
     pub(crate) fn linked_dosage(&self, event: EventIdx, linkage: &Linkage) -> ([f64; 3], [f64; 3]) {
+        let (before, after) = self.linked_genotypes(&[event], linkage);
+        let three = |g: GenotypeLikelihoods| {
+            std::array::from_fn(|i| g.0.get(i).copied().unwrap_or(f64::NEG_INFINITY))
+        };
+        (three(before), three(after))
+    }
+
+    /// The genotype likelihoods of a record over `record`, as
+    /// [`Verdict::genotype_likelihoods`] gives them with every other event
+    /// held at its call, without and with `linkage`; `-inf` where no pair
+    /// makes a genotype.
+    pub(crate) fn linked_genotypes(
+        &self,
+        record: &[EventIdx],
+        linkage: &Linkage,
+    ) -> (GenotypeLikelihoods, GenotypeLikelihoods) {
         let cluster = self.cluster();
         let events: SmallVec<EventIdx, MAX_EVENTS> =
             (0..cluster.events().len()).filter_map(EventIdx::new).collect();
         let held: SmallVec<(EventIdx, bool), MAX_EVENTS> = events
             .iter()
-            .filter(|&&other| other != event)
+            .filter(|other| !record.contains(other))
             .map(|&other| (other, self.verdict.is_called(other)))
             .collect();
         let rows: Vec<Row<'_>> = if linkage.is_empty() {
@@ -129,14 +181,14 @@ impl HaplotypeScores {
         };
         let mut beside: Vec<[f64; 2]> = Vec::with_capacity(rows.len());
         let mut blocks: Vec<[f64; 2]> = vec![[0.0; 2]; linkage.blocks];
-        let mut baseline = [f64::NEG_INFINITY; 3];
-        let mut linked = baseline;
+        let mut baseline = GenotypeLikelihoods::impossible(record.len());
+        let mut linked = baseline.clone();
         for &(pair, score) in &self.verdict.pair_scores {
             if held.iter().any(|&(other, called)| pair.carries(other) != called) {
                 continue;
             }
-            let dosage = usize::from(pair.copies_of(event));
-            let (Some(before), Some(after)) = (baseline.get_mut(dosage), linked.get_mut(dosage))
+            let Some(slot) = GenotypeLikelihoods::slot_of(record, pair) else { continue };
+            let (Some(before), Some(after)) = (baseline.0.get_mut(slot), linked.0.get_mut(slot))
             else {
                 continue;
             };
@@ -269,6 +321,52 @@ mod tests {
         assert!(merged < left, "{merged} {left}");
     }
 
+    /// Twelve reads of one length and four of another a slip apart, each read
+    /// only `0.65` likelier under its own: alone they call the first
+    /// homozygous. Linked with each length on its own haplotype, the compound
+    /// het leads every genotype tenfold; linked with both lengths spread
+    /// over both haplotypes, as stutter is, it does not.
+    #[test]
+    fn a_second_length_on_one_haplotype_is_a_compound_het_and_stutter_is_not() {
+        const SHORT: [f32; 3] = [-9.0, -1.0, -1.65];
+        const LONG: [f32; 3] = [-9.0, -1.65, -1.0];
+        let reads = (1..=16)
+            .map(|i| {
+                let log10 = if i <= 12 { SHORT } else { LONG };
+                ReadScores::new(Some(fragment(i)), MappingQuality::from_byte(60), row(log10))
+            })
+            .collect();
+        let alleles = ["TT", "TTT"]
+            .map(|seq| IndelAllele::Insertion(seq.bytes().map(Base::from).collect()))
+            .into_iter()
+            .collect();
+        let scores = HaplotypeScores::at_column(alleles, reads).expect("scores");
+        let [short, long] = [0, 1].map(|i| EventIdx::new(i).expect("event"));
+        assert_eq!(scores.verdict().copies_of(short), 2);
+        assert!(!scores.verdict().is_called(long));
+        let compound = |linkage: &Linkage| {
+            let (before, after) = scores.linked_genotypes(&[short, long], linkage);
+            let lead = |g: &GenotypeLikelihoods| g.lead(GtAllele::Alt(ONE), GtAllele::Alt(TWO));
+            (lead(&before), lead(&after))
+        };
+        let (alone, _) = compound(&Linkage::default());
+        assert!(alone < Margin::PRESENT.log10(), "{alone}");
+        let apart =
+            Linkage::new((1..=16).map(|i| (0, fragment(i), if i <= 12 { 0.99 } else { 0.01 })));
+        let (_, linked) = compound(&apart);
+        assert!(linked >= Margin::PRESENT.log10(), "{linked}");
+        let spread =
+            Linkage::new((1..=16).map(|i| (0, fragment(i), if i % 2 == 0 { 0.99 } else { 0.01 })));
+        let (_, stutter) = compound(&spread);
+        assert!(stutter < alone, "{stutter} {alone}");
+        let presence =
+            scores.linked_genotypes(&[short, long], &apart).1.presence(GtAllele::Alt(TWO));
+        assert!(presence.is_present(), "{presence:?}");
+    }
+
+    const ONE: NonZeroU8 = NonZeroU8::MIN;
+    const TWO: NonZeroU8 = NonZeroU8::new(2).expect("nonzero");
+
     /// Whichever way each block is oriented, and whatever reads it holds,
     /// the likelihood is the same, and homozygotes are not revised.
     #[hegel::test]
@@ -310,6 +408,19 @@ mod tests {
                     "{base:?} {linked:?}"
                 );
             }
+        }
+        let record: Vec<EventIdx> = (0..alts).filter_map(EventIdx::new).collect();
+        let (base, linked) = scores.linked_genotypes(&record, &Linkage::new(links.clone()));
+        let (_, other) = scores.linked_genotypes(&record, &Linkage::new(flipped));
+        let close =
+            |a: &[f64], b: &[f64]| a.iter().zip(b).all(|(&a, &b)| a == b || (a - b).abs() < 1e-9);
+        assert!(close(linked.log10(), other.log10()), "{linked:?} {other:?}");
+        // Without links the likelihoods are the record's own.
+        let unlinked = scores.linked_genotypes(&record, &Linkage::default()).1;
+        assert!(close(base.log10(), unlinked.log10()), "{base:?} {unlinked:?}");
+        let own = scores.verdict().genotype_likelihoods(&record, |e| scores.verdict().is_called(e));
+        if let Some(own) = own {
+            assert!(close(base.log10(), own.log10()), "{base:?} {own:?}");
         }
     }
 }

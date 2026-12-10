@@ -1110,17 +1110,7 @@ impl Verdict {
         events: &[EventIdx],
         held: impl Fn(EventIdx) -> bool,
     ) -> Option<GenotypeLikelihoods> {
-        let alleles = events.len() + 1;
-        let mut log10: SmallVec<f64, 6> =
-            std::iter::repeat_n(f64::NEG_INFINITY, alleles * (alleles + 1) / 2).collect();
-        let allele = |hap: HapIdx| {
-            let mut carried = events.iter().enumerate().filter(|&(_, &event)| hap.carries(event));
-            match (carried.next(), carried.next()) {
-                (None, _) => Some(0),
-                (Some((i, _)), None) => Some(i + 1),
-                (Some(_), Some(_)) => None,
-            }
-        };
+        let mut log10 = GenotypeLikelihoods::impossible(events.len());
         let others: SmallVec<EventIdx, MAX_EVENTS> = (0..self.margins.len())
             .filter_map(EventIdx::new)
             .filter(|event| !events.contains(event))
@@ -1129,13 +1119,12 @@ impl Verdict {
             if others.iter().any(|&event| pair.carries(event) != held(event)) {
                 continue;
             }
-            let (low, high) = pair.haplotypes();
-            let (Some(a), Some(b)) = (allele(low), allele(high)) else { continue };
-            if let Some(slot) = log10.get_mut(GenotypeLikelihoods::slot(a, b)) {
+            let Some(slot) = GenotypeLikelihoods::slot_of(events, pair) else { continue };
+            if let Some(slot) = log10.0.get_mut(slot) {
                 *slot = log10_sum(*slot, score);
             }
         }
-        log10.iter().any(|score| score.is_finite()).then_some(GenotypeLikelihoods(log10))
+        log10.0.iter().any(|score| score.is_finite()).then_some(log10)
     }
 
     /// Whether a haplotype that `is` sits on one of the pair's chromosomes,
@@ -1199,6 +1188,28 @@ impl GenotypeLikelihoods {
     fn slot(a: usize, b: usize) -> usize {
         let (low, high) = (a.min(b), a.max(b));
         high * (high + 1) / 2 + low
+    }
+
+    /// Every genotype over the reference and `alts` alleles at `-inf`.
+    fn impossible(alts: usize) -> Self {
+        let alleles = alts + 1;
+        Self(std::iter::repeat_n(f64::NEG_INFINITY, alleles * (alleles + 1) / 2).collect())
+    }
+
+    /// The genotype `pair` makes of a record over `events`: a haplotype
+    /// carries the reference allele when it carries none of them, and makes
+    /// no genotype when it carries two.
+    fn slot_of(events: &[EventIdx], pair: HapPair) -> Option<usize> {
+        let allele = |hap: HapIdx| {
+            let mut carried = events.iter().enumerate().filter(|&(_, &event)| hap.carries(event));
+            match (carried.next(), carried.next()) {
+                (None, _) => Some(0),
+                (Some((i, _)), None) => Some(i + 1),
+                (Some(_), Some(_)) => None,
+            }
+        };
+        let (low, high) = pair.haplotypes();
+        Some(Self::slot(allele(low)?, allele(high)?))
     }
 
     /// `log10` of the genotype `a/b`.

@@ -16,8 +16,17 @@
 //! block a candidate reaches needs no phase, so only its votes weigh the
 //! fragment; otherwise a vote is also capped by its site's phase quality.
 //!
+//! A homozygous indel with a second, uncalled indel at its anchor may instead
+//! be a compound het. In a long tract the two lengths differ by one slip,
+//! which costs a read under the wrong length little, so the reads alone leave
+//! the second allele short of its margin. Stutter falls on both chromosomes,
+//! a second allele on one: the linked fragments make the record `1/2` when
+//! they, and not the reads alone, put it tenfold above every other genotype.
+//!
 //! `RASTAIR_LOG=rastair::phasing::dosage=debug` writes one tab-separated
-//! `dosage` row per scored event of each core column (see [`report`]).
+//! `dosage` row per scored event of each core column (see [`report`]), and
+//! `rastair::phasing::compound=debug` a `compound` row per candidate compound
+//! het that linked fragments reach (see [`report_compound`]).
 use super::{
     Cost, DepthScale, FragmentId, MIN_MAPQ, SiteKind,
     problem::{self, AlleleSupport, Fragment, PhaseProblem, SiteAllele, SiteIndex, SiteMap},
@@ -29,14 +38,17 @@ use crate::{
             Allele, Event, EventIdx, GenotypeLikelihoods, HaplotypeScores, Linkage, Margin,
         },
         pileup::indels::IndelAllele,
-        variant_calling::{GenotypeTag, indel_calling::IndelRecords},
+        variant_calling::{
+            GenotypeTag, GtAllele,
+            indel_calling::{IndelCall, IndelRecords, RecordScore},
+        },
     },
     metrics::PileupMetrics,
     utils::MappingQualityExt,
 };
 use rustc_hash::FxHashMap;
-use seqair_types::{Base, Pos0, SmallVec};
-use std::{cell::RefCell, cmp::Reverse, ops::RangeInclusive};
+use seqair_types::{Base, Phred, Pos0, SmallVec};
+use std::{cell::RefCell, cmp::Reverse, num::NonZeroU8, ops::RangeInclusive};
 
 /// The reference span the events of a cluster cover.
 fn extent(scores: &HaplotypeScores) -> Option<RangeInclusive<u64>> {
@@ -320,7 +332,9 @@ impl<'a> Markers<'a> {
         if !eligible && !diagnostic {
             return None;
         }
-        let mut proposals: SmallVec<((usize, usize), Revision), 2> = SmallVec::new();
+        // Only a lone homozygote to one copy, or to a compound het, is
+        // revised; every other change is proposed only to make the column ambiguous.
+        let mut proposals: SmallVec<Option<Revision>, 2> = SmallVec::new();
         for group in candidates(p) {
             let linkage = extent(group.scores).map_or_else(Linkage::default, |span| {
                 let fragments = group
@@ -334,33 +348,102 @@ impl<'a> Markers<'a> {
             if linkage.is_empty() && !diagnostic {
                 continue;
             }
+            // The two events of a compound het answer for each other, so
+            // neither's own dosage is a second proposal.
+            let compound = second_allele(&group).and_then(|pending| {
+                let record = pending.record;
+                let (before, after) = group.scores.linked_genotypes(&record, &linkage);
+                if tracing::enabled!(target: "rastair::phasing::compound", tracing::Level::DEBUG) {
+                    report_compound(p, group.scores, record, linkage.fragments(), &before, &after);
+                }
+                let likelihoods = gains_second_allele(&before, &after).then_some(after)?;
+                // As sure as its less certain allele, as a first-pass compound is.
+                let quality = pending.margin.min(likelihoods.presence(pending.uncalled)).qual();
+                Some(Revision {
+                    kind: group.kind,
+                    change: Change::SecondAllele { record, quality },
+                    likelihoods,
+                })
+            });
+            let compound = eligible.then_some(compound).flatten();
             for &(event, copies) in &group.events {
                 let (before, after) = group.scores.linked_dosage(event, &linkage);
                 if diagnostic {
                     report(p, group.scores, event, copies, linkage.fragments(), before, after);
                 }
-                if eligible && let Some(new) = changed_dosage(copies, before, after) {
-                    let likelihoods = GenotypeLikelihoods::biallelic(after);
-                    let revision = Revision { kind: group.kind, event, likelihoods };
-                    proposals.push(((copies, new), revision));
+                if eligible
+                    && compound.is_none()
+                    && let Some(new) = changed_dosage(copies, before, after)
+                {
+                    proposals.push(((copies, new) == (2, 1)).then(|| Revision {
+                        kind: group.kind,
+                        change: Change::OneCopy(event),
+                        likelihoods: GenotypeLikelihoods::biallelic(after),
+                    }));
                 }
+            }
+            if let Some(revision) = compound {
+                proposals.push(Some(revision));
             }
         }
         // A second proposed edit at this column makes a per-record revision ambiguous.
         let mut proposals = proposals.into_iter();
         match (proposals.next(), proposals.next()) {
-            (Some(((2, 1), revision)), None) => Some(revision),
+            (Some(revision), None) => revision,
             _ => None,
         }
     }
 }
 
-/// A homozygote's revision to one copy.
+/// A homozygote's revision.
 struct Revision {
     kind: SiteKind,
-    event: EventIdx,
+    change: Change,
+    /// The revised record's genotype likelihoods.
     likelihoods: GenotypeLikelihoods,
 }
+
+enum Change {
+    /// The homozygous event is on one chromosome, the reference on the other.
+    OneCopy(EventIdx),
+    /// The homozygous indel's record and the other at its anchor, in record
+    /// order, are one compound het.
+    SecondAllele { record: [EventIdx; 2], quality: Phred },
+}
+
+/// A homozygous indel and one uncalled indel beside it at its anchor.
+struct PendingCompound {
+    /// The two events in record order.
+    record: [EventIdx; 2],
+    /// The homozygous event's first-pass margin.
+    margin: Margin,
+    /// The uncalled event's allele in the record.
+    uncalled: GtAllele,
+}
+
+fn second_allele(group: &Candidates<'_>) -> Option<PendingCompound> {
+    if group.kind != SiteKind::Indel {
+        return None;
+    }
+    let [(first, a), (second, b)] = *group.events.as_ref() else { return None };
+    let (called, uncalled) = match (a, b) {
+        (2, 0) => (first, TWO),
+        (0, 2) => (second, ONE),
+        _ => return None,
+    };
+    let margin = group.scores.verdict().margin(called)?;
+    Some(PendingCompound { record: [first, second], margin, uncalled: GtAllele::Alt(uncalled) })
+}
+
+/// Whether the linked fragments, and not the reads alone, make the compound
+/// het tenfold likelier than every other genotype of the record.
+fn gains_second_allele(before: &GenotypeLikelihoods, after: &GenotypeLikelihoods) -> bool {
+    let compound = |g: &GenotypeLikelihoods| g.lead(GtAllele::Alt(ONE), GtAllele::Alt(TWO));
+    compound(before) < Margin::PRESENT.log10() && compound(after) >= Margin::PRESENT.log10()
+}
+
+const ONE: NonZeroU8 = NonZeroU8::MIN;
+const TWO: NonZeroU8 = NonZeroU8::new(2).expect("nonzero");
 
 /// A column's events scored together, with the copies the first pass gave each.
 struct Candidates<'a> {
@@ -430,16 +513,17 @@ pub(super) fn phase(
     let mut revised_snvs = false;
     let mut indels = Vec::new();
     for (index, p) in pileups.iter_mut().enumerate() {
-        let Some(Revision { kind, event, likelihoods }) = markers.review(p, diagnostic(p)) else {
+        let Some(Revision { kind, change, likelihoods }) = markers.review(p, diagnostic(p)) else {
             continue;
         };
-        match kind {
-            SiteKind::Snv => {
+        match (kind, change) {
+            (SiteKind::Snv, Change::OneCopy(_)) => {
                 if let Some(gt) = &mut p.pos_metrics.genotype {
                     revised_snvs |= gt.revise_hom_alt(likelihoods);
                 }
             }
-            SiteKind::Indel => indels.push((index, event, likelihoods)),
+            (SiteKind::Snv, Change::SecondAllele { .. }) => {}
+            (SiteKind::Indel, change) => indels.push((index, change, likelihoods)),
         }
     }
     // Newly heterozygous SNPs can pass the usual marker gates. A rescued indel
@@ -451,21 +535,51 @@ pub(super) fn phase(
     } else {
         (problem, solution)
     };
-    for (index, event, likelihoods) in indels {
+    for (index, change, likelihoods) in indels {
         let records = pileups
             .get_mut(index)
             .and_then(|p| p.indel_data.as_deref_mut())
             .and_then(|data| data.scored.as_mut())
             .map(|s| &mut s.records);
-        if let Some(IndelRecords::Separate(records)) = records
-            && let Some(record) = records.iter_mut().find(|r| r.call.event == event)
-            && let GenotypeTag::HomAlt(alt) = record.call.genotype
-        {
-            record.call.genotype = GenotypeTag::RefHet(alt);
-            record.score.likelihoods = likelihoods;
+        let Some(records) = records else { continue };
+        match change {
+            Change::OneCopy(event) => {
+                if let IndelRecords::Separate(records) = records
+                    && let Some(record) = records.iter_mut().find(|r| r.call.event == event)
+                    && let GenotypeTag::HomAlt(alt) = record.call.genotype
+                {
+                    record.call.genotype = GenotypeTag::RefHet(alt);
+                    record.score.likelihoods = likelihoods;
+                }
+            }
+            Change::SecondAllele { record, quality } => {
+                if let Some(compound) = compound_of(records, record, quality, likelihoods) {
+                    *records = compound;
+                }
+            }
         }
     }
     (problem, solution)
+}
+
+/// The compound het of the two separate records of `events`, in their order.
+fn compound_of(
+    records: &IndelRecords,
+    events: [EventIdx; 2],
+    quality: Phred,
+    likelihoods: GenotypeLikelihoods,
+) -> Option<IndelRecords> {
+    let IndelRecords::Separate(separate) = records else { return None };
+    let genotype = GenotypeTag::alt_het(ONE, TWO);
+    let call = |event: EventIdx| {
+        let record = separate.iter().find(|r| r.call.event == event)?;
+        Some(IndelCall { genotype, ..record.call.clone() })
+    };
+    let [first, second] = events;
+    Some(IndelRecords::Compound {
+        calls: [call(first)?, call(second)?],
+        score: RecordScore { quality, likelihoods },
+    })
 }
 
 fn single_hom_alt(p: &PileupMetrics) -> bool {
@@ -526,6 +640,32 @@ fn report(
     tracing::debug!(
         target: "rastair::phasing::dosage",
         "dosage\t{contig}\t{pos}\t{reference}\t{alt}\t{copies}\t{links}\t{b0:.5}\t{b1:.5}\t{b2:.5}\t{a0:.5}\t{a1:.5}\t{a2:.5}"
+    );
+}
+
+/// The `compound` debug row of a homozygous indel and the uncalled indel at
+/// its anchor: contig, 1-based position, the two events as the verdict log
+/// spells them, linked fragments, then the unlinked and the linked `log10`
+/// likelihoods of the record's six genotypes in `GL` order.
+fn report_compound(
+    p: &PileupMetrics,
+    scores: &HaplotypeScores,
+    record: [EventIdx; 2],
+    links: usize,
+    before: &GenotypeLikelihoods,
+    after: &GenotypeLikelihoods,
+) {
+    let [first, second] = record
+        .map(|event| scores.event(event).map_or_else(String::new, |e| format!("{:?}", e.allele)));
+    let contig = p.contig_name();
+    let pos = p.pos.as_u64() + 1;
+    let row = |g: &GenotypeLikelihoods| {
+        g.log10().iter().map(|l| format!("{l:.5}")).collect::<Vec<_>>().join("\t")
+    };
+    let (before, after) = (row(before), row(after));
+    tracing::debug!(
+        target: "rastair::phasing::compound",
+        "compound\t{contig}\t{pos}\t{first}\t{second}\t{links}\t{before}\t{after}"
     );
 }
 
