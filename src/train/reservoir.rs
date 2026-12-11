@@ -1,9 +1,18 @@
 //! Bounded collection of labelled candidates, and the train/holdout draw.
 //!
 //! A genome offers far more candidates than training uses, so each model keeps
-//! a uniform sample per class, sized to what the draw will ask for plus a full
-//! holdout. Which candidates survive is decided by a seeded random key, so the
-//! sample depends on `--seed` alone and not on how segments were scheduled.
+//! a uniform sample per [`Cell`] (class and [`Stratum`]), sized to what the
+//! draw will ask for plus a full holdout. Which candidates survive is decided
+//! by a seeded random key, so the sample depends on `--seed` alone and not on
+//! how segments were scheduled.
+//!
+//! Low-mappability columns are under 3% of the true SNVs a library offers, so
+//! a uniform draw gave the forests a few hundred of them, and they rejected
+//! most true SNVs in segmental duplications, where paralogous reads lower an
+//! alt's MAPQ and allele fraction. The draw adds
+//! [`LOW_MAPPABILITY_SHARE`] of each class from those columns on top of the
+//! uniquely mapped ones the request asks for; the holdout keeps every cell's
+//! share of the population, so an ML threshold means what it did.
 
 use crate::metrics::ml::types::MlModel;
 use color_eyre::eyre::{Context as _, ContextCompat as _, Result, ensure};
@@ -42,6 +51,48 @@ impl Label {
     }
 }
 
+/// How well the aligner placed a candidate column's reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Stratum {
+    Unique,
+    LowMappability,
+}
+
+/// A class and stratum: the unit a stratified reservoir keeps and draws.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Cell {
+    label: Label,
+    stratum: Stratum,
+}
+
+impl Cell {
+    #[cfg(test)]
+    const ALL: [Self; 4] = [
+        Self { label: Label::Positive, stratum: Stratum::Unique },
+        Self { label: Label::Positive, stratum: Stratum::LowMappability },
+        Self { label: Label::Negative, stratum: Stratum::Unique },
+        Self { label: Label::Negative, stratum: Stratum::LowMappability },
+    ];
+
+    const fn index(self) -> usize {
+        match (self.label, self.stratum) {
+            (Label::Positive, Stratum::Unique) => 0,
+            (Label::Positive, Stratum::LowMappability) => 1,
+            (Label::Negative, Stratum::Unique) => 2,
+            (Label::Negative, Stratum::LowMappability) => 3,
+        }
+    }
+}
+
+/// The share of each class's training draw taken from
+/// [`Stratum::LowMappability`], added to the request's uniquely mapped
+/// examples: about twice the natural share of true SNVs (2.9%) and three times
+/// that of artefacts (1.7%). Trained at 26x and scored on HG001 at 30x and
+/// 10x, 0.05 cut 30x SNV errors by 5% and left 10x unchanged; 0.10 and 0.15
+/// cut 30x errors by 7% but raised 10x errors by 2% and 5%, as the forests
+/// then call fewer SNVs in uniquely mapped columns.
+pub(super) const LOW_MAPPABILITY_SHARE: f64 = 0.05;
+
 /// One value per [`Label`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct ByLabel<T> {
@@ -49,30 +100,43 @@ pub(super) struct ByLabel<T> {
     pub(super) negative: T,
 }
 
-impl<T> ByLabel<T> {
-    fn get_mut(&mut self, label: Label) -> &mut T {
-        match label {
-            Label::Positive => &mut self.positive,
-            Label::Negative => &mut self.negative,
-        }
-    }
-
-    fn map<U>(self, mut f: impl FnMut(T) -> U) -> ByLabel<U> {
-        ByLabel { positive: f(self.positive), negative: f(self.negative) }
-    }
-}
-
-/// How many examples of each class a training draw asks for.
+/// How many uniquely mapped examples of each class a training draw asks for.
 pub(super) type SamplingRequest = ByLabel<usize>;
 
 impl SamplingRequest {
-    /// What the draw takes from `available` examples: the request, but never
-    /// more than [`training_share`] of a class, so a holdout always remains.
-    pub(super) fn draw_from(self, available: ByLabel<usize>) -> Self {
-        ByLabel {
-            positive: self.positive.min(training_share(available.positive)),
-            negative: self.negative.min(training_share(available.negative)),
+    /// The request per [`Cell`]: the class's request from its unique cell, and
+    /// enough from its low-mappability cell to make [`LOW_MAPPABILITY_SHARE`]
+    /// of the two.
+    fn by_cell(self) -> [usize; 4] {
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "a share below one of a count, rounded, fits a usize"
+        )]
+        let low = |n: usize| {
+            (n as f64 * LOW_MAPPABILITY_SHARE / (1.0 - LOW_MAPPABILITY_SHARE)).round() as usize
+        };
+        [self.positive, low(self.positive), self.negative, low(self.negative)]
+    }
+
+    /// What the draw takes from each [`Cell`] of `available` examples: its
+    /// request, but never more than [`training_share`] of it, so a holdout
+    /// always remains.
+    pub(super) fn draw_from(self, available: [usize; 4]) -> [usize; 4] {
+        let mut draw = self.by_cell();
+        for (n, available) in draw.iter_mut().zip(available) {
+            *n = (*n).min(training_share(available));
         }
+        draw
+    }
+}
+
+/// The per-[`Cell`] counts of one class.
+pub(super) fn class_total(cells: [usize; 4], label: Label) -> usize {
+    let [unique_pos, low_pos, unique_neg, low_neg] = cells;
+    match label {
+        Label::Positive => unique_pos + low_pos,
+        Label::Negative => unique_neg + low_neg,
     }
 }
 
@@ -108,6 +172,7 @@ impl KeySource {
 #[derive(Debug, Clone)]
 pub(super) struct Example {
     pub(super) label: Label,
+    stratum: Stratum,
     pub(super) chrom: SmolStr,
     pub(super) pos: u64,
     /// Decides which examples a trimmed reservoir keeps: the smallest.
@@ -117,6 +182,10 @@ pub(super) struct Example {
 
 impl Example {
     /// The order a reservoir keeps the smallest of, and leaves its survivors in.
+    const fn cell(&self) -> Cell {
+        Cell { label: self.label, stratum: self.stratum }
+    }
+
     /// Position breaks key ties so the order is total.
     fn by_key(&self, other: &Self) -> Ordering {
         self.key
@@ -126,43 +195,38 @@ impl Example {
     }
 }
 
-/// One model's candidates: a uniform sample per class of everything offered,
-/// with their feature rows in one flat buffer.
+/// One model's candidates: a uniform sample per [`Cell`] of everything
+/// offered, with their feature rows in one flat buffer.
 pub(super) struct TrainingData {
     /// Row-major, `stride` values per example.
     features: Vec<f32>,
     stride: usize,
     examples: Vec<Example>,
-    caps: ByLabel<usize>,
-    /// Everything ever offered, including what trimming discarded; the holdout
-    /// keeps this ratio rather than the reservoir's.
-    seen: ByLabel<u64>,
+    /// Per [`Cell`].
+    caps: [usize; 4],
+    /// Everything ever offered per [`Cell`], including what trimming
+    /// discarded; the holdout keeps these ratios rather than the reservoir's.
+    seen: [u64; 4],
     /// Candidates offered without a usable feature row.
     rejected: u64,
 }
 
 impl TrainingData {
     /// A reservoir for rows of `stride` features, with room for `request`
-    /// plus a full holdout of each class.
+    /// plus a full holdout in each [`Cell`].
     pub(super) fn for_request(stride: usize, request: SamplingRequest) -> Self {
-        Self::bounded(stride, request.map(|n| n.saturating_add(MAX_HOLDOUT)))
+        Self::bounded(stride, request.by_cell().map(|n| n.saturating_add(MAX_HOLDOUT)))
     }
 
-    fn bounded(stride: usize, caps: ByLabel<usize>) -> Self {
-        Self {
-            features: Vec::new(),
-            stride,
-            examples: Vec::new(),
-            caps,
-            seen: ByLabel::default(),
-            rejected: 0,
-        }
+    fn bounded(stride: usize, caps: [usize; 4]) -> Self {
+        Self { features: Vec::new(), stride, examples: Vec::new(), caps, seen: [0; 4], rejected: 0 }
     }
 
     pub(super) fn add_example(
         &mut self,
         row: &[f32],
         label: Label,
+        stratum: Stratum,
         chrom: SmolStr,
         pos: u64,
         keys: &mut KeySource,
@@ -175,8 +239,11 @@ impl TrainingData {
         );
         let offset = self.features.len();
         self.features.extend_from_slice(row);
-        self.examples.push(Example { label, chrom, pos, key: keys.next_key(), offset });
-        *self.seen.get_mut(label) += 1;
+        let example = Example { label, stratum, chrom, pos, key: keys.next_key(), offset };
+        if let Some(seen) = self.seen.get_mut(example.cell().index()) {
+            *seen += 1;
+        }
+        self.examples.push(example);
         self.trim_if_oversized();
         Ok(())
     }
@@ -194,8 +261,9 @@ impl TrainingData {
             example.offset = example.offset.saturating_add(base);
             example
         }));
-        self.seen.positive += other.seen.positive;
-        self.seen.negative += other.seen.negative;
+        for (seen, other) in self.seen.iter_mut().zip(other.seen) {
+            *seen += other;
+        }
         self.rejected += other.rejected;
         self.trim_if_oversized();
         Ok(())
@@ -204,40 +272,36 @@ impl TrainingData {
     /// Trim only once the reservoir holds twice its caps, so trimming costs
     /// amortised O(1) per example.
     fn trim_if_oversized(&mut self) {
-        let total = self.caps.positive.saturating_add(self.caps.negative);
+        let total = self.caps.iter().fold(0usize, |sum, &cap| sum.saturating_add(cap));
         if self.examples.len() >= total.saturating_mul(2) {
             self.trim();
         }
     }
 
-    /// Keep, per class, the examples with the smallest keys.
+    /// Keep, per [`Cell`], the examples with the smallest keys.
     ///
-    /// The keys are uniform, so the kept set is a uniform sample of the class
+    /// The keys are uniform, so the kept set is a uniform sample of the cell
     /// whatever order the examples arrived in, which is what lets segments be
     /// trimmed separately and merged.
     fn trim(&mut self) {
-        let positives = self.positives();
-        if positives <= self.caps.positive
-            && self.examples.len().saturating_sub(positives) <= self.caps.negative
-        {
+        if self.kept_by_cell().iter().zip(self.caps).all(|(&kept, cap)| kept <= cap) {
             return;
         }
-
-        let (mut positive, mut negative): (Vec<Example>, Vec<Example>) =
-            std::mem::take(&mut self.examples).into_iter().partition(|e| e.label.is_positive());
-        let mut keep = Vec::with_capacity(
-            self.caps.positive.min(positive.len()) + self.caps.negative.min(negative.len()),
-        );
-        for (class, cap) in
-            [(&mut positive, self.caps.positive), (&mut negative, self.caps.negative)]
-        {
-            if let Some(last) = cap.checked_sub(1)
-                && class.len() > cap
-            {
-                class.select_nth_unstable_by(last, Example::by_key);
+        let mut cells: [Vec<Example>; 4] = Default::default();
+        for example in std::mem::take(&mut self.examples) {
+            if let Some(cell) = cells.get_mut(example.cell().index()) {
+                cell.push(example);
             }
-            class.truncate(cap);
-            keep.append(class);
+        }
+        let mut keep = Vec::new();
+        for (mut examples, cap) in cells.into_iter().zip(self.caps) {
+            if let Some(last) = cap.checked_sub(1)
+                && examples.len() > cap
+            {
+                examples.select_nth_unstable_by(last, Example::by_key);
+            }
+            examples.truncate(cap);
+            keep.append(&mut examples);
         }
         self.rebuild(keep);
     }
@@ -284,7 +348,28 @@ impl TrainingData {
     }
 
     pub(super) fn seen(&self) -> ByLabel<u64> {
-        self.seen
+        let [unique_positive, low_positive, unique_negative, low_negative] = self.seen;
+        ByLabel {
+            positive: unique_positive + low_positive,
+            negative: unique_negative + low_negative,
+        }
+    }
+
+    /// What collection saw of [`Stratum::LowMappability`], per class.
+    pub(super) fn seen_low_mappability(&self) -> ByLabel<u64> {
+        let [_, positive, _, negative] = self.seen;
+        ByLabel { positive, negative }
+    }
+
+    /// Retained examples per [`Cell`], in [`Cell::index`] order.
+    pub(super) fn kept_by_cell(&self) -> [usize; 4] {
+        let mut kept = [0; 4];
+        for example in &self.examples {
+            if let Some(n) = kept.get_mut(example.cell().index()) {
+                *n += 1;
+            }
+        }
+        kept
     }
 
     pub(super) fn reject(&mut self) {
@@ -326,73 +411,84 @@ pub(super) struct Split {
     pub(super) holdout: Matrix,
 }
 
-/// Draw `request` examples for training and a holdout from what is left.
+/// Draw `request` examples for training, with low-mappability ones on top
+/// (see [`SamplingRequest::by_cell`]), and a holdout from what is left.
 ///
-/// The holdout keeps the class ratio of everything collection saw: the
+/// The holdout keeps the proportion collection saw of every [`Cell`]: the
 /// reservoir is far more balanced than the population, and calibrating on it
 /// would shift what an ML threshold means.
 pub(super) fn split(data: &TrainingData, request: SamplingRequest, seed: u64) -> Result<Split> {
     let mut rng = StdRng::seed_from_u64(seed);
+    let mut cells: [Vec<usize>; 4] = Default::default();
+    for (index, example) in data.examples.iter().enumerate() {
+        if let Some(cell) = cells.get_mut(example.cell().index()) {
+            cell.push(index);
+        }
+    }
+    for cell in &mut cells {
+        cell.shuffle(&mut rng);
+    }
+    let drawn = request.draw_from(cells.each_ref().map(Vec::len));
+    ensure!(class_total(drawn, Label::Positive) > 0, "No positive examples available for training");
+    ensure!(class_total(drawn, Label::Negative) > 0, "No negative examples available for training");
 
-    let (mut positives, mut negatives): (Vec<usize>, Vec<usize>) =
-        (0..data.len()).partition(|&i| data.examples.get(i).is_some_and(|e| e.label.is_positive()));
-
-    let draw = request.draw_from(ByLabel { positive: positives.len(), negative: negatives.len() });
-    ensure!(draw.positive > 0, "No positive examples available for training");
-    ensure!(draw.negative > 0, "No negative examples available for training");
-
-    positives.shuffle(&mut rng);
-    negatives.shuffle(&mut rng);
-    let (train_pos, left_pos) = positives.split_at(draw.positive);
-    let (train_neg, left_neg) = negatives.split_at(draw.negative);
-
-    let holdout = holdout_shape(data.seen, left_pos.len(), left_neg.len());
-    let holdout_indices =
-        left_pos.iter().take(holdout.positive).chain(left_neg.iter().take(holdout.negative));
-
-    Ok(Split {
-        train: build_matrix(data, train_pos.iter().chain(train_neg).copied().collect())?,
-        holdout: build_matrix(data, holdout_indices.copied().collect())?,
-    })
+    let mut train = Vec::new();
+    let mut leftover: [&[usize]; 4] = [&[]; 4];
+    for ((cell, &n), left) in cells.iter().zip(&drawn).zip(&mut leftover) {
+        let (taken, rest) = cell.split_at(n.min(cell.len()));
+        train.extend_from_slice(taken);
+        *left = rest;
+    }
+    let holdout = holdout_shape(data.seen, leftover.map(<[usize]>::len));
+    let holdout_indices: Vec<usize> =
+        leftover.iter().zip(holdout).flat_map(|(left, n)| left.iter().take(n).copied()).collect();
+    Ok(Split { train: build_matrix(data, train)?, holdout: build_matrix(data, holdout_indices)? })
 }
 
-/// Split a holdout of at most [`MAX_HOLDOUT`] examples between the classes in
-/// the proportion collection observed, without exceeding either leftover.
-/// A class with leftovers always gets at least one slot: Platt calibration
-/// cannot be fit without both.
+/// The largest holdout, at most [`MAX_HOLDOUT`], whose [`Cell`]s keep the
+/// population's shares and fit their leftovers. A class with leftovers keeps
+/// at least one example: Platt calibration cannot be fit without both.
 ///
-/// Falls back to [`capped_leftovers`] when there is no population to follow or
-/// the proportional split rounds to nothing: an empty holdout aborts training.
+/// Falls back to [`capped_leftovers`] when there is no population to follow.
 #[expect(
     clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
     reason = "the f64 to usize casts saturate, and each is clamped by a `min` against a count"
 )]
-fn holdout_shape(seen: ByLabel<u64>, leftover_pos: usize, leftover_neg: usize) -> ByLabel<usize> {
-    let total_seen = seen.positive.saturating_add(seen.negative);
-    if total_seen == 0 {
-        return capped_leftovers(leftover_pos, leftover_neg);
+fn holdout_shape(seen: [u64; 4], leftover: [usize; 4]) -> [usize; 4] {
+    let total: u64 = seen.iter().sum();
+    if total == 0 {
+        let [unique_pos, low_pos, unique_neg, low_neg] = leftover;
+        let all = capped_leftovers(unique_pos + low_pos, unique_neg + low_neg);
+        let split = |n: usize, unique: usize, low: usize| {
+            [n.min(unique), n.saturating_sub(unique).min(low)]
+        };
+        let [a, b] = split(all.positive, unique_pos, low_pos);
+        let [c, d] = split(all.negative, unique_neg, low_neg);
+        return [a, b, c, d];
     }
-    let positive_share = seen.positive as f64 / total_seen as f64;
-    let negative_share = 1.0 - positive_share;
-
-    // Largest holdout whose class split fits inside both leftovers.
-    let mut size = MAX_HOLDOUT.min(leftover_pos.saturating_add(leftover_neg));
-    if positive_share > 0.0 {
-        size = size.min((leftover_pos as f64 / positive_share).floor() as usize);
+    let shares = seen.map(|n| n as f64 / total as f64);
+    let mut size = MAX_HOLDOUT.min(leftover.iter().sum());
+    for (share, left) in shares.iter().zip(leftover) {
+        if *share > 0.0 {
+            size = size.min((left as f64 / share).floor() as usize);
+        }
     }
-    if negative_share > 0.0 {
-        size = size.min((leftover_neg as f64 / negative_share).floor() as usize);
+    let mut holdout = shares.map(|share| ((size as f64) * share).round() as usize);
+    for (n, left) in holdout.iter_mut().zip(leftover) {
+        *n = (*n).min(left);
     }
-
-    let want_pos = ((size as f64) * positive_share).round() as usize;
-    let want_neg = size.saturating_sub(want_pos);
-    if want_pos.saturating_add(want_neg) == 0 {
-        return capped_leftovers(leftover_pos, leftover_neg);
+    // A class whose share rounded to nothing still needs one example, or
+    // Platt is fit on one class.
+    for class in [[0, 1], [2, 3]] {
+        if class.iter().all(|&i| holdout.get(i) == Some(&0))
+            && let Some(&i) = class.iter().find(|&&i| leftover.get(i).is_some_and(|&l| l > 0))
+            && let Some(n) = holdout.get_mut(i)
+        {
+            *n = 1;
+        }
     }
-    ByLabel {
-        positive: want_pos.max(1).min(leftover_pos),
-        negative: want_neg.max(1).min(leftover_neg),
-    }
+    holdout
 }
 
 /// Every leftover, together bounded by [`MAX_HOLDOUT`] and split in the
@@ -445,21 +541,33 @@ mod tests {
 
     const POS: Label = Label::Positive;
     const NEG: Label = Label::Negative;
-    const UNBOUNDED: ByLabel<usize> = ByLabel { positive: usize::MAX, negative: usize::MAX };
+    const UNBOUNDED: [usize; 4] = [usize::MAX; 4];
 
-    fn caps(positive: usize, negative: usize) -> ByLabel<usize> {
+    fn classes(positive: usize, negative: usize) -> ByLabel<usize> {
         ByLabel { positive, negative }
+    }
+
+    /// The same cap for both strata of a class.
+    fn caps(positive: usize, negative: usize) -> [usize; 4] {
+        [positive, positive, negative, negative]
     }
 
     /// Row `i` is `[i, i + 0.5, i + 0.25]`, at position `i`.
     fn data_of(labels: &[Label]) -> TrainingData {
+        data_with(labels.iter().map(|&label| (label, Stratum::Unique)))
+    }
+
+    /// [`data_of`] with each example's stratum.
+    fn data_with(examples: impl IntoIterator<Item = (Label, Stratum)>) -> TrainingData {
         let mut keys = KeySource::for_segment(0, 0, MlModel::Cpg);
         let mut data = TrainingData::bounded(3, UNBOUNDED);
-        for (i, &label) in (0_u16..).zip(labels) {
-            let base = f32::from(i);
+        for (i, (label, stratum)) in (0_u32..).zip(examples) {
+            #[expect(clippy::cast_precision_loss, reason = "test positions are small")]
+            let base = i as f32;
             data.add_example(
                 &[base, base + 0.5, base + 0.25],
                 label,
+                stratum,
                 "chr1".into(),
                 i.into(),
                 &mut keys,
@@ -476,7 +584,7 @@ mod tests {
     #[test]
     fn rows_keep_their_boundaries() {
         let data = data_of(&[POS, NEG, NEG]);
-        assert_eq!(data.kept(), caps(1, 2));
+        assert_eq!(data.kept(), classes(1, 2));
         assert_eq!(row(&data, 0), Some(&[0.0, 0.5, 0.25][..]));
         assert_eq!(row(&data, 2), Some(&[2.0, 2.5, 2.25][..]));
         assert_eq!(row(&data, 3), None);
@@ -486,15 +594,24 @@ mod tests {
     /// draw asks for, and one without holdout headroom would starve Platt.
     #[test]
     fn a_reservoir_has_room_for_its_draw_and_a_full_holdout() {
-        let data = TrainingData::for_request(3, caps(8_000, 20_000));
-        assert_eq!(data.caps, caps(8_000 + MAX_HOLDOUT, 20_000 + MAX_HOLDOUT));
+        let data = TrainingData::for_request(3, classes(9_000, 18_000));
+        let low = |n: f64| (n * LOW_MAPPABILITY_SHARE / (1.0 - LOW_MAPPABILITY_SHARE)).round();
+        #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "small counts")]
+        let low = |n: f64| low(n) as usize + MAX_HOLDOUT;
+        assert_eq!(
+            data.caps,
+            [9_000 + MAX_HOLDOUT, low(9_000.0), 18_000 + MAX_HOLDOUT, low(18_000.0)]
+        );
     }
 
     #[test]
     fn a_row_of_the_wrong_width_is_rejected() {
         let mut data = TrainingData::bounded(3, UNBOUNDED);
         let mut keys = KeySource::for_segment(0, 0, MlModel::Cpg);
-        assert!(data.add_example(&[1.0, 2.0], POS, "chr1".into(), 0, &mut keys).is_err());
+        assert!(
+            data.add_example(&[1.0, 2.0], POS, Stratum::Unique, "chr1".into(), 0, &mut keys)
+                .is_err()
+        );
         assert!(data.is_empty());
     }
 
@@ -530,9 +647,12 @@ mod tests {
 
     #[test]
     fn a_draw_is_capped_by_both_the_request_and_the_pool() {
-        let request = SamplingRequest { positive: 8_000, negative: 20_000 };
-        assert_eq!(request.draw_from(caps(100_000, 100_000)), request);
-        assert_eq!(request.draw_from(caps(10, 5_000)), caps(8, 4_000));
+        let request = SamplingRequest { positive: 9_000, negative: 18_000 };
+        let wanted = request.by_cell();
+        assert_eq!(request.draw_from([100_000; 4]), wanted);
+        let [_, low_pos, _, _] = wanted;
+        assert!(low_pos > 0 && low_pos < 9_000, "the low-mappability draw is on top: {wanted:?}");
+        assert_eq!(request.draw_from([10, 10, 5_000, 0]), [8, 8, 4_000, 0]);
     }
 
     #[test]
@@ -549,8 +669,15 @@ mod tests {
         let mut data = TrainingData::bounded(3, caps(3, 4));
         for i in 0..200_u16 {
             let row = [f32::from(i), 0.0, 0.0];
-            data.add_example(&row, Label::of(i % 2 == 0), "chr1".into(), i.into(), &mut keys)
-                .unwrap();
+            data.add_example(
+                &row,
+                Label::of(i % 2 == 0),
+                Stratum::Unique,
+                "chr1".into(),
+                i.into(),
+                &mut keys,
+            )
+            .unwrap();
         }
         data.trim();
         assert!(data.kept().positive <= 3 && data.kept().negative <= 4);
@@ -571,7 +698,8 @@ mod tests {
         for pos in 0..500_u16 {
             let label = Label::of(pos % 3 == 0);
             let row = [f32::from(pos), marker(label), 0.0];
-            data.add_example(&row, label, "chr1".into(), pos.into(), &mut keys).unwrap();
+            data.add_example(&row, label, Stratum::Unique, "chr1".into(), pos.into(), &mut keys)
+                .unwrap();
         }
         data.trim();
 
@@ -592,7 +720,14 @@ mod tests {
             for i in 0..50_u16 {
                 let row = [f32::from(i), 1.0, 2.0];
                 target
-                    .add_example(&row, Label::of(i % 2 == 0), "chr1".into(), i.into(), &mut keys)
+                    .add_example(
+                        &row,
+                        Label::of(i % 2 == 0),
+                        Stratum::Unique,
+                        "chr1".into(),
+                        i.into(),
+                        &mut keys,
+                    )
                     .unwrap();
             }
         }
@@ -606,19 +741,26 @@ mod tests {
     /// order does not depend on which segment finished first.
     #[test]
     fn the_same_seed_collects_the_same_examples_in_the_same_order() {
-        fn segment_of(seed: u64, segment: u16, caps: ByLabel<usize>) -> TrainingData {
+        fn segment_of(seed: u64, segment: u16, caps: [usize; 4]) -> TrainingData {
             let mut keys = KeySource::for_segment(seed, segment.into(), MlModel::Cpg);
             let mut data = TrainingData::bounded(3, caps);
             for i in 0..40_u16 {
                 let pos = segment * 100 + i;
                 let row = [f32::from(pos), 0.0, 0.0];
-                data.add_example(&row, Label::of(i % 2 == 0), "chr1".into(), pos.into(), &mut keys)
-                    .unwrap();
+                data.add_example(
+                    &row,
+                    Label::of(i % 2 == 0),
+                    Stratum::Unique,
+                    "chr1".into(),
+                    pos.into(),
+                    &mut keys,
+                )
+                .unwrap();
             }
             data
         }
 
-        fn collect(seed: u64, merge_order: [u16; 4], caps: ByLabel<usize>) -> Vec<(u64, u64)> {
+        fn collect(seed: u64, merge_order: [u16; 4], caps: [usize; 4]) -> Vec<(u64, u64)> {
             let mut merged = TrainingData::bounded(3, caps);
             for segment in merge_order {
                 merged.merge(segment_of(seed, segment, caps)).unwrap();
@@ -650,11 +792,20 @@ mod tests {
         assert_ne!(first, keys(0, MlModel::Others));
     }
 
+    /// Population counts per cell with no low-mappability examples.
+    fn unique_only(positive: u64, negative: u64) -> [u64; 4] {
+        [positive, 0, negative, 0]
+    }
+
+    fn class_of(holdout: [usize; 4]) -> ByLabel<usize> {
+        classes(class_total(holdout, POS), class_total(holdout, NEG))
+    }
+
     #[test]
     fn the_holdout_follows_the_population_ratio_not_the_kept_one() {
-        let seen = ByLabel { positive: 1_000, negative: 99_000 };
-        let holdout = holdout_shape(seen, 100_000, 100_000);
+        let holdout = class_of(holdout_shape([1_000, 0, 99_000, 0], [100_000; 4]));
         let total = holdout.positive + holdout.negative;
+        #[expect(clippy::cast_precision_loss, reason = "small counts")]
         let ratio = holdout.positive as f64 / total as f64;
         assert!((ratio - 0.01).abs() < 0.005, "holdout ratio was {ratio}");
         assert!(total <= MAX_HOLDOUT);
@@ -662,29 +813,108 @@ mod tests {
 
     #[test]
     fn the_holdout_never_asks_for_more_than_a_class_has_left() {
-        let holdout = holdout_shape(ByLabel { positive: 500, negative: 500 }, 4, 900);
+        let holdout = class_of(holdout_shape(unique_only(500, 500), [4, 0, 900, 0]));
         assert!(holdout.positive <= 4 && holdout.negative <= 900);
         assert!(holdout.positive + holdout.negative > 0);
     }
 
     #[test]
     fn even_the_holdout_fallback_stays_within_the_bound() {
-        let holdout = holdout_shape(ByLabel { positive: 500, negative: 500 }, 0, MAX_HOLDOUT * 5);
-        assert_eq!(holdout, caps(0, MAX_HOLDOUT));
+        let holdout = holdout_shape([0; 4], [0, 0, MAX_HOLDOUT * 5, 0]);
+        assert_eq!(holdout, [0, 0, MAX_HOLDOUT, 0]);
     }
 
     /// A class rarer than one in twice the holdout size would round to no
     /// slot at all, and the calibration would then be fit on one class.
     #[test]
     fn a_rare_class_keeps_a_holdout_slot() {
-        let holdout = holdout_shape(ByLabel { positive: 3, negative: 10_000_000 }, 1, 500_000);
+        let holdout = class_of(holdout_shape(unique_only(3, 10_000_000), [1, 0, 500_000, 0]));
         assert_eq!(holdout.positive, 1);
         assert!(holdout.negative > 0);
     }
 
     #[test]
     fn a_holdout_with_no_population_counts_takes_what_is_there() {
-        assert_eq!(holdout_shape(ByLabel::default(), 3, 7), caps(3, 7));
+        assert_eq!(holdout_shape([0; 4], [3, 0, 7, 0]), [3, 0, 7, 0]);
+    }
+
+    /// The draw takes each class's request from its unique cell and the
+    /// low-mappability share on top, never all of a cell, and holds out the
+    /// population's mix of all four.
+    #[hegel::test]
+    fn a_draw_takes_the_low_mappability_share_on_top_and_holds_out_the_population(
+        tc: hegel::TestCase,
+    ) {
+        use hegel::generators as gs;
+        let count =
+            |min: usize, max: usize| tc.draw(gs::integers::<usize>().min_value(min).max_value(max));
+        let cells = [count(2, 300), count(0, 100), count(2, 600), count(0, 200)];
+        let request = SamplingRequest { positive: count(1, 200), negative: count(1, 400) };
+        let kinds: Vec<Cell> = Cell::ALL
+            .iter()
+            .zip(cells)
+            .flat_map(|(&cell, n)| std::iter::repeat_n(cell, n))
+            .collect();
+        let data = data_with(kinds.iter().map(|cell| (cell.label, cell.stratum)));
+        let split = split(&data, request, 3).unwrap();
+
+        let per_cell = |matrix: &Matrix| {
+            let mut counts = [0usize; 4];
+            for row in matrix.features.rows() {
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    clippy::cast_sign_loss,
+                    reason = "row i holds i"
+                )]
+                let at = row.first().map(|&i| i as usize);
+                let cell = at.and_then(|i| kinds.get(i)).unwrap();
+                if let Some(n) = counts.get_mut(cell.index()) {
+                    *n += 1;
+                }
+            }
+            counts
+        };
+        let trained = per_cell(&split.train);
+        let wanted = request.by_cell();
+        for ((&drawn, &want), &n) in trained.iter().zip(&wanted).zip(&cells) {
+            assert_eq!(drawn, want.min(training_share(n)));
+        }
+
+        let holdout = per_cell(&split.holdout);
+        let total_holdout: usize = holdout.iter().sum();
+        assert!(total_holdout <= MAX_HOLDOUT);
+        let held = class_of(holdout);
+        assert!(held.positive > 0 && held.negative > 0, "{holdout:?}");
+        let population: usize = cells.iter().sum();
+        for (((&held, &drawn), &n), cell) in holdout.iter().zip(&trained).zip(&cells).zip(Cell::ALL)
+        {
+            assert!(held + drawn <= n, "{cell:?} used {} of {n}", held + drawn);
+            #[expect(clippy::cast_precision_loss, reason = "small counts")]
+            let expected = total_holdout as f64 * n as f64 / population as f64;
+            #[expect(clippy::cast_precision_loss, reason = "small counts")]
+            let off = (held as f64 - expected).abs();
+            assert!(
+                off <= 2.5 || held == 1,
+                "{cell:?}: held {held}, population gives {expected:.1}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_reservoir_caps_each_cell() {
+        let mut keys = KeySource::for_segment(0, 0, MlModel::Cpg);
+        let mut data = TrainingData::bounded(3, caps(3, 4));
+        for i in 0..400_u16 {
+            let stratum = if i % 4 == 0 { Stratum::LowMappability } else { Stratum::Unique };
+            let row = [f32::from(i), 0.0, 0.0];
+            let label = Label::of(i % 2 == 1);
+            data.add_example(&row, label, stratum, "chr1".into(), i.into(), &mut keys).unwrap();
+        }
+        data.trim();
+        // Every fourth example is a low-mappability negative; no positive is.
+        assert_eq!(data.kept_by_cell(), [3, 0, 4, 4]);
+        assert_eq!(data.seen(), ByLabel { positive: 200, negative: 200 });
+        assert_eq!(data.seen_low_mappability(), ByLabel { positive: 0, negative: 100 });
     }
 
     #[test]

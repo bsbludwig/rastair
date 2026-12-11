@@ -65,6 +65,37 @@ fn indel_depth_counts_reads_over_one_event_of_a_cluster() -> Result<()> {
     Ok(())
 }
 
+/// The read filter keeps MAPQ 0 reads out of every column, but `MQ0` still
+/// counts them, as a column counts them when `-q 0` lets them in: the reads of
+/// one haplotype, all MAPQ 0, end on the base before the second SNV.
+#[test]
+fn mq0_counts_the_reads_the_mapq_filter_leaves_out() -> Result<()> {
+    const LAST: usize = 349;
+    const AFTER: usize = 350;
+    const UNPLACED: u32 = 6;
+    let scenario = Scenario::new(800)
+        .mapq(Hap::Two, 0)
+        .reference_at(LAST, b"TT")
+        .hom(LAST, b'A')
+        .hom(AFTER, b'A');
+    // Hap Two's first reads cover 250..=349; Hap One's 260..=359.
+    let scenario = scenario
+        .pairs(Hap::One, Strand::Top, 260, 6)
+        .pairs(Hap::One, Strand::Bottom, 260, 6)
+        .pairs(Hap::Two, Strand::Top, 250, 3)
+        .pairs(Hap::Two, Strand::Bottom, 250, 3);
+    for mapq in ["1", "0"] {
+        let vcf = call_scenario(&scenario, &["-q", mapq, "--vcf-info-fields", "MQ0"])?;
+        for (pos, unplaced) in [(LAST, UNPLACED), (AFTER, 0)] {
+            let line = record_at(&vcf, pos).ok_or_else(|| eyre!("no record at {pos}:\n{vcf}"))?;
+            let mq0: u32 =
+                info_field(line, "MQ0").ok_or_else(|| eyre!("no MQ0: {line}"))?.parse()?;
+            assert_eq!(mq0, unplaced, "MQ0 at {pos} with -q {mapq}: {line}");
+        }
+    }
+    Ok(())
+}
+
 /// Where `CCG` becomes `CGG` on the only haplotype the reads come from, the
 /// middle base is the `C` of the reference CpG and the `G` of a de-novo one.
 /// No read shows the reference CpG, and the bottom-strand reads show the

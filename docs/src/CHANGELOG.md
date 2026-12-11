@@ -6,6 +6,8 @@ This is the changelog for Rastair 2.
 
 Calling:
 
+- `MQ0` counts the reads at a position that only their MAPQ of 0 keeps out of the pileup. Under the default `-q 1` it was always 0, as was the model feature built from it.
+- The bundled model is retrained on a bwa-mem3 alignment of its training library, with low-mappability columns (RMS MAPQ under 40, or MAPQ-0 reads at least a tenth of the depth) drawn on top of the uniform sample, a twentieth of each class; `ml train` draws them so by default. On HG001, SNV F1 rises from 0.99280 to 0.99337 at 30x, as 4,900 fewer true SNVs are missed in low-mappability regions, and falls from 0.97295 to 0.97205 at 10x; indel F1 falls by 0.0001 at both depths.
 - Read pairs linking a biallelic homozygous alternate SNP or indel to independent heterozygous markers can correct its genotype to heterozygous. The linked likelihood must favour one alternate copy by at least tenfold over both homozygotes. Markers in separate phase blocks contribute together, each block oriented on its own.
 - The same linked fragments can revise an unphased indel's genotype in any direction: an uncalled indel becomes `0/1`, a het becomes `0/0` or `1/1`, or two lengths at one position become one `1/2`. In long repeats PCR stutter makes read counts ambiguous, but stutter falls on both chromosomes and an allele on one. The linked likelihood must favour the new genotype by at least tenfold over every other, which the reads alone do not. On HG001, indel F1 rises from 0.98146 to 0.98248 at 30x and from 0.91279 to 0.91561 at 10x, with SNV calls unchanged.
 - Where two overlapping mates show different bases at a position, the base of higher quality is counted; read 1's only when the qualities are equal. Read 1's base was counted whatever its quality.

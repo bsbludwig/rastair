@@ -49,8 +49,8 @@ use crate::{
     },
     metrics::{PileupMetrics, entropy::SlidingEntropy},
     sequence::{
-        ByteBudget, ChunkRegion, IndexDepth, RastairReadExtras, ReferenceWindow, Segment,
-        SeqairReaders,
+        ByteBudget, ChunkRegion, IndexDepth, Mapq0Coverage, RastairReadExtras, ReferenceWindow,
+        Segment, SeqairReaders,
     },
 };
 use color_eyre::eyre::{Result, WrapErr as _};
@@ -308,7 +308,11 @@ pub fn get_pileups_held(
     let leaf_bin_len = readers.leaf_bin_len().unwrap_or(1).max(1);
     let mut last_bin = None;
 
+    // Each sub-segment's MAPQ 0 reads, for the columns it owns: a read
+    // overlapping two sub-segments is fetched, and counted, by both.
+    let mut mapq0 = Vec::with_capacity(seqair_segments.len());
     for seqair_seg in &seqair_segments {
+        readers.inner_mut().customize_mut().mapq0.clear();
         // Fetch BAM records + FASTA into PileupEngine (compute() runs here).
         // Under `Engine::PairHmm` each sub-segment's store is kept in `held` for
         // the SNV engine, so the region's reads are all in memory at once;
@@ -443,12 +447,28 @@ pub fn get_pileups_held(
                 placement_chains,
                 engine: guard.into_inner(),
             });
+        } else {
+            drop(guard);
         }
+        let core = seqair_seg.core_span();
+        mapq0.push((core.start..=core.last, readers.inner_mut().customize_mut().mapq0.take()));
     }
 
     let mut kept = columns.finish(region.end)?;
+    count_mapq0(&mut kept, &mapq0);
     placements::rescore(readers, &segment, &mut kept, &held, params)?;
     Ok((segment, kept, held))
+}
+
+/// Add each column's MAPQ 0 reads that the read filter kept out: the store
+/// holds none of them, so the column could not count them itself.
+fn count_mapq0(kept: &mut [PileupMetrics], parts: &[(RangeInclusive<Pos0>, Mapq0Coverage)]) {
+    for column in kept {
+        if let Some((_, coverage)) = parts.iter().find(|(core, _)| core.contains(&column.pos)) {
+            let mapq0 = &mut column.pos_metrics.mapq0;
+            *mapq0 = mapq0.saturating_add(coverage.at(column.pos));
+        }
+    }
 }
 
 /// A region's columns, in ascending position, each kept or rejected as soon as

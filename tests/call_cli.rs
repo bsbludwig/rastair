@@ -2332,7 +2332,6 @@ fn cpg_only_output_reports_a_cpg_of_two_snvs() -> Result<()> {
         .reference_at(AT, b"TA")
         .het(AT, b'C', Hap::One)
         .het(AT + 1, b'G', Hap::One)
-        .methylated(Hap::One)
         .balanced(250, 400, 8);
     let dir = TempDir::new()?;
     let bed = |name: &str, extra: &[&str]| -> Result<String> {

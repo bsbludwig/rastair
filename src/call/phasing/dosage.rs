@@ -381,7 +381,7 @@ impl<'a> Markers<'a> {
             if group.kind == SiteKind::Indel
                 && let Some(records) = revised_indels(p, group.scores, &linkage, eligible)
             {
-                proposals.push(Some(Revision::Indel(records)));
+                proposals.push(Some(Revision::Indel(Box::new(records))));
             }
         }
         let mut proposals = proposals.into_iter();
@@ -395,8 +395,9 @@ impl<'a> Markers<'a> {
 enum Revision {
     /// A homozygous SNV's likelihoods, now favouring one copy.
     Snv(GenotypeLikelihoods),
-    /// A column's indel records, rewritten.
-    Indel(IndelRecords),
+    /// A column's indel records, rewritten: boxed, as they are eight times the
+    /// size of an SNV's likelihoods.
+    Indel(Box<IndelRecords>),
 }
 
 /// The column's indel records rewritten to the genotype the linked fragments
@@ -579,7 +580,7 @@ pub(super) fn phase(
                     revised_snvs |= gt.revise_hom_alt(likelihoods);
                 }
             }
-            Some(Revision::Indel(records)) => indels.push((index, records)),
+            Some(Revision::Indel(records)) => indels.push((index, *records)),
             None => {}
         }
     }
@@ -806,7 +807,7 @@ mod tests {
             reaching(14, &[support(2, Second, 26), support(3, First, 26)]),
             reaching(15, &[support(2, First, 26), support(3, Second, 26)]),
         ];
-        let allele = |id: u64| if id % 2 == 0 { First } else { Second };
+        let allele = |id: u64| if id.is_multiple_of(2) { First } else { Second };
         fragments.extend((1..=4).map(|id| reaching(id, &[support(1, allele(id), 20)])));
         fragments.extend((5..=8).map(|id| reaching(id, &[support(2, allele(id), 20)])));
         fragments.push(reaching(9, &[support(1, First, 5), support(2, Second, 20)]));

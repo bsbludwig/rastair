@@ -75,7 +75,7 @@ use lz4::EncoderBuilder;
 use ndarray::Array2;
 use rand::prelude::*;
 use rayon::prelude::*;
-use reservoir::{ByLabel, KeySource, Label, SamplingRequest, TrainingData};
+use reservoir::{ByLabel, KeySource, Label, SamplingRequest, Stratum, TrainingData, class_total};
 use seqair::vcf::{Locus, Site};
 use seqair_types::{Base, Pos0, RegionString, SmolStr};
 use std::{
@@ -188,12 +188,14 @@ struct ModelParameters {
     min_samples_leaf: usize,
 
     /// Number of positive examples to draw for each SNV model (CpG, de-novo
-    /// CpG, other).
+    /// CpG, other) from uniquely mapped columns. Low-mappability ones are
+    /// drawn on top, a twentieth of the total (see `train::reservoir`).
     #[arg(long = "n-positive", default_value_t = 8_000)]
     #[arg(help_heading = cli::sections::TRAINING)]
     n_positive: usize,
 
-    /// Number of negative examples to draw for each SNV model.
+    /// Number of negative examples to draw for each SNV model from uniquely
+    /// mapped columns, with low-mappability ones on top as for `--n-positive`.
     ///
     /// Almost every SNV candidate is a sequencing or conversion artefact, and
     /// the draw should be about as negative-heavy as the candidates a call
@@ -446,7 +448,10 @@ fn collect(
     }
     for (model, data) in collected.iter() {
         let (seen, kept) = (data.seen(), data.kept());
-        let draw = request.draw_from(kept);
+        let kept_cells = data.kept_by_cell();
+        let draw = request.draw_from(kept_cells);
+        let [_, kept_low_positive, _, kept_low_negative] = kept_cells;
+        let [_, draw_low_positive, _, draw_low_negative] = draw;
         info!(
             model = model.name(),
             forests = if stage1.is_some() { "snv_engine_" } else { "" },
@@ -456,9 +461,15 @@ fn collect(
             kept_negative = kept.negative,
             requested_positive = request.positive,
             requested_negative = request.negative,
-            draw_positive = draw.positive,
-            draw_negative = draw.negative,
+            draw_positive = class_total(draw, Label::Positive),
+            draw_negative = class_total(draw, Label::Negative),
             rejected = data.rejected(),
+            pool_low_mapq_positive = data.seen_low_mappability().positive,
+            pool_low_mapq_negative = data.seen_low_mappability().negative,
+            kept_low_mapq_positive = kept_low_positive,
+            kept_low_mapq_negative = kept_low_negative,
+            draw_low_mapq_positive = draw_low_positive,
+            draw_low_mapq_negative = draw_low_negative,
             "Collected training examples"
         );
         ensure!(
@@ -551,13 +562,22 @@ impl SegmentCollector<'_> {
                 alt_base,
             });
             match ml_row(&candidate, before, after) {
-                Ok((model, row)) => examples.add(model, &row, label, pos)?,
+                Ok((model, row)) => examples.add(model, &row, label, stratum_of(column), pos)?,
                 Err(Unscored::NoFeatures(model)) => examples.collected[model].reject(),
                 Err(Unscored::PreMl) => {}
             }
         }
         Ok(())
     }
+}
+
+/// Whether the aligner placed a column's reads with confidence: their RMS
+/// MAPQ, and the share of MAPQ 0 reads the read filter left out.
+fn stratum_of(column: &PileupMetrics) -> Stratum {
+    let metrics = &column.pos_metrics;
+    let reads = u64::from(metrics.depth) + u64::from(metrics.mapq0);
+    let unplaced = metrics.mapq0 > 0 && u64::from(metrics.mapq0).saturating_mul(10) >= reads;
+    if unplaced || *metrics.mapq < 40.0 { Stratum::LowMappability } else { Stratum::Unique }
 }
 
 /// Where one segment's examples go.
@@ -568,11 +588,19 @@ struct Examples<'a> {
 }
 
 impl Examples<'_> {
-    fn add(&mut self, model: MlModel, row: &Array2<f32>, in_truth: bool, pos: u64) -> Result<()> {
+    fn add(
+        &mut self,
+        model: MlModel,
+        row: &Array2<f32>,
+        in_truth: bool,
+        stratum: Stratum,
+        pos: u64,
+    ) -> Result<()> {
         let row = row.as_slice().wrap_err("Feature row is not contiguous")?;
         self.collected[model].add_example(
             row,
             Label::of(in_truth),
+            stratum,
             self.contig.clone(),
             pos,
             &mut self.keys[model],
@@ -1110,7 +1138,14 @@ mod tests {
     fn exported_features_carry_1_based_positions() -> Result<()> {
         let mut data = TrainingData::for_request(2, SamplingRequest { positive: 1, negative: 1 });
         let mut keys = KeySource::for_segment(0, 0, MlModel::Cpg);
-        data.add_example(&[0.5, 1.5], Label::Positive, "chr1".into(), 99, &mut keys)?;
+        data.add_example(
+            &[0.5, 1.5],
+            Label::Positive,
+            Stratum::Unique,
+            "chr1".into(),
+            99,
+            &mut keys,
+        )?;
         let dir = tempfile::tempdir()?;
         export_features_tsv(&data, "cpg", &["a", "b"], dir.path())?;
         let tsv = std::fs::read_to_string(dir.path().join("cpg_features.tsv"))?;

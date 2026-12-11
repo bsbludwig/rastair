@@ -86,6 +86,8 @@ pub struct Scenario {
     /// Per anchor position, the indel each haplotype carries there.
     indels: BTreeMap<usize, [Option<Indel>; 2]>,
     methylated: [bool; 2],
+    /// The MAPQ of each haplotype's reads.
+    mapq: [u8; 2],
     templates: Vec<Template>,
     /// Indels the reads of one strand are aligned with elsewhere.
     respellings: Vec<Respelling>,
@@ -122,6 +124,7 @@ impl Scenario {
             variants: BTreeMap::new(),
             indels: BTreeMap::new(),
             methylated: [false; 2],
+            mapq: [60; 2],
             templates: Vec::new(),
             respellings: Vec::new(),
             read_name_prefix: "pair_".to_owned(),
@@ -211,6 +214,14 @@ impl Scenario {
         Hap::BOTH
             .into_iter()
             .fold(self, |scenario, hap| scenario.aligned_on(hap, strand, anchor, to))
+    }
+
+    /// The reads of `hap` are mapped with `mapq`.
+    pub fn mapq(mut self, hap: Hap, mapq: u8) -> Self {
+        if let Some(slot) = self.mapq.get_mut(hap.index()) {
+            *slot = mapq;
+        }
+        self
     }
 
     /// Every CpG on `hap`, including any its variants create, is methylated.
@@ -329,6 +340,7 @@ impl Scenario {
                 .collect(),
             indels: BTreeMap::new(),
             methylated: self.methylated,
+            mapq: self.mapq,
             templates,
             respellings: Vec::new(),
             read_name_prefix: self.read_name_prefix.clone(),
@@ -487,7 +499,7 @@ impl Scenario {
                 record.set(name.as_bytes(), Some(&cigar), &seq, &vec![40u8; seq.len()]);
                 record.set_tid(0);
                 record.set_pos(i64::try_from(start)?);
-                record.set_mapq(60);
+                record.set_mapq(self.mapq.get(template.hap.index()).copied().unwrap_or(60));
                 record.set_flags(flags);
                 record.set_mtid(0);
                 record.set_mpos(i64::try_from(mate)?);
