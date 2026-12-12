@@ -39,6 +39,7 @@ Area-specific knowledge lives in module doc comments; read the one for the code 
 | BAM rewriting, XM vs MM/ML, haplotype tags     | `src/bam.rs`, `src/bam/haplotag.rs`                             |
 | external tool tests                            | `tests/bam_external_tools.rs`, `Dockerfile.ci`                  |
 | ML feature layout                              | `src/metrics/ml/features.rs`                                    |
+| the run depth read counts are relative to      | `src/call/process/run_depth.rs`                                 |
 | training a model                               | `src/train.rs`                                                  |
 | VCF version and field cardinality              | `src/vcf/schema.rs`                                             |
 | FILTER codes                                   | `src/vcf/filter.rs`                                             |

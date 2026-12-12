@@ -168,6 +168,7 @@ fn simple_call_gives_you_vcf_on_stdout() -> Result<()> {
 
     assert_snapshot!(call.stderr(), @r#"
     [TIME] INFO rastair: Rastair is free for research use. For commercial use, please refer to https://github.com/bsbludwig/rastair/blob/v2.3.0-rc1/LICENSE.txt or contact enquiries@innovation.ox.ac.uk
+    [TIME] INFO rastair::call: Measured the run's median depth depth=20.0
     [TIME] INFO rastair::runtime::partial_output: Wrote VCF output file="-"
     [TIME] INFO rastair: Call finished [DURATION]
     "#);
@@ -447,6 +448,7 @@ fn asking_for_cpgs_defaults_to_bed_output() -> Result<()> {
 
     assert_snapshot!(call.stderr(), @r#"
     [TIME] INFO rastair: Rastair is free for research use. For commercial use, please refer to https://github.com/bsbludwig/rastair/blob/v2.3.0-rc1/LICENSE.txt or contact enquiries@innovation.ox.ac.uk
+    [TIME] INFO rastair::call: Measured the run's median depth depth=20.0
     [TIME] INFO rastair::runtime::partial_output: Wrote BED output file="-"
     [TIME] INFO rastair: Call finished [DURATION]
     "#);
@@ -484,6 +486,7 @@ fn writing_vcf_to_file() -> Result<()> {
 
     ----- stderr -----
     [TIME] INFO rastair: Rastair is free for research use. For commercial use, please refer to https://github.com/bsbludwig/rastair/blob/v2.3.0-rc1/LICENSE.txt or contact enquiries@innovation.ox.ac.uk
+    [TIME] INFO rastair::call: Measured the run's median depth depth=20.0
     [TIME] INFO rastair::runtime::partial_output: Wrote VCF output file=[PATH]"
     [TIME] INFO rastair: Call finished [DURATION]
     "#);
@@ -519,6 +522,7 @@ fn ask_for_cpgs_and_vcf() -> Result<()> {
 
     assert_snapshot!(call.stderr(), @r#"
     [TIME] INFO rastair: Rastair is free for research use. For commercial use, please refer to https://github.com/bsbludwig/rastair/blob/v2.3.0-rc1/LICENSE.txt or contact enquiries@innovation.ox.ac.uk
+    [TIME] INFO rastair::call: Measured the run's median depth depth=20.0
     [TIME] INFO rastair::runtime::partial_output: Wrote VCF output file="-"
     [TIME] INFO rastair: Call finished [DURATION]
     "#);
@@ -641,6 +645,7 @@ fn when_asked_for_bed_file_in_vcf_param_we_are_nice() -> Result<()> {
     ----- stderr -----
     [TIME] INFO rastair: Rastair is free for research use. For commercial use, please refer to https://github.com/bsbludwig/rastair/blob/v2.3.0-rc1/LICENSE.txt or contact enquiries@innovation.ox.ac.uk
     [TIME] WARN rastair::call: VCF output file name ends with `.bed`/`.bed.gz`, did you mean to use `--bed` instead of `-o`/`--vcf`? Assuming you meant `--bed` and switching the output accordingly. file=[PATH]"
+    [TIME] INFO rastair::call: Measured the run's median depth depth=20.0
     [TIME] INFO rastair::runtime::partial_output: Wrote BED output file=[PATH]"
     [TIME] INFO rastair: Call finished [DURATION]
     "#);
@@ -1009,7 +1014,7 @@ fn read_group_single_filter_reduces_records() -> Result<()> {
     let filtered_count = vcf_content_lines(&std::fs::read_to_string(&filtered)?).count();
 
     assert_snapshot!(unfiltered_count, @"184");
-    assert_snapshot!(filtered_count, @"179");
+    assert_snapshot!(filtered_count, @"180");
 
     Ok(())
 }
@@ -1095,7 +1100,7 @@ fn multiple_different_tags_must_all_match() -> Result<()> {
     assert_eq!(xx_and_missing, 0, "one unsatisfiable filter must reject everything");
 
     assert_snapshot!(unfiltered, @"184");
-    assert_snapshot!(lane1_only, @"179");
+    assert_snapshot!(lane1_only, @"180");
 
     Ok(())
 }

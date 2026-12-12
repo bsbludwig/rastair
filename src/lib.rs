@@ -57,6 +57,9 @@ pub(crate) mod utils {
 
     pub mod regions;
     pub use regions::CliRegionInput;
+
+    mod stable_hash;
+    pub use stable_hash::{hash_below, stable_hash};
 }
 #[cfg(test)]
 mod pinned;

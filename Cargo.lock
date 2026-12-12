@@ -187,7 +187,7 @@ dependencies = [
 [[package]]
 name = "biosphere"
 version = "0.5.0"
-source = "git+https://github.com/Softleif/biosphere?branch=main#24cc5d1e024aaeb7042fdb9e8fa874cdd4a865cc"
+source = "git+https://github.com/DaGaMs/biosphere?branch=fix%2Fmin-samples-leaf#cb8ae4bc2ec209e97bbd8378b568e997ea3da653"
 dependencies = [
  "bytemuck",
  "ndarray",

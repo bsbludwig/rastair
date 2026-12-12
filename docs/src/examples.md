@@ -36,6 +36,12 @@ all high-confidence calls will be included:
 rastair call -r reference.fa.gz -o test.vcf.gz test.bam
 ```
 
+The built-in model was trained on @TAPS. For Illumina @5Base reads, select the built-in 5-base model:
+
+```bash
+rastair call -r reference.fa.gz --model 5base -o test.vcf.gz test.bam
+```
+
 > [!NOTE]
 > `-o` is a short alias for `--vcf`, so this is equivalent to `rastair call -r reference.fa.gz --vcf test.vcf.gz test.bam`, as used in the [quick start](index.md).
 

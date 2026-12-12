@@ -193,6 +193,10 @@ rust-htslib = { version = "1.0.0", git = "https://github.com/Softleif/rust-htsli
 compair = { git = "https://github.com/Softleif/seqair.git", branch = "feat/split-gap-tracks" }
 seqair-types = { git = "https://github.com/Softleif/seqair.git", branch = "feat/split-gap-tracks" }
 
+# biosphere with `min_samples_leaf` enforced, until https://github.com/Softleif/biosphere/pull/1 is merged.
+[patch."https://github.com/Softleif/biosphere"]
+biosphere = { git = "https://github.com/DaGaMs/biosphere", branch = "fix/min-samples-leaf" }
+
 [profile.profiling]
 inherits = "release"
 debug = true

@@ -49,8 +49,8 @@ use crate::{
     },
     metrics::{PileupMetrics, entropy::SlidingEntropy},
     sequence::{
-        ByteBudget, ChunkRegion, IndexDepth, Mapq0Coverage, RastairReadExtras, ReferenceWindow,
-        Segment, SeqairReaders,
+        ByteBudget, ChunkRegion, Downsample, IndexDepth, Mapq0Coverage, RastairReadExtras,
+        ReferenceWindow, Segment, SeqairReaders,
     },
 };
 use color_eyre::eyre::{Result, WrapErr as _};
@@ -84,6 +84,9 @@ pub struct PileupMappingParams {
     pub uncovered_cpgs: UncoveredCpgs,
     /// Score the pair-HMM on the GPU.
     pub gpu: bool,
+    /// The share of read pairs loaded; training lowers it to see its library
+    /// at other depths.
+    pub downsample: Downsample,
 }
 
 /// Whether the column loop runs the pair-HMM.
@@ -148,6 +151,67 @@ pub struct HeldReads {
     /// The region's depth, for the phasing depth guard. A read crossing a
     /// sub-segment boundary counts once per sub-segment.
     pub depth: IndexDepth,
+    /// The depth of every covered column of the region, kept or not.
+    pub column_depths: DepthHistogram,
+}
+
+/// How many covered columns had each depth. The kept columns alone would be a
+/// biased sample of a region: the ones kept for an alt gather where coverage
+/// is unusual, and reference CpGs are GC-rich, which a library may cover
+/// unevenly.
+#[derive(Debug, Default)]
+pub struct DepthHistogram(Vec<u32>);
+
+impl DepthHistogram {
+    /// Depths beyond this count as this, so that a pile-up of reads in a
+    /// satellite cannot grow the histogram without bound.
+    const MAX_DEPTH: usize = 1 << 16;
+
+    pub fn add(&mut self, depth: usize) {
+        if depth == 0 {
+            return;
+        }
+        let depth = depth.min(Self::MAX_DEPTH);
+        if self.0.len() <= depth {
+            self.0.resize(depth + 1, 0);
+        }
+        if let Some(count) = self.0.get_mut(depth) {
+            *count = count.saturating_add(1);
+        }
+    }
+
+    /// Add `other`'s columns to these.
+    pub fn merge(&mut self, other: &Self) {
+        if self.0.len() < other.0.len() {
+            self.0.resize(other.0.len(), 0);
+        }
+        for (count, &more) in self.0.iter_mut().zip(&other.0) {
+            *count = count.saturating_add(more);
+        }
+    }
+
+    /// The depth at index `n / 2` of the `n` covered columns' sorted depths.
+    pub fn median(&self) -> Option<u32> {
+        let total: u64 = self.0.iter().map(|&count| u64::from(count)).sum();
+        let mut seen = 0;
+        for (depth, &count) in self.0.iter().enumerate() {
+            seen += u64::from(count);
+            if seen > total / 2 {
+                return u32::try_from(depth).ok();
+            }
+        }
+        None
+    }
+}
+
+impl FromIterator<u32> for DepthHistogram {
+    fn from_iter<I: IntoIterator<Item = u32>>(depths: I) -> Self {
+        let mut histogram = Self::default();
+        for depth in depths {
+            histogram.add(depth as usize);
+        }
+        histogram
+    }
 }
 
 struct HeldPart {
@@ -265,6 +329,7 @@ pub fn get_pileups_held(
     customize.tag_requirement = params.require_tags.clone();
     customize.strand_source = params.strand_source();
     customize.read_masking = params.read_masking.clone();
+    customize.downsample = params.downsample;
 
     let depth_limit = params.max_coverage.depth_limit();
 
@@ -345,6 +410,7 @@ pub fn get_pileups_held(
                 held.depth.covered_bases += bin_end.saturating_sub(bin_start.max(region.start));
             }
             columns.reach(pos)?;
+            held.column_depths.add(col.depth());
             if let Some(neighbour) =
                 plain_reference_column(&col, &segment, params, columns.previous)
             {
@@ -458,6 +524,17 @@ pub fn get_pileups_held(
     count_mapq0(&mut kept, &mapq0);
     placements::rescore(readers, &segment, &mut kept, &held, params)?;
     Ok((segment, kept, held))
+}
+
+/// Set every column's [`PositionMetrics::expected_depth`] to the run's
+/// depth; without one it stays 0.
+///
+/// [`PositionMetrics::expected_depth`]: crate::metrics::PositionMetrics::expected_depth
+pub fn set_expected_depth(columns: &mut [PileupMetrics], run: Option<super::RunDepth>) {
+    let Some(run) = run else { return };
+    for column in columns {
+        column.pos_metrics.expected_depth = run.get();
+    }
 }
 
 /// Add each column's MAPQ 0 reads that the read filter kept out: the store
@@ -650,6 +727,37 @@ mod tests {
     use super::*;
     use crate::sequence::ReaderParams;
     use color_eyre::eyre::Result;
+
+    #[hegel::test]
+    fn the_median_is_the_middle_covered_depth(tc: hegel::TestCase) {
+        use hegel::generators as gs;
+        let n = tc.draw(gs::integers::<usize>().max_value(40));
+        let depths: Vec<u32> =
+            (0..n).map(|_| tc.draw(gs::integers::<u32>().max_value(80))).collect();
+        let mut covered: Vec<u32> = depths.iter().copied().filter(|&depth| depth > 0).collect();
+        covered.sort_unstable();
+        let histogram: DepthHistogram = depths.into_iter().collect();
+        assert_eq!(histogram.median(), covered.get(covered.len() / 2).copied());
+    }
+
+    #[test]
+    fn every_column_expects_the_run_depth() -> Result<()> {
+        use crate::call::tests::utils::{ReadLine, create_pileups};
+        use Base::*;
+        let reference = vec![A, C, G];
+        let read = ReadLine { bases: reference.clone(), strand: seqair_types::Strand::OT };
+        let (segment, pileups) = create_pileups(reference, vec![read]);
+        let mut columns =
+            pileups.iter().map(|pileup| pileup.metrics(&segment)).collect::<Result<Vec<_>>>()?;
+        let expected = |columns: &[PileupMetrics]| -> Vec<f32> {
+            columns.iter().map(|column| column.pos_metrics.expected_depth).collect()
+        };
+        set_expected_depth(&mut columns, None);
+        assert_eq!(expected(&columns), [0.0; 3]);
+        set_expected_depth(&mut columns, super::super::RunDepth::new(30.0));
+        assert_eq!(expected(&columns), [30.0; 3]);
+        Ok(())
+    }
 
     #[test]
     fn test_reading_bounds() -> Result<()> {

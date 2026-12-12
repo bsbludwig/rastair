@@ -40,7 +40,7 @@ use color_eyre::{
 };
 use seqair_types::Base;
 use std::{rc::Rc, thread::available_parallelism};
-use tracing::{Level, debug, instrument, trace, warn};
+use tracing::{Level, debug, info, instrument, trace, warn};
 
 pub mod methylation;
 pub mod ml;
@@ -128,6 +128,7 @@ impl CallParams {
             columns: process::ColumnKeep::Candidates,
             uncovered_cpgs: self.record_filters.uncovered_cpgs(),
             gpu: self.ml.gpu,
+            downsample: crate::sequence::Downsample::default(),
         }
     }
 
@@ -250,12 +251,21 @@ pub fn call(mut params: CallParams) -> Result<()> {
         .exit_handler(|idx| trace!(idx, "Closing worker thread"))
         .build()
         .wrap_err("Failed to create thread pool for rayon")?;
+    let run_depth = pool
+        .install(|| process::RunDepth::measure(readers, params.pileup_mapping()))
+        .wrap_err("Failed to measure the run's depth")?;
+    match run_depth {
+        Some(depth) => info!(depth = depth.get(), "Measured the run's median depth"),
+        None => warn!("No read passes the filters where the run's depth is measured"),
+    }
     let processed = segments::process_in_order(
         &pool,
         None,
         &regions,
         || readers.fork().wrap_err("Failed to open readers in worker thread"),
-        |readers, region| Ok(process_region_wrapper(region, readers, params, &ml, failed_segments)),
+        |readers, region| {
+            Ok(process_region_wrapper(region, readers, params, &ml, run_depth, failed_segments))
+        },
         |records| writer.write(records),
     )
     .wrap_err("Failed to process regions in parallel")
@@ -281,9 +291,10 @@ fn process_region_wrapper(
     readers: &mut SeqairReaders,
     params: &CallParams,
     ml: &Cascade,
+    run_depth: Option<process::RunDepth>,
     failed_segments: &segments::FailedSegments,
 ) -> Vec<PileupMetrics> {
-    let mut records = process_segment(readers, region, params, ml).unwrap_or_else(|error| {
+    let mut records = process_segment(readers, region, params, ml, run_depth).unwrap_or_else(|error| {
         failed_segments.record(&region.region, error);
         Vec::new()
     });
@@ -316,11 +327,13 @@ fn process_segment(
     region: &ChunkRegion,
     params: &CallParams,
     ml: &Cascade,
+    run_depth: Option<process::RunDepth>,
 ) -> Result<Vec<PileupMetrics>> {
     fault_injection::fault_point(fault_injection::FaultPoint::Worker)?;
 
     let mapping = params.pileup_mapping();
-    let SegmentColumns { segment, mut columns, held } = segment_columns(readers, region, &mapping)?;
+    let SegmentColumns { segment, mut columns, held } =
+        segment_columns(readers, region, &mapping, run_depth)?;
     let depth_scale = readers.depth_scale(held.depth);
     score_forest(&mut columns, &ml.forests, |_, _| true)?;
     // The cascade: the engine scores the alts the forest kept, which gives
@@ -348,9 +361,11 @@ pub(crate) fn segment_columns(
     readers: &mut SeqairReaders,
     region: &ChunkRegion,
     mapping: &process::PileupMappingParams,
+    run_depth: Option<process::RunDepth>,
 ) -> Result<SegmentColumns> {
     let (segment, mut columns, held) =
         process::get_pileups_held(readers, region, mapping).wrap_err("Failed to build pileups")?;
+    process::set_expected_depth(&mut columns, run_depth);
     // The indels are called, and the forests read the CpGs they make.
     map_surrounding(&mut columns, process::mark_called_cpgs);
     Ok(SegmentColumns { segment, columns, held })
@@ -373,7 +388,11 @@ fn process_region(
     let pileups: Vec<Pileup> = pileups_iter.collect();
     let reads = tests::utils::read_lines(&pileups);
     let mut pileups = metrics_of(pileups.into_iter(), &segment);
+    // The hand-built region is the whole run: its depth is the median of
+    // every column, before the filter drops those without evidence.
+    let depths = pileups.iter().map(|p| p.pos_metrics.depth).collect::<process::DepthHistogram>();
     pre_filter(&mut pileups);
+    process::set_expected_depth(&mut pileups, process::RunDepth::of(&depths));
     score_forest(&mut pileups, &ml.forests, |_, _| true)?;
     tests::utils::score_snv_lines(&mut pileups, &reads, &segment);
     if let Some(engine) = &ml.engine {

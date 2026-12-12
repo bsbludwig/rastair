@@ -1,6 +1,8 @@
-//! The forests `call` scores alts with: the bundled model or `--model`, on
-//! the CPU or the GPU, and under `--snv-engine` the second set. Their features
-//! are `metrics::ml::features`.
+//! The forests `call` scores alts with: a bundled model (`--model taps`, the
+//! default, or `--model 5base`) or a model file, on the CPU or the GPU, and
+//! under `--snv-engine` the second set. Their features are
+//! `metrics::ml::features`; `models/PROVENANCE.md` says how each bundled
+//! model was trained.
 //!
 //! The default `--ml` threshold is 0.4, not 0.5: the engine-stage score is
 //! under-confident in the middle (at 10x, alts scored .3–.4 are about 52 %
@@ -13,14 +15,13 @@ use crate::{
 };
 use better_default::Default;
 use biosphere::gpu::{GpuContext, GpuForest, GpuInitError};
-use clap::value_parser;
 use clio::ClioPath;
 use color_eyre::{
     Result, Section,
     eyre::{Context, ensure, eyre},
 };
 use seqair_types::Probability;
-use std::{fs, io::Read, path::Path, sync::Arc};
+use std::{fmt, fs, io::Read, path::Path, str::FromStr, sync::Arc};
 use tracing::{debug, instrument};
 
 pub const DEFAULT_ML_THRESHOLD: Probability = Probability::new_panicky(0.4);
@@ -46,13 +47,13 @@ pub struct MachineLearningParams {
     #[arg(long, help_heading = cli::sections::PROCESSING)]
     #[default(false)]
     pub gpu: bool,
-    /// Path to the combined model file containing CpG, denovo, and others models
-    ///
-    /// Default is the bundled model in the Rastair binary.
-    #[arg(long, value_parser=value_parser!(ClioPath).exists().is_file())]
+    /// The model to score alts with: `taps`, the bundled model trained on
+    /// TAPS; `5base`, the bundled model trained on Illumina 5-base; or the
+    /// path of a model file from `rastair ml train`
+    #[arg(long, default_value_t = ModelChoice::Taps, value_parser = ModelChoice::parse)]
     #[arg(help_heading = cli::sections::FILTER)]
     #[serde(skip)]
-    model: Option<ClioPath>,
+    model: ModelChoice,
     /// Re-score the forest's SNV candidates with the pair-HMM engine that
     /// calls indels
     ///
@@ -81,11 +82,8 @@ impl MachineLearningParams {
             "--ml must be at least {floor}: an SNV is called only with the pair-HMM's genotype, \
              and the pair-HMM scores only alts the model scores that high"
         );
-        let RastairFlatModel { forests, snv_engine: engine_forests, .. } = load_combined_model(
-            self.model.as_ref().map(|x| x.path()),
-            &include_bytes!("../../models/rastair_default.rff.mpk.lz4")[..],
-        )
-        .wrap_err("Failed to load combined RF model")?;
+        let RastairFlatModel { forests, snv_engine: engine_forests, .. } =
+            load_combined_model(&self.model).wrap_err("Failed to load combined RF model")?;
         // One context for both sets of forests: one device is as fast as several.
         let gpu = self
             .gpu
@@ -135,8 +133,70 @@ impl MachineLearningParams {
     }
 }
 
-#[instrument(level = "debug", skip_all)]
-pub fn load_combined_model(path: Option<&Path>, built_in: &[u8]) -> Result<RastairFlatModel> {
+/// The model `--model` names.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum ModelChoice {
+    /// The bundled model trained on TAPS.
+    #[default]
+    Taps,
+    /// The bundled model trained on Illumina 5-base.
+    FiveBase,
+    /// A model file from `rastair ml train`.
+    File(ClioPath),
+}
+
+impl ModelChoice {
+    const TAPS: &str = "taps";
+    const FIVE_BASE: &str = "5base";
+
+    fn parse(value: &str) -> Result<Self, String> {
+        value.parse().map_err(|error| format!("{error:#}"))
+    }
+
+    /// The bundled model's file, `None` for a model file.
+    fn bundled(&self) -> Option<&'static [u8]> {
+        match self {
+            Self::Taps => Some(include_bytes!("../../models/rastair_default.rff.mpk.lz4")),
+            Self::FiveBase => Some(include_bytes!("../../models/rastair_5base.rff.mpk.lz4")),
+            Self::File(_) => None,
+        }
+    }
+}
+
+impl FromStr for ModelChoice {
+    type Err = color_eyre::Report;
+
+    fn from_str(value: &str) -> Result<Self> {
+        match value {
+            Self::TAPS => Ok(Self::Taps),
+            Self::FIVE_BASE => Ok(Self::FiveBase),
+            path => {
+                let path =
+                    ClioPath::new(path).wrap_err_with(|| format!("Invalid path {path:?}"))?;
+                ensure!(
+                    path.path().is_file(),
+                    "{value:?} is neither a bundled model ({}, {}) nor a model file",
+                    Self::TAPS,
+                    Self::FIVE_BASE
+                );
+                Ok(Self::File(path))
+            }
+        }
+    }
+}
+
+impl fmt::Display for ModelChoice {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Taps => f.write_str(Self::TAPS),
+            Self::FiveBase => f.write_str(Self::FIVE_BASE),
+            Self::File(path) => write!(f, "{}", path.path().display()),
+        }
+    }
+}
+
+#[instrument(level = "debug", skip_all, fields(model = %choice))]
+pub fn load_combined_model(choice: &ModelChoice) -> Result<RastairFlatModel> {
     fn load_model_from_file(path: &Path) -> Result<RastairFlatModel> {
         ensure!(path.exists(), "Model file does not exist");
         let file = fs::read(path).wrap_err("Failed to read model file")?;
@@ -151,17 +211,24 @@ pub fn load_combined_model(path: Option<&Path>, built_in: &[u8]) -> Result<Rasta
         )
     }
 
-    let model = if let Some(path) = path {
-        let model = load_model_from_file(path)
-            .wrap_err_with(|| format!("Failed to load combined model from {path:?}"))?;
-        debug!(?path, "Loaded combined model from file");
-        model.check_feature_layout().wrap_err_with(|| format!("Cannot use model {path:?}"))?;
-        model
-    } else {
-        let model = load_combined(built_in)?;
-        debug!("Loaded built-in combined model");
-        model.check_feature_layout().wrap_err("Cannot use the bundled model")?;
-        model
+    let model = match (choice, choice.bundled()) {
+        (ModelChoice::File(path), _) => {
+            let path = path.path();
+            let model = load_model_from_file(path)
+                .wrap_err_with(|| format!("Failed to load combined model from {path:?}"))?;
+            debug!(?path, "Loaded combined model from file");
+            model.check_feature_layout().wrap_err_with(|| format!("Cannot use model {path:?}"))?;
+            model
+        }
+        (_, Some(bundled)) => {
+            let model = load_combined(bundled)?;
+            debug!("Loaded bundled model");
+            model
+                .check_feature_layout()
+                .wrap_err_with(|| format!("Cannot use the bundled {choice} model"))?;
+            model
+        }
+        (_, None) => color_eyre::eyre::bail!("The {choice} model is not bundled"),
     };
     Ok(model)
 }
@@ -170,8 +237,6 @@ pub fn load_combined_model(path: Option<&Path>, built_in: &[u8]) -> Result<Rasta
 mod tests {
     use super::*;
 
-    const BUNDLED: &[u8] = include_bytes!("../../models/rastair_default.rff.mpk.lz4");
-
     #[test]
     fn a_bare_ml_flag_means_the_default_threshold() -> Result<()> {
         assert_eq!(DEFAULT_ML_THRESHOLD_STR.parse::<Probability>()?, DEFAULT_ML_THRESHOLD);
@@ -179,14 +244,29 @@ mod tests {
     }
 
     #[test]
-    fn the_bundled_model_matches_the_feature_layout() -> Result<()> {
-        load_combined_model(None, BUNDLED)?;
+    fn every_bundled_model_matches_the_feature_layout() -> Result<()> {
+        for choice in [ModelChoice::Taps, ModelChoice::FiveBase] {
+            let model = load_combined_model(&choice).wrap_err_with(|| choice.to_string())?;
+            assert!(model.snv_engine.is_some(), "the {choice} model has no SNV engine forests");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_model_is_a_bundled_name_or_an_existing_file() -> Result<()> {
+        assert_eq!("taps".parse::<ModelChoice>()?, ModelChoice::Taps);
+        assert_eq!("5base".parse::<ModelChoice>()?, ModelChoice::FiveBase);
+        let file = "models/rastair_default.rff.mpk.lz4".parse::<ModelChoice>()?;
+        assert!(matches!(file, ModelChoice::File(_)), "{file:?}");
+        let error = "5-base".parse::<ModelChoice>().expect_err("no such model");
+        assert!(format!("{error:#}").contains("neither a bundled model"), "{error:#}");
+        assert_eq!(ModelChoice::default().to_string(), "taps");
         Ok(())
     }
 
     #[test]
     fn a_model_fitted_on_another_layout_is_refused() -> Result<()> {
-        let mut model = load_combined_model(None, BUNDLED)?;
+        let mut model = load_combined_model(&ModelChoice::Taps)?;
         model.feature_layout.denovo ^= 1;
         let error = model.check_feature_layout().expect_err("a changed layout is refused");
         let message = format!("{error:#}");

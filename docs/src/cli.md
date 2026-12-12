@@ -122,9 +122,9 @@ Only variants that pass all filters are written by default. Use `--all` to get a
    The forests score every alt; one at or above this threshold is PASS. `--ml` without a value uses the default threshold.
 
   Default value: `0.40`
-* `--model <MODEL>` — Path to the combined model file containing CpG, denovo, and others models
+* `--model <MODEL>` — The model to score alts with: `taps`, the bundled model trained on TAPS; `5base`, the bundled model trained on Illumina 5-base; or the path of a model file from `rastair ml train`
 
-   Default is the bundled model in the Rastair binary.
+  Default value: `taps`
 * `--snv-engine <SNV_ENGINE>` — Re-score the forest's SNV candidates with the pair-HMM engine that calls indels
 
    Alts the forest scores at 0.005 or more, the two it scores highest at a position, are scored as events of the engine's haplotypes, and a second set of forests in the model scores them again with that evidence. On by default; `--snv-engine=false` scores with the first forests alone. The engine genotypes the called SNVs either way.
