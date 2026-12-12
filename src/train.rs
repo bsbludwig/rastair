@@ -431,10 +431,15 @@ fn collect(
         // The forests see each depth of the grid as `call` would see a library
         // of that depth: measured, through the same read filters.
         let run_depth = |keep: f64| {
-            let mapping =
-                PileupMappingParams { downsample: Downsample::new(reads, keep), ..Default::default() };
+            let mapping = PileupMappingParams {
+                downsample: Downsample::new(reads, keep),
+                ..Default::default()
+            };
             pool.install(|| RunDepth::measure(readers, mapping))?.wrap_err_with(|| {
-                format!("No read of {} passes the filters where its depth is measured", bam.display())
+                format!(
+                    "No read of {} passes the filters where its depth is measured",
+                    bam.display()
+                )
             })
         };
         let depth = f64::from(run_depth(1.0)?.get());
@@ -490,7 +495,13 @@ fn collect(
                         .map_err(|e| eyre!("Failed to open readers in worker thread: {e:#}"))?
                         .get_mut(pass.source)
                         .wrap_err("segment of an unknown BAM")?;
-                    collector.segment(readers, &pass.segment, pass.downsample, pass.run_depth, pass.row)
+                    collector.segment(
+                        readers,
+                        &pass.segment,
+                        pass.downsample,
+                        pass.run_depth,
+                        pass.row,
+                    )
                 },
             )
             .map(|result| -> Result<(Collected, usize)> {
