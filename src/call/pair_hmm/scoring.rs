@@ -47,7 +47,7 @@ use compair::{
     TapsEmission, Workspace,
 };
 use seqair_types::{Base, BaseQuality, MappingQuality, Pos0, SmallVec, Strand};
-use std::{borrow::Cow, cell::Cell};
+use std::{borrow::Cow, cell::Cell, sync::Arc};
 
 /// Gap-open quality outside any tandem run.
 const GAP_OPEN: u8 = 45;
@@ -303,7 +303,8 @@ fn with_substitution(haplotype: &Haplotype, at: usize, base: Base) -> Option<Hap
 /// One read as the pair-HMM sees it, placed on the window.
 #[derive(Debug, Clone, PartialEq)]
 pub struct HaplotypeRead {
-    read: Read,
+    /// Shared by the clusters of one `ClusterContext` that the read spans.
+    read: Arc<Read>,
     /// Window index the read's first base is expected at.
     offset: i32,
     mates: Mates,
@@ -347,12 +348,24 @@ pub struct Placement {
 
 impl HaplotypeRead {
     /// An error for a read whose bases and qualities disagree in length.
+    #[cfg(test)]
     pub fn new(
         bases: &[Base],
         quals: &[BaseQuality],
         offset: i32,
         strand: Strand,
     ) -> Result<Self, compair::Error> {
+        Ok(Self::placed(Arc::new(Self::build(bases, quals, strand)?), offset))
+    }
+
+    /// The row with its gap model, which depends on its bases, qualities and
+    /// strand alone. An error for a read whose bases and qualities disagree
+    /// in length.
+    pub fn build(
+        bases: &[Base],
+        quals: &[BaseQuality],
+        strand: Strand,
+    ) -> Result<Read, compair::Error> {
         let quals: Cow<'_, [BaseQuality]> = if quals.contains(&BaseQuality::UNAVAILABLE) {
             quals
                 .iter()
@@ -378,7 +391,7 @@ impl HaplotypeRead {
                 deletion_extension: &mut deletion_extension,
             },
         );
-        let read = Read::with_split_gaps(
+        Read::with_split_gaps(
             bases,
             &quals,
             &insertion,
@@ -386,8 +399,13 @@ impl HaplotypeRead {
             &insertion_extension,
             &deletion_extension,
             strand,
-        )?;
-        Ok(Self { read, offset, mates: Mates::One })
+        )
+    }
+
+    /// `read` ([`Self::build`]) expected at window index `offset`.
+    #[must_use]
+    pub fn placed(read: Arc<Read>, offset: i32) -> Self {
+        Self { read, offset, mates: Mates::One }
     }
 
     /// This read as two mates joined, its bases at `placements`.
@@ -840,7 +858,7 @@ impl Prepared {
     }
 
     fn pairs(&self) -> Vec<(&Read, Band)> {
-        self.mates().map(|read| &read.read).zip(self.bands.iter().copied()).collect()
+        self.mates().map(|read| &*read.read).zip(self.bands.iter().copied()).collect()
     }
 
     /// The scoring from the alignment on, on the CPU.

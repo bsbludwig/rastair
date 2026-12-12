@@ -91,13 +91,17 @@ use crate::{
     utils::MappingQualityExt,
     vcf::CpgSide,
 };
+use compair::Read;
+use rustc_hash::FxHashMap;
 use seqair::bam::{
     MateRegistration, RecordIdx, RecordRef, Registration, RegistrationParams, UnpairedReason,
     record_store::RecordStore,
 };
 use seqair_types::{Base, BaseQuality, IupacBase, MappingQuality, Offset, Pos0, SmallVec, Strand};
 use std::{
+    cell::RefCell,
     cmp::Ordering,
+    collections::hash_map::Entry,
     ops::{Range, RangeInclusive},
     sync::{
         Arc,
@@ -180,6 +184,7 @@ pub(crate) struct ClusterContext<'a> {
     pub(super) segment: &'a Segment,
     pub(super) params: &'a PileupMappingParams,
     pub(super) mask: WindowMask,
+    pub(super) rows: RefCell<BuiltRows>,
 }
 
 impl<'a> ClusterContext<'a> {
@@ -190,9 +195,25 @@ impl<'a> ClusterContext<'a> {
         params: &'a PileupMappingParams,
         columns: &[PileupMetrics],
     ) -> Self {
-        Self { store, segment, params, mask: WindowMask::new(columns) }
+        let mask = WindowMask::new(columns);
+        Self { store, segment, params, mask, rows: RefCell::default() }
     }
 }
+
+/// The kernel rows the sub-segment's clusters built, with where each read
+/// ends. A read spans every cluster over it, and where clusters sit every
+/// few bases, building its gap model for each costs more than scoring it.
+/// [`prepare_cluster`] drops the rows of reads that end before its window,
+/// which bounds this to about the reads over one window while the clusters
+/// go up the genome.
+#[derive(Default)]
+pub(crate) struct BuiltRows(FxHashMap<RowKey, (Pos0, Arc<Read>)>);
+
+/// What a row's bases, qualities and strand follow from: the read's record
+/// and the bases scored, its joined mate's record, offset, scored bases and
+/// end, and the row's range of the read, joined or not.
+type RowKey =
+    (RecordIdx, Range<usize>, Option<(RecordIdx, i64, Range<usize>, usize)>, Range<usize>);
 
 /// Positions in a sub-segment where the drafted columns show a base other
 /// than the reference on enough reads to be more than sequencing error. A
@@ -262,7 +283,7 @@ fn prepare_cluster(
     if events.is_empty() {
         return None;
     }
-    let ClusterContext { store, segment, params, .. } = context;
+    let ClusterContext { store, segment, params, rows, .. } = context;
     // A substitution scored as an event is no unexplained mismatch.
     let events_here: SmallVec<Pos0, MAX_EVENTS> = events
         .iter()
@@ -290,9 +311,11 @@ fn prepare_cluster(
     let in_window = |pos: Pos0| i32::try_from((pos - window_start).get()).ok();
     let last_index = i32::try_from(window.len()).ok()?.checked_sub(1)?;
     let focus = in_window(*focus.start())?.max(0)..=in_window(*focus.end())?.min(last_index);
+    let rows = &mut *rows.borrow_mut();
+    rows.0.retain(|_, (end, _)| *end >= window_start);
     let fragments: Vec<_> = fragments
         .iter()
-        .filter_map(|fragment| fragment.haplotype_fragment(window_start, &focus))
+        .filter_map(|fragment| fragment.haplotype_fragment(window_start, &focus, rows))
         .collect();
     pair_hmm::prepare(
         &window,
@@ -595,31 +618,49 @@ impl<'store> PlacedRead<'store> {
         &self,
         window_start: Pos0,
         focus: &RangeInclusive<i32>,
+        built: &mut BuiltRows,
     ) -> SmallVec<HaplotypeRead, MAX_MATES> {
-        self.rows(window_start, Some(focus)).unwrap_or_default()
+        self.rows(window_start, Some(focus), built).unwrap_or_default()
     }
 
     /// This read as one kernel row, joined mates uncut.
     #[cfg(test)]
     pub(super) fn haplotype_read(&self, window_start: Pos0) -> Option<HaplotypeRead> {
-        self.rows(window_start, None)?.into_iter().next()
+        self.rows(window_start, None, &mut BuiltRows::default())?.into_iter().next()
     }
 
-    /// [`Self::haplotype_rows`], a joined read cut only with a `focus`.
+    /// [`Self::haplotype_rows`], a joined read cut only with a `focus`; a row
+    /// `built` holds is taken from it.
     fn rows(
         &self,
         window_start: Pos0,
         focus: Option<&RangeInclusive<i32>>,
+        built: &mut BuiltRows,
     ) -> Option<SmallVec<HaplotypeRead, MAX_MATES>> {
         let (bases, quals) = self.bases_and_quals()?;
         let in_window = |pos: Pos0| i32::try_from((pos - window_start).get()).ok();
         let offset = in_window(self.start).filter(|&offset| offset >= 0)?;
-        let row = |range: Range<usize>, offset: i32| {
-            HaplotypeRead::new(bases.get(range.clone())?, quals.get(range)?, offset, self.strand)
-                .inspect_err(
-                    |error| warn!(%error, pos = %self.start, "Read not scored by the pair-HMM"),
-                )
-                .ok()
+        let joined_key =
+            self.joined.as_ref().map(|j| (j.rec.idx(), j.offset, j.bases.clone(), j.end));
+        let mut row = |range: Range<usize>, offset: i32| {
+            let key = (self.rec.idx(), self.bases.clone(), joined_key.clone(), range);
+            let read = match built.0.entry(key) {
+                Entry::Occupied(row) => Arc::clone(&row.get().1),
+                Entry::Vacant(slot) => {
+                    let range = slot.key().3.clone();
+                    let read = HaplotypeRead::build(
+                        bases.get(range.clone())?,
+                        quals.get(range)?,
+                        self.strand,
+                    )
+                    .inspect_err(
+                        |error| warn!(%error, pos = %self.start, "Read not scored by the pair-HMM"),
+                    )
+                    .ok()?;
+                    Arc::clone(&slot.insert((self.end, Arc::new(read))).1)
+                }
+            };
+            Some(HaplotypeRead::placed(read, offset))
         };
         let Some(joined) = &self.joined else {
             return Some(row(0..bases.len(), offset).into_iter().collect());
@@ -630,7 +671,7 @@ impl<'store> PlacedRead<'store> {
         } else {
             MateIndels::Gapless
         };
-        let part = |range: Range<usize>, offset: i32| {
+        let mut part = |range: Range<usize>, offset: i32| {
             let placements = placements
                 .iter()
                 .filter(|p| range.contains(&p.index))
@@ -863,9 +904,13 @@ impl<'store> PlacedFragment<'store> {
         &self,
         window_start: Pos0,
         focus: &RangeInclusive<i32>,
+        built: &mut BuiltRows,
     ) -> Option<HaplotypeFragment> {
-        let mates: SmallVec<HaplotypeRead, MAX_MATES> =
-            self.reads.iter().flat_map(|read| read.haplotype_rows(window_start, focus)).collect();
+        let mates: SmallVec<HaplotypeRead, MAX_MATES> = self
+            .reads
+            .iter()
+            .flat_map(|read| read.haplotype_rows(window_start, focus, built))
+            .collect();
         if mates.is_empty() {
             return None;
         }

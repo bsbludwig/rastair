@@ -540,16 +540,11 @@ impl ReadScores {
     }
 
     /// `log10 P(read | pair contaminated by hap)`, before the [`Mismap`]: the
-    /// read drawn from `hap` with chance `fraction`, else from the pair.
-    fn log10_contaminated(
-        &self,
-        cluster: &Cluster,
-        pair: HapPair,
-        hap: HapIdx,
-        fraction: f64,
-    ) -> f64 {
+    /// read drawn from `hap` with chance `fraction`, else from the pair, under
+    /// which it has `unmixed` ([`Self::log10_unmixed`]).
+    fn log10_contaminated(&self, unmixed: f64, hap: HapIdx, fraction: f64) -> f64 {
         log10_sum(
-            self.log10_unmixed(cluster, pair) + (1.0 - fraction).log10(),
+            unmixed + (1.0 - fraction).log10(),
             f64::from(self.log10_alone(hap)) + fraction.log10(),
         )
     }
@@ -796,20 +791,32 @@ impl Verdict {
         }
         let haplotypes = cluster.haplotypes();
         let event_indices = || (0..cluster.events.len()).filter_map(EventIdx::new);
-        let reads: Vec<(&ReadScores, Mismap)> =
-            reads.iter().map(|read| (read, read.mismap(cluster))).collect();
+        let pairs: SmallVec<HapPair, MAX_PAIRS> = HapPair::all(haplotypes).collect();
+        // Each read under each pair, which every account of the pair reads.
+        let reads: Vec<(&ReadScores, Mismap, SmallVec<f64, MAX_PAIRS>)> = reads
+            .iter()
+            .map(|read| {
+                let unmixed = pairs.iter().map(|&pair| read.log10_unmixed(cluster, pair));
+                (read, read.mismap(cluster), unmixed.collect())
+            })
+            .collect();
         let reads = &reads;
+        let unmixed = |under: &SmallVec<f64, MAX_PAIRS>, p: usize| {
+            under.get(p).copied().unwrap_or(f64::NEG_INFINITY)
+        };
         // Pairs come in GL order, each pure before its contaminated forms, so
         // ties go to the earliest and reads that say nothing make the
         // reference pair.
-        let accounts: SmallVec<Account, MAX_ACCOUNTS> = HapPair::all(haplotypes)
-            .flat_map(|pair| {
+        let accounts: SmallVec<Account, MAX_ACCOUNTS> = pairs
+            .iter()
+            .enumerate()
+            .flat_map(|(p, &pair)| {
                 let pure = Account {
                     pair,
                     artefact: None,
                     log10: reads
                         .iter()
-                        .map(|(read, mismap)| mismap.mix(read.log10_unmixed(cluster, pair)))
+                        .map(|(_, mismap, under)| mismap.mix(unmixed(under, p)))
                         .sum(),
                 };
                 // The reference is a contaminant too, of a pair without it: a
@@ -823,10 +830,9 @@ impl Verdict {
                     let hap = artefact.haplotype();
                     let log10: f64 = reads
                         .iter()
-                        .map(|(read, mismap)| {
+                        .map(|(read, mismap, under)| {
                             mismap.mix(read.log10_contaminated(
-                                cluster,
-                                pair,
+                                unmixed(under, p),
                                 hap,
                                 ARTEFACT_FRACTION,
                             ))
@@ -891,7 +897,7 @@ impl Verdict {
                 })
                 .collect();
             tracing::debug!(target: "rastair::pair_hmm::verdict", ?events, best = ?best, ?margins, ?top, "verdict");
-            for (read, mismap) in reads {
+            for (read, mismap, _) in reads {
                 let row: Vec<String> = read
                     .log10_alone
                     .iter()

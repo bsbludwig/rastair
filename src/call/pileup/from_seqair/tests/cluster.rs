@@ -4,7 +4,7 @@ use crate::call::test_helpers::pos0;
 use crate::sequence::ReferenceWindow;
 use seqair::bam::{MateRegistration, RecordIdx, RegistrationParams, UnpairedReason};
 use seqair_types::BaseQuality;
-use std::ops::RangeInclusive;
+use std::{cell::RefCell, ops::RangeInclusive};
 
 /// At the chr14 CGC insertion, the shifted GCT and CCA spellings imply
 /// the allele the baseline already has, including its equivalent rotation.
@@ -470,11 +470,20 @@ fn deletion_scores(reads: &[TestRead], mask: WindowMask) -> Option<HaplotypeScor
     while let Some(col) = engine.pileups() {
         let here = col.pos();
         if here.as_u64() == u64::from(HAPLOTYPE_ANCHOR) {
-            let spanning = col.records_overlapping(here, here);
+            let spanning = || col.records_overlapping(here, here);
             let scratch = &mut HaplotypeScratch::default();
-            let context =
-                ClusterContext { store: col.store(), segment: &seg, params: &params, mask };
-            return haplotype_scores(&context, spanning, events, scratch);
+            let context = ClusterContext {
+                store: col.store(),
+                segment: &seg,
+                params: &params,
+                mask,
+                rows: RefCell::default(),
+            };
+            let scores = haplotype_scores(&context, spanning(), events.clone(), scratch);
+            // The second time every row is the context's.
+            let again = haplotype_scores(&context, spanning(), events, scratch);
+            assert_eq!(format!("{again:?}"), format!("{scores:?}"));
+            return scores;
         }
     }
     None
@@ -1417,8 +1426,13 @@ fn scores_on(
             let spanning = col.records_overlapping(here, pos0(last));
             let scratch = &mut HaplotypeScratch::default();
             let mask = WindowMask::default();
-            let context =
-                ClusterContext { store: col.store(), segment: &seg, params: &params, mask };
+            let context = ClusterContext {
+                store: col.store(),
+                segment: &seg,
+                params: &params,
+                mask,
+                rows: RefCell::default(),
+            };
             return haplotype_scores(&context, spanning, events, scratch);
         }
     }
@@ -1908,7 +1922,7 @@ fn a_joined_read_longer_than_its_mates_is_cut_into_two_rows(tc: hegel::TestCase)
         tc.draw(gs::integers::<i32>().min_value(0).max_value(i32::try_from(UNIQUE.len()).unwrap()));
     let focus = first..=first + tc.draw(gs::integers::<i32>().min_value(0).max_value(20));
     let placed = placed_with(UNIQUE, &pair.reads, pair.span(), Overlaps::Join, |r| {
-        r.haplotype_rows(pos0(HAPLOTYPE_START), &focus)
+        r.haplotype_rows(pos0(HAPLOTYPE_START), &focus, &mut BuiltRows::default())
     });
     let (bases, quals) = pair.joined();
     let offset = i32::try_from(pair.from).unwrap();
@@ -1961,7 +1975,7 @@ fn the_rows_of_a_joined_read_place_its_bases_as_it_does(tc: hegel::TestCase) {
     let placed = placed_with(&pair.reference, &pair.reads, pair.over, Overlaps::Join, |r| {
         r.joined.is_some().then(|| {
             let whole = r.haplotype_read(pos0(HAPLOTYPE_START)).expect("a haplotype read");
-            (whole, r.haplotype_rows(pos0(HAPLOTYPE_START), &focus))
+            (whole, r.haplotype_rows(pos0(HAPLOTYPE_START), &focus, &mut BuiltRows::default()))
         })
     });
     let Some((whole, rows)) = placed.into_iter().flatten().flatten().next() else {
@@ -1973,6 +1987,30 @@ fn the_rows_of_a_joined_read_place_its_bases_as_it_does(tc: hegel::TestCase) {
             let in_rows: Vec<Base> = rows.iter().filter_map(|row| row.base_at(q)).collect();
             assert_eq!(in_rows, [base], "window index {q}");
         }
+    }
+}
+
+/// Rows taken from the rows a context has built are the rows built afresh:
+/// one read cut for two foci in turn, and for the first again.
+#[hegel::test(test_cases = crate::pinned::cases(300))]
+fn rows_a_context_built_are_the_rows_built_afresh(tc: hegel::TestCase) {
+    use hegel::generators as gs;
+    let pair = tc.draw(indel_pair(40));
+    let focus = || {
+        let first = tc.draw(gs::integers::<i32>().min_value(0).max_value(600));
+        first..=first + tc.draw(gs::integers::<i32>().min_value(0).max_value(30))
+    };
+    let foci = [focus(), focus()];
+    let start = pos0(HAPLOTYPE_START);
+    let placed = placed_with(&pair.reference, &pair.reads, pair.over, Overlaps::Join, |r| {
+        let built = &mut BuiltRows::default();
+        let [a, b] = &foci;
+        let shared = [a, b, a].map(|focus| r.haplotype_rows(start, focus, built));
+        let afresh = [a, b, a].map(|focus| r.haplotype_rows(start, focus, &mut default()));
+        (shared, afresh)
+    });
+    for (shared, afresh) in placed.into_iter().flatten() {
+        assert_eq!(shared, afresh);
     }
 }
 
@@ -2765,8 +2803,13 @@ fn a_fragment_is_scored_at_its_scored_mates_lowest_mapq(tc: hegel::TestCase) {
     let other = if UNIQUE[at] == b'A' { Base::C } else { Base::A };
     let anchor = pos0(u32::try_from(here).unwrap());
     let events = [Event { anchor, allele: Allele::Base(other) }].into_iter().collect();
-    let context =
-        ClusterContext { store: col.store(), segment: &seg, params: &params, mask: default() };
+    let context = ClusterContext {
+        store: col.store(),
+        segment: &seg,
+        params: &params,
+        mask: default(),
+        rows: RefCell::default(),
+    };
     let spanning = col.records_overlapping(pos0(first), pos0(last));
     let scores = haplotype_scores(&context, spanning, events, &mut HaplotypeScratch::default())
         .expect("scores");
@@ -2841,7 +2884,7 @@ fn an_unexplained_joined_read_is_counted_and_dropped(tc: hegel::TestCase) {
     let scored = scores.map_or(0, |scores| scores.reads().len());
     let built: usize = placed_with(&pair.reference, &pair.reads, pair.over, Overlaps::Join, |r| {
         let at = i32::try_from(first - HAPLOTYPE_START).unwrap();
-        r.haplotype_rows(pos0(HAPLOTYPE_START), &(at..=at)).len()
+        r.haplotype_rows(pos0(HAPLOTYPE_START), &(at..=at), &mut BuiltRows::default()).len()
     })
     .into_iter()
     .flatten()

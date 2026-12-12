@@ -195,10 +195,13 @@ impl Batch {
         }
     }
 
-    /// Submits the filling plan, after collecting the launch before it.
+    /// Submits the filling plan, after taking the launch before it off the
+    /// lane; that launch's clusters are settled while the GPU runs this one.
     fn launch(&mut self, pileups: &mut [PileupMetrics], scratch: &mut HaplotypeScratch) {
-        let spare =
-            if self.in_flight.is_some() { self.collect(pileups, scratch) } else { GpuPairs::new() };
+        let (spare, previous) = match self.in_flight.is_some().then(|| self.receive()) {
+            Some(Received { pending, plan, scores }) => (plan, Some((pending, scores))),
+            None => (GpuPairs::new(), None),
+        };
         let plan = mem::replace(&mut self.filling, spare);
         let pending = mem::take(&mut self.pending);
         match Lane::with(|lane| lane.map(|lane| lane.submit.send(plan))) {
@@ -207,6 +210,9 @@ impl Batch {
                 warn!("The pair-HMM's GPU thread is gone; its clusters are scored on the CPU");
                 settle(pending, None, pileups, scratch);
             }
+        }
+        if let Some((pending, scores)) = previous {
+            settle(pending, scores.as_deref(), pileups, scratch);
         }
     }
 
@@ -217,11 +223,18 @@ impl Batch {
         pileups: &mut [PileupMetrics],
         scratch: &mut HaplotypeScratch,
     ) -> GpuPairs {
+        let Received { pending, plan, scores } = self.receive();
+        settle(pending, scores.as_deref(), pileups, scratch);
+        plan
+    }
+
+    /// Waits for the launch on the lane: its clusters, its plan, cleared, and
+    /// its scores, `None` where its clusters are to be scored on the CPU.
+    fn receive(&mut self) -> Received {
         let pending = self.in_flight.take().unwrap_or_default();
         let Some((mut plan, scores)) = Lane::with(|lane| lane?.collect.recv().ok()) else {
             warn!("The pair-HMM's GPU thread is gone; its clusters are scored on the CPU");
-            settle(pending, None, pileups, scratch);
-            return GpuPairs::new();
+            return Received { pending, plan: GpuPairs::new(), scores: None };
         };
         let scores = scores
             .inspect_err(|error| {
@@ -239,10 +252,16 @@ impl Batch {
                 "Pair-HMM GPU launch (running totals)"
             );
         }
-        settle(pending, scores.as_deref(), pileups, scratch);
         plan.clear();
-        plan
+        Received { pending, plan, scores }
     }
+}
+
+/// A launch taken off the lane.
+struct Received {
+    pending: Vec<Pending>,
+    plan: GpuPairs,
+    scores: Option<Vec<GpuScore>>,
 }
 
 /// A batch dropped with a launch in flight (a region that failed) takes
