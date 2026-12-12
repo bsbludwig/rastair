@@ -8,8 +8,10 @@ pub use call_reads::{PerReadParams, call_reads};
 mod convert;
 pub use convert::{ConvertParams, convert};
 mod mbias;
+mod stutter;
 pub use bam::{BamMode, BamRewriteArgs, BamSubcommand, rewrite as rewrite_bam};
 pub use mbias::{MBiasParams, mbias};
+pub use stutter::{StutterParams, stutter};
 mod qc;
 pub use qc::{QcParams, qc};
 
@@ -55,6 +57,9 @@ pub(crate) mod utils {
 
     pub mod regions;
     pub use regions::CliRegionInput;
+
+    mod stable_hash;
+    pub use stable_hash::{hash_below, stable_hash};
 }
 #[cfg(test)]
 mod pinned;

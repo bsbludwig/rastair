@@ -58,7 +58,7 @@ The strand column of the calls BED says which of the two applies at a position.
 A lost CpG, strand `.` or a genotype without the side's base (`T/T` on a `+` row), is annotated in no read.
 
 `bam` applies none of the caller's read filters, so it also annotates reads `call` left out of the counts:
-those below the base or mapping quality thresholds, and the second of two overlapping mates
+those below the base or mapping quality thresholds, and one of two overlapping mates
 (unless `call` ran with `--keep-overlapping-reads`).
 Per position, the annotations add up to the BED's `unmod` and `mod` only where `call` left out no read.
 

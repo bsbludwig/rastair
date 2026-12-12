@@ -25,13 +25,12 @@ use std::num::NonZeroU8;
 /// CLI parameters for indel calling.
 #[derive(Debug, Clone, clap::Args, serde::Serialize, serde::Deserialize, Default)]
 pub struct IndelParams {
-    /// Minimum alternate observations for an indel allele to be scored
+    /// Minimum alternate observations for a CIGAR indel to seed a candidate
     ///
-    /// Reads (one per fragment) whose alignment carries the allele; at least
-    /// 5% of the column's depth is required in any case. Of the
-    /// alleles reaching it in a cluster of neighbouring columns, the three
-    /// most reads carry are scored, at most two per column, and a scored
-    /// allele is called only if the pair-HMM finds it present.
+    /// Each fragment counts once. The allele also needs at least 5% of the
+    /// column's depth. A cluster admits the four best-supported candidates,
+    /// at most two per column. Compatible OT and OB candidates can also
+    /// nominate a genomic allele with no direct CIGAR observations.
     #[arg(long, default_value_t = CandidateFloor { min_reads: 2 })]
     #[arg(help_heading = crate::utils::cli::sections::INDELS)]
     #[default(CandidateFloor { min_reads: 2 })]
@@ -273,24 +272,17 @@ mod tests {
     /// the insertion is a het.
     #[test]
     fn a_linked_indel_takes_the_pairs_copies() {
-        use crate::call::pair_hmm::{Cluster, Event, ReadScores};
-        const NO: f32 = f32::NEG_INFINITY;
+        use crate::call::pair_hmm::{Cluster, Event, ReadScores, row4};
         let events = [
             Event { anchor: pos0(5), allele: IndelAllele::Insertion([Base::T].into()).into() },
             Event { anchor: pos0(20), allele: deletion("A").into() },
         ];
         let cluster = Cluster::new(events.into_iter().collect()).expect("a cluster");
         // By haplotype: reference, insertion, deletion, both.
-        let both = ReadScores::new(
-            None,
-            MappingQuality::from_byte(60),
-            [-9.0, -4.5, -4.5, 0.0, NO, NO, NO, NO],
-        );
-        let other = ReadScores::new(
-            None,
-            MappingQuality::from_byte(60),
-            [0.0, -0.3, -4.5, -4.5, NO, NO, NO, NO],
-        );
+        let both =
+            ReadScores::new(None, MappingQuality::from_byte(60), row4([-9.0, -4.5, -4.5, 0.0]));
+        let other =
+            ReadScores::new(None, MappingQuality::from_byte(60), row4([0.0, -0.3, -4.5, -4.5]));
         let reads: Vec<_> = std::iter::repeat_n(both, 8).chain(std::iter::once(other)).collect();
         let scores = HaplotypeScores::new(cluster, reads.into()).expect("scores");
         let insertion = EventIdx::new(0).expect("event");
@@ -412,7 +404,7 @@ mod tests {
     /// and the homozygote one.
     #[hegel::test]
     fn an_indel_genotype_is_the_likeliest_of_its_likelihoods(tc: hegel::TestCase) {
-        use crate::call::pair_hmm::{Cluster, Event, ReadScores, fixtures::NO};
+        use crate::call::pair_hmm::{Cluster, Event, ReadScores, row4};
         use hegel::generators as gs;
 
         let events = [
@@ -432,7 +424,7 @@ mod tests {
                     _ => [without, tc.draw(log10()), tc.draw(log10()), with],
                 };
                 let [a, b, c, d] = row;
-                ReadScores::new(None, MappingQuality::from_byte(60), [a, b, c, d, NO, NO, NO, NO])
+                ReadScores::new(None, MappingQuality::from_byte(60), row4([a, b, c, d]))
             })
             .collect();
         let Some(scores) = HaplotypeScores::new(cluster, reads.into()) else { return };

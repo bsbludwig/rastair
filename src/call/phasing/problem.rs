@@ -134,7 +134,6 @@ impl<T> SiteMap<T> {
         self.0.len()
     }
 
-    #[cfg(test)]
     pub(crate) fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
@@ -148,6 +147,17 @@ impl<T> SiteMap<T> {
     pub fn indices(&self) -> impl Iterator<Item = SiteIndex> + use<T> {
         // `push` refuses any index past `u32::MAX`, so this drops nothing.
         (0..self.0.len()).filter_map(|index| u32::try_from(index).ok().map(SiteIndex))
+    }
+}
+
+impl Sites {
+    /// The sites at positions `from` to `to`, both included: a binary search,
+    /// since sites are ascending by position.
+    pub(super) fn within(&self, from: u64, to: u64) -> impl Iterator<Item = SiteIndex> + '_ {
+        let start = self.0.partition_point(|site| site.pos.as_u64() < from);
+        let sites = self.0.get(start..).unwrap_or_default();
+        let end = start + sites.partition_point(|site| site.pos.as_u64() <= to);
+        (start..end).filter_map(|index| u32::try_from(index).ok().map(SiteIndex))
     }
 }
 
@@ -581,6 +591,19 @@ pub struct PhaseProblem {
 /// Collect a segment's heterozygous sites and the fragments linking them.
 #[must_use]
 pub fn build_problem(pileups: &[PileupMetrics], scale: DepthScale) -> PhaseProblem {
+    collect_problem(pileups, scale, false)
+}
+
+/// A fragment with a single trusted marker can still link it to a candidate under review.
+pub(super) fn with_singletons(pileups: &[PileupMetrics], scale: DepthScale) -> PhaseProblem {
+    collect_problem(pileups, scale, true)
+}
+
+fn collect_problem(
+    pileups: &[PileupMetrics],
+    scale: DepthScale,
+    keep_singletons: bool,
+) -> PhaseProblem {
     let mut builder = Builder::default();
 
     'columns: for (pileup_idx, pileup) in pileups.iter().enumerate() {
@@ -600,6 +623,9 @@ pub fn build_problem(pileups: &[PileupMetrics], scale: DepthScale) -> PhaseProbl
     }
 
     let mut problem = builder.finish();
+    if !keep_singletons {
+        problem.fragments.retain(|fragment| fragment.supports.len() > 1);
+    }
     let guards = guards(&problem.sites, pileups, scale);
     for index in problem.sites.indices() {
         problem.sites[index].guard = guards[index];
@@ -641,8 +667,7 @@ impl Builder {
         fragment.supports.push(AlleleSupport { site: site_index, allele, cost });
     }
 
-    fn finish(mut self) -> PhaseProblem {
-        self.fragments.retain(|fragment| fragment.supports.len() > 1);
+    fn finish(self) -> PhaseProblem {
         PhaseProblem { sites: self.sites, fragments: self.fragments }
     }
 }
@@ -1154,7 +1179,7 @@ mod tests {
     #[test]
     fn an_indel_written_homozygous_is_not_a_site() {
         use crate::call::{
-            pair_hmm::{Cluster, Event, HaplotypeScores},
+            pair_hmm::{Cluster, Event, HaplotypeScores, row4},
             pileup::indels::{IndelAllele, IndelCounts, IndelData, Scored},
             variant_calling::indel_calling::IndelRecords,
         };
@@ -1171,14 +1196,14 @@ mod tests {
             ReadScores::new(
                 FragmentId::new(f),
                 MappingQuality::from_byte(60),
-                [-9.0, -4.5, -4.5, 0.0, NO, NO, NO, NO],
+                row4([-9.0, -4.5, -4.5, 0.0]),
             )
         };
         let other = |f| {
             ReadScores::new(
                 FragmentId::new(f),
                 MappingQuality::from_byte(60),
-                [0.0, -0.5, -4.5, -4.5, NO, NO, NO, NO],
+                row4([0.0, -0.5, -4.5, -4.5]),
             )
         };
         let reads: Vec<_> = (1..=40).map(carrier).chain((41..=64).map(other)).collect();

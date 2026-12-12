@@ -34,3 +34,5 @@ identical. A binary built before seqair became the only pileup backend read pile
 unless built with `--features experimental-seqair` (its log then said "Using experimental seqair
 backend" once); the backends differ in mate dedup and soft-clip handling, so do not compare arms
 built on each.
+
+Build experimental checkouts in separate Cargo target directories. A shared build cache can return the same executable for two checkouts with the same package version. Copy each binary to its run directory, record its hash, and check a locus that distinguishes the implementations before comparing whole-genome calls.

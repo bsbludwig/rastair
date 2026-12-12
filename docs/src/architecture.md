@@ -69,6 +69,6 @@ Random Forest models disambiguate true variants from sequencing errors and methy
 
 A second set of the same three models scores the alleles again once the pair-HMM has scored them, with its evidence (`--snv-engine`, see [ML](calling/ml.md)).
 
-Models are bundled as one compressed file.
-A default model file is bundled in the Rastair binary and loaded at startup.
+Models are bundled as one compressed file each.
+Two are built into the Rastair binary: one trained on @TAPS, the default, and one trained on Illumina @5Base, which `--model 5base` selects.
 Custom models for domain-specific tuning can be created with `rastair ml train` and then passed with `--model`.

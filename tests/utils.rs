@@ -191,6 +191,11 @@ pub fn call_scenario(scenario: &scenario::Scenario, extra: &[&str]) -> Result<St
     call_scenario_in(TempDir::new()?.path(), scenario, extra)
 }
 
+/// An INFO value of a VCF data line, by key.
+pub fn info_field<'a>(line: &'a str, key: &str) -> Option<&'a str> {
+    line.split('\t').nth(7)?.split(';').find_map(|entry| entry.strip_prefix(key)?.strip_prefix('='))
+}
+
 /// A FORMAT value of the first sample on a VCF data line, by key.
 pub fn format_field<'a>(line: &'a str, key: &str) -> Option<&'a str> {
     let mut columns = line.split('\t').skip(8);

@@ -214,11 +214,11 @@ mod tests {
     /// invalidates the corresponding model, so they are pinned here.
     #[test]
     fn feature_counts_are_stable() {
-        assert_eq!(CommonSectionA::FEATURES, 33);
+        assert_eq!(CommonSectionA::FEATURES, 34);
         assert_eq!(CommonSectionB::FEATURES, 23);
-        assert_eq!(CpgFeatures::FEATURES, 60);
-        assert_eq!(DenovoCpgFeatures::FEATURES, 61);
-        assert_eq!(OthersFeatures::FEATURES, 59);
+        assert_eq!(CpgFeatures::FEATURES, 61);
+        assert_eq!(DenovoCpgFeatures::FEATURES, 62);
+        assert_eq!(OthersFeatures::FEATURES, 60);
     }
 
     /// Snapshot the full name→index layout of every model: reordering a field

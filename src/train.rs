@@ -14,10 +14,13 @@
 //! ```
 //!
 //! - Positionals are one or more BAMs, then the truth VCF. The BAMs' candidates
-//!   pool into one collection, each file offering its own, so one library
-//!   at several depths trains one model. The defaults plus `--snv-engine`
-//!   are the recipe of the bundled model (`models/rastair_default.rff.mpk.lz4`,
-//!   see `models/PROVENANCE.md`). msgpack
+//!   pool into one collection, each file offering its own. The defaults plus
+//!   `--snv-engine` and GIAB's `--difficult-regions` are the recipe of the
+//!   bundled models (`models/rastair_default.rff.mpk.lz4` for TAPS,
+//!   `models/rastair_5base.rff.mpk.lz4` for 5-base, see `models/PROVENANCE.md`).
+//!   Train on a deep library: the depth grid only reaches the input's depth,
+//!   and a model trained up to 21x made 8–10% more SNV errors at 30x than one
+//!   trained up to 53x. msgpack
 //!   writes `RastairFlatModel` as an array, so its field order is the file
 //!   layout.
 //! - The truth VCF needs a `.csi` (a `.tbi` alone is refused), and `-R` is a
@@ -25,11 +28,22 @@
 //!   confident regions are labelled negative.
 //! - Train on GIAB HG001 and evaluate against Platinum Genomes on a held-out
 //!   chromosome. All three forests must train, or no model is written.
-//! - The sample is a keyed reservoir per model and class, seeded per segment
-//!   and model from `--seed` by `KeySource`, so it depends neither on
-//!   scheduling nor on other models' pools. The draw takes at most four fifths
-//!   of a class; the holdout keeps the population's class ratio, or Platt
-//!   scaling would shift what an ML threshold means.
+//! - Every segment is collected at `DEPTH_GRID` depths spaced log-evenly from
+//!   `MIN_TRAINING_DEPTH` to the input's (`RunDepth::measure`), each by
+//!   keeping that share of the read pairs (`Downsample`), and the forests
+//!   read counts relative to each depth's own measure, as `call` measures a
+//!   library of that depth. One seed per BAM picks the reads, so a
+//!   shallower depth reads a subset of a deeper one's and a site differs
+//!   between its depths only in how many reads show it. A model fitted at 30x
+//!   alone made twice the false SNVs at 10x. The engine forests' collection
+//!   reads the same depths.
+//! - The unit of sampling is a site with all its depths, spread over
+//!   difficulty categories (`difficulty`, `--difficult-regions`), kept and
+//!   drawn by `reservoir`. A site's key comes from `--seed`, the model and the
+//!   site, so the sample depends neither on scheduling nor on other models'
+//!   pools. The draw takes at most four fifths of a cell's sites; the holdout
+//!   keeps the population's share of every cell, or Platt scaling would shift
+//!   what an ML threshold means.
 //! - A candidate's row comes from `call::process::ml_row`, the gate `call`
 //!   scores through: the alts it refuses are never offered, and the
 //!   neighbours it reads are the genome's, so the forests are fitted on the
@@ -43,13 +57,14 @@
 //!   engine scored (see `call::process::pileups`); their feature importance
 //!   files are prefixed `snv_engine_`.
 
+mod difficulty;
 mod reservoir;
 
 use crate::{
     call::{
         SegmentColumns,
         ml::MachineLearningParams,
-        process::{Engine, PileupMappingParams, Unscored, ml_row},
+        process::{Engine, PileupMappingParams, RunDepth, Unscored, ml_row},
         segment_columns,
     },
     metrics::{
@@ -63,7 +78,9 @@ use crate::{
         },
     },
     regions::ConfidentRegions,
-    sequence::{ChunkRegion, ReaderParams, Region, SegmentationParams, SeqairReaders},
+    sequence::{
+        ChunkRegion, Downsample, ReaderParams, Region, Segment, SegmentationParams, SeqairReaders,
+    },
     utils::{CliRegionInput, cli, map_surrounding},
     verify::{for_each_record_in_regions, open_vcf},
 };
@@ -71,11 +88,15 @@ use biosphere::{FlatForest, MaxFeatures, RandomForest, RandomForestParameters};
 use clap::value_parser;
 use clio::ClioPath;
 use color_eyre::eyre::{Context as _, ContextCompat as _, Result, ensure, eyre};
+use difficulty::Categories;
+pub use difficulty::DifficultRegions;
 use lz4::EncoderBuilder;
 use ndarray::Array2;
 use rand::prelude::*;
 use rayon::prelude::*;
-use reservoir::{ByLabel, KeySource, Label, SamplingRequest, TrainingData};
+use reservoir::{
+    ByLabel, Category, Cell, Label, SamplingRequest, SiteKeys, TrainingData, class_total,
+};
 use seqair::vcf::{Locus, Site};
 use seqair_types::{Base, Pos0, RegionString, SmolStr};
 use std::{
@@ -90,8 +111,8 @@ use tracing::{info, instrument, trace, warn};
 #[derive(Debug, clap::Args)]
 pub struct TrainModelParams {
     /// Sorted and indexed BAM or CRAM files of the truth set's sample; their
-    /// candidates pool into one collection, e.g. one library down-sampled to
-    /// several depths
+    /// candidates pool into one collection. Each is read at several depths
+    /// between 5x and its own
     #[arg(required = true, num_args = 1.., value_parser = value_parser!(ClioPath).exists().is_file())]
     #[arg(help_heading = cli::sections::INPUT, value_hint = clap::ValueHint::FilePath)]
     bams: Vec<ClioPath>,
@@ -126,6 +147,22 @@ pub struct TrainModelParams {
     /// Candidates outside the intervals are dropped, not relabelled.
     #[arg(long = "regions-file", short = 'R', help_heading = cli::sections::INPUT, value_hint = clap::ValueHint::FilePath)]
     regions_file: Option<ClioPath>,
+
+    /// A difficulty category as `NAME=BED` (a plain-text BED); repeat for
+    /// each, in the order a site is tried against them.
+    ///
+    /// The training draw spreads each class's sites over the categories in
+    /// proportion to how often collection met them, positives at least a
+    /// twentieth of the draw in every category, and sites in none are
+    /// `easy`. Without any, the categories are derived from the reads and
+    /// the reference: `low_mappability`, `repeats` and `extreme_gc`. With
+    /// GIAB's stratifications: `low_mappability`
+    /// (`alllowmapandsegdupregions`), `repeats`
+    /// (`AllTandemRepeatsandHomopolymers_slop5`), `extreme_gc`
+    /// (`gclt25orgt65_slop50`) and `other_difficult`
+    /// (`allOtherDifficultregions`).
+    #[arg(long = "difficult-regions", value_name = "NAME=BED", help_heading = cli::sections::INPUT)]
+    difficult_regions: Vec<DifficultRegions>,
 
     /// Model file to write
     #[arg(short = 'o', long = "output", default_value = "models/rastair.rff.mpk.lz4")]
@@ -164,7 +201,11 @@ pub struct TrainModelParams {
 #[derive(Debug, clap::Args)]
 struct ModelParameters {
     /// Number of trees in the random forest
-    #[arg(long = "n-trees", default_value_t = 800)]
+    ///
+    /// Trained on every depth of the grid, a TAPS model of 800 trees made
+    /// 0.0–0.6% fewer SNV errors on HG001 than one of 200, and a 5-base model
+    /// 0.3–0.6% fewer, in files four times the size (275 MB against 69 MB).
+    #[arg(long = "n-trees", default_value_t = 200)]
     #[arg(help_heading = cli::sections::TRAINING)]
     n_trees: usize,
 
@@ -180,20 +221,23 @@ struct ModelParameters {
     #[arg(help_heading = cli::sections::TRAINING)]
     max_depth: usize,
 
-    /// Minimum number of samples required at each leaf. Larger values prevent
-    /// the forest from memorising individual samples, regularising noisy data
-    /// and shrinking the model; use 1 for fully-grown leaves.
-    #[arg(long = "min-samples-leaf", default_value_t = 10)]
+    /// Minimum number of samples required at each leaf. Larger values
+    /// regularise the forest and shrink the model: at 10 the bundled models
+    /// are half the size, for 1–5% more SNV errors on HG001 from 20x up.
+    #[arg(long = "min-samples-leaf", default_value_t = 1)]
     #[arg(help_heading = cli::sections::TRAINING)]
     min_samples_leaf: usize,
 
-    /// Number of positive examples to draw for each SNV model (CpG, de-novo
-    /// CpG, other).
+    /// Number of positive sites to draw for each SNV model (CpG, de-novo
+    /// CpG, other), each with its rows at every training depth, spread over
+    /// the difficulty categories (see `--difficult-regions`).
     #[arg(long = "n-positive", default_value_t = 8_000)]
     #[arg(help_heading = cli::sections::TRAINING)]
     n_positive: usize,
 
-    /// Number of negative examples to draw for each SNV model.
+    /// Number of negative sites to draw for each SNV model, each with its
+    /// rows at every training depth, spread over the difficulty categories in
+    /// proportion to how often collection met them.
     ///
     /// Almost every SNV candidate is a sequencing or conversion artefact, and
     /// the draw should be about as negative-heavy as the candidates a call
@@ -296,7 +340,8 @@ pub fn train_model(params: &TrainModelParams) -> Result<()> {
 
     create_output_dirs(params)?;
 
-    let collected = collect(params, request, seed, None)?;
+    let categories = Categories::load(&params.difficult_regions)?;
+    let collected = collect(params, request, seed, &categories, None)?;
 
     if let Some(dir) = params.export_features.as_ref() {
         info!(dir = %dir.display(), "Exporting features as TSV");
@@ -311,7 +356,7 @@ pub fn train_model(params: &TrainModelParams) -> Result<()> {
         // alts these forests keep, with the engine's features from their
         // clusters.
         let stage1 = MachineLearningParams::with_forests(forests.clone(), None, 1)?;
-        let collected = collect(params, request, seed, Some(&stage1))?;
+        let collected = collect(params, request, seed, &categories, Some(&stage1))?;
         Some(fit(params, request, seed, &collected, "snv_engine_")?)
     } else {
         None
@@ -351,6 +396,7 @@ fn collect(
     params: &TrainModelParams,
     request: SamplingRequest,
     seed: u64,
+    categories: &Categories,
     stage1: Option<&MachineLearning>,
 ) -> Result<Collected> {
     let segmentation = SegmentationParams::default();
@@ -367,100 +413,159 @@ fn collect(
             .wrap_err_with(|| format!("Failed to read {} or the FASTA file", bam.display()))
         })
         .collect::<Result<Vec<_>>>()?;
-    // Each segment is keyed by its index in this list, so the BAMs' samples
-    // are drawn independently even where they share positions.
-    let mut segments: Vec<(usize, ChunkRegion)> = Vec::new();
-    for (source, (bam, readers)) in params.bams.iter().zip(&readers).enumerate() {
-        let before = segments.len();
-        segments.extend(
-            readers
-                .segments(segmentation.segment_max_length, segmentation.segment_overlap)
-                .wrap_err_with(|| format!("Could not fetch segments from {}", bam.display()))?
-                .map(|segment| (source, segment)),
-        );
-        ensure!(segments.len() > before, "No segments found in {}", bam.display());
-    }
-    info!("Processing {} segments to collect training data", segments.len());
-    let mut spans: Vec<ChunkRegion> = segments.iter().map(|(_, segment)| segment.clone()).collect();
-    spans.sort();
-    let truth = Truth::load(params, &covered_regions(&spans)?)?;
-
-    let collector = SegmentCollector { truth: &truth, stage1, request };
-    // Reduced rather than collected: holding every segment's sample until a
-    // final merge would keep `segments x cap` examples alive.
-    let (mut collected, failed_segments) = rayon::ThreadPoolBuilder::new()
+    let pool = rayon::ThreadPoolBuilder::new()
         .thread_name(|idx| format!("training-worker-{idx}"))
         .num_threads(params.threads)
         .start_handler(|idx| trace!(idx, "Starting training worker thread"))
         .exit_handler(|idx| trace!(idx, "Closing training worker thread"))
         .build()
-        .wrap_err("Failed to create thread pool for rayon")?
-        .install(|| {
-            segments
-                .par_iter()
-                .enumerate()
-                .map_init(
-                    || readers.iter().map(SeqairReaders::fork).collect::<Result<Vec<_>>>(),
-                    |forks, (index, (source, segment))| {
-                        let _span =
-                            tracing::info_span!("collect_segment", region = %segment.region)
-                                .entered();
-                        let readers = forks
-                            .as_mut()
-                            .map_err(|e| eyre!("Failed to open readers in worker thread: {e:#}"))?
-                            .get_mut(*source)
-                            .wrap_err("segment of an unknown BAM")?;
-                        collector.segment(
-                            readers,
-                            segment,
-                            &mut ByModel::from_fn(|model| {
-                                KeySource::for_segment(seed, index, model)
-                            }),
-                        )
-                    },
+        .wrap_err("Failed to create thread pool for rayon")?;
+    let mut passes: Vec<Pass> = Vec::new();
+    for (source, (bam, readers)) in params.bams.iter().zip(&readers).enumerate() {
+        let segments: Vec<ChunkRegion> = readers
+            .segments(segmentation.segment_max_length, segmentation.segment_overlap)
+            .wrap_err_with(|| format!("Could not fetch segments from {}", bam.display()))?
+            .collect();
+        ensure!(!segments.is_empty(), "No segments found in {}", bam.display());
+        let reads = seeded_hash(&[seed, as_u64(source)]);
+        // The forests see each depth of the grid as `call` would see a library
+        // of that depth: measured, through the same read filters.
+        let run_depth = |keep: f64| {
+            let mapping = PileupMappingParams {
+                downsample: Downsample::new(reads, keep),
+                ..Default::default()
+            };
+            pool.install(|| RunDepth::measure(readers, mapping))?.wrap_err_with(|| {
+                format!(
+                    "No read of {} passes the filters where its depth is measured",
+                    bam.display()
                 )
-                .map(|result| -> Result<(Collected, usize)> {
-                    Ok(result.map_or_else(
-                        |e| {
-                            warn!(
-                                error = format!("{e:#}"),
-                                "Failed to collect training data from segment"
-                            );
-                            (collector.empty(), 1)
-                        },
-                        |collected| (collected, 0),
-                    ))
-                })
-                .try_reduce(
-                    || (collector.empty(), 0),
-                    |(left, left_failed), (right, right_failed)| {
-                        Ok((merge_collected(left, right)?, left_failed + right_failed))
+            })
+        };
+        let depth = f64::from(run_depth(1.0)?.get());
+        let grid = depth_grid(depth);
+        let run_depths = grid.iter().map(|&keep| run_depth(keep)).collect::<Result<Vec<_>>>()?;
+        info!(
+            bam = %bam.display(),
+            depth,
+            depths = ?run_depths.iter().map(|depth| depth.get()).collect::<Vec<_>>(),
+            "Training at a grid of depths up to the input's"
+        );
+        for segment in segments {
+            for (step, (&keep, &run_depth)) in grid.iter().zip(&run_depths).enumerate() {
+                let pass = as_u64(source * grid.len() + step);
+                passes.push(Pass {
+                    source,
+                    segment: segment.clone(),
+                    downsample: Downsample::new(reads, keep),
+                    run_depth,
+                    row: u32::try_from(pass * ROWS_PER_PASS)
+                        .wrap_err("Too many training passes")?,
+                });
+            }
+        }
+    }
+    info!("Processing {} segment passes to collect training data", passes.len());
+    let mut spans: Vec<ChunkRegion> = passes.iter().map(|pass| pass.segment.clone()).collect();
+    spans.sort();
+    spans.dedup();
+    let truth = Truth::load(params, &covered_regions(&spans)?)?;
+
+    let collector = SegmentCollector {
+        truth: &truth,
+        stage1,
+        request,
+        categories,
+        keys: ByModel::from_fn(|model| SiteKeys::new(seed, model)),
+        rows_per_site: params.bams.len() * usize::try_from(DEPTH_GRID).unwrap_or(usize::MAX),
+    };
+    // Reduced rather than collected: holding every segment's sample until a
+    // final merge would keep `segments x cap` examples alive.
+    let (mut collected, failed_segments) = pool.install(|| {
+        passes
+            .par_iter()
+            .map_init(
+                || readers.iter().map(SeqairReaders::fork).collect::<Result<Vec<_>>>(),
+                |forks, pass| {
+                    let _span =
+                        tracing::info_span!("collect_segment", region = %pass.segment.region)
+                            .entered();
+                    let readers = forks
+                        .as_mut()
+                        .map_err(|e| eyre!("Failed to open readers in worker thread: {e:#}"))?
+                        .get_mut(pass.source)
+                        .wrap_err("segment of an unknown BAM")?;
+                    collector.segment(
+                        readers,
+                        &pass.segment,
+                        pass.downsample,
+                        pass.run_depth,
+                        pass.row,
+                    )
+                },
+            )
+            .map(|result| -> Result<(Collected, usize)> {
+                Ok(result.map_or_else(
+                    |e| {
+                        warn!(
+                            error = format!("{e:#}"),
+                            "Failed to collect training data from segment"
+                        );
+                        (collector.empty(), 1)
                     },
-                )
-        })?;
+                    |collected| (collected, 0),
+                ))
+            })
+            .try_reduce(
+                || (collector.empty(), 0),
+                |(left, left_failed), (right, right_failed)| {
+                    Ok((merge_collected(left, right)?, left_failed + right_failed))
+                },
+            )
+    })?;
 
     // The reduce merged in completion order; finishing makes the sample a
     // function of the seed alone.
     for model in MlModel::ALL {
         collected[model].finish();
     }
+    let forests = if stage1.is_some() { "snv_engine_" } else { "" };
     for (model, data) in collected.iter() {
         let (seen, kept) = (data.seen(), data.kept());
-        let draw = request.draw_from(kept);
+        let sites = data.sites_by_cell();
+        let draw = request.draw_from(data.seen_by_cell(), &sites);
         info!(
             model = model.name(),
-            forests = if stage1.is_some() { "snv_engine_" } else { "" },
-            pool_positive = seen.positive,
-            pool_negative = seen.negative,
-            kept_positive = kept.positive,
-            kept_negative = kept.negative,
-            requested_positive = request.positive,
-            requested_negative = request.negative,
-            draw_positive = draw.positive,
-            draw_negative = draw.negative,
+            forests,
+            pool_positive_rows = seen.positive,
+            pool_negative_rows = seen.negative,
+            kept_positive_rows = kept.positive,
+            kept_negative_rows = kept.negative,
+            requested_positive_sites = request.positive,
+            requested_negative_sites = request.negative,
+            draw_positive_sites = class_total(&draw, Label::Positive),
+            draw_negative_sites = class_total(&draw, Label::Negative),
             rejected = data.rejected(),
             "Collected training examples"
         );
+        for (index, name) in categories.names().iter().enumerate() {
+            let category = Category(u8::try_from(index).unwrap_or(u8::MAX));
+            let at = |label| Cell { label, category }.index();
+            let seen = |label| data.seen_by_cell().get(at(label)).copied().unwrap_or(0);
+            let get = |cells: &[usize], label| cells.get(at(label)).copied().unwrap_or(0);
+            info!(
+                model = model.name(),
+                forests,
+                category = %name,
+                pool_positive_rows = seen(Label::Positive),
+                pool_negative_rows = seen(Label::Negative),
+                kept_positive_sites = get(&sites, Label::Positive),
+                kept_negative_sites = get(&sites, Label::Negative),
+                draw_positive_sites = get(&draw, Label::Positive),
+                draw_negative_sites = get(&draw, Label::Negative),
+                "Collected training examples per category"
+            );
+        }
         ensure!(
             kept.positive >= 2 && kept.negative >= 2,
             "The {} model collected {} positive and {} negative examples ({failed_segments} \
@@ -474,6 +579,48 @@ fn collect(
     Ok(collected)
 }
 
+/// The least depth training draws: below it, too few reads cover a site to
+/// call it.
+const MIN_TRAINING_DEPTH: f64 = 5.0;
+/// Depths each segment is collected at, log-evenly from
+/// [`MIN_TRAINING_DEPTH`] to the input's own.
+const DEPTH_GRID: u32 = 4;
+/// Row numbers one pass gives its site's rows: one per alt base.
+const ROWS_PER_PASS: u64 = 4;
+/// The share of the reads each depth of the grid keeps, shallowest first:
+/// [`DEPTH_GRID`] depths log-evenly from [`MIN_TRAINING_DEPTH`] to the
+/// input's `depth`, or the input alone when it is no deeper than that.
+fn depth_grid(depth: f64) -> Vec<f64> {
+    if depth <= MIN_TRAINING_DEPTH {
+        return vec![1.0];
+    }
+    let least = MIN_TRAINING_DEPTH / depth;
+    let last = f64::from(DEPTH_GRID - 1);
+    (0..DEPTH_GRID).map(|step| least.powf(1.0 - f64::from(step) / last)).collect()
+}
+
+fn as_u64(n: usize) -> u64 {
+    u64::try_from(n).unwrap_or(u64::MAX)
+}
+
+/// [`stable_hash`](crate::utils::stable_hash) of `parts`, so a draw is fixed
+/// by the seed and what it is for.
+fn seeded_hash(parts: &[u64]) -> u64 {
+    let bytes: Vec<u8> = parts.iter().flat_map(|part| part.to_le_bytes()).collect();
+    crate::utils::stable_hash(&bytes)
+}
+
+/// One reading of a segment: a BAM's reads at one depth of the grid.
+struct Pass {
+    source: usize,
+    segment: ChunkRegion,
+    downsample: Downsample,
+    /// The depth `downsample` leaves the run at.
+    run_depth: RunDepth,
+    /// The first of the row numbers this pass gives a site's rows.
+    row: u32,
+}
+
 /// Turns one segment's candidates into labelled examples.
 struct SegmentCollector<'a> {
     truth: &'a Truth,
@@ -481,20 +628,32 @@ struct SegmentCollector<'a> {
     /// ones the SNV engine scores after them, as in `call --snv-engine`.
     stage1: Option<&'a MachineLearning>,
     request: SamplingRequest,
+    categories: &'a Categories,
+    keys: ByModel<SiteKeys>,
+    /// The most rows one site gives: one per BAM and depth.
+    rows_per_site: usize,
 }
 
 impl SegmentCollector<'_> {
     fn empty(&self) -> Collected {
-        ByModel::from_fn(|model| TrainingData::for_request(feature_count(model), self.request))
+        ByModel::from_fn(|model| {
+            TrainingData::for_request(
+                feature_count(model),
+                self.request,
+                self.categories.len(),
+                self.rows_per_site,
+            )
+        })
     }
 
-    /// Candidates are offered in column order, which together with `keys`
-    /// fixes which of them the reservoirs keep.
+    /// One pass over `segment`, its rows numbered from `row`.
     fn segment(
         &self,
         readers: &mut SeqairReaders,
         segment: &ChunkRegion,
-        keys: &mut ByModel<KeySource>,
+        downsample: Downsample,
+        run_depth: RunDepth,
+        row: u32,
     ) -> Result<Collected> {
         let Some(truth) = self.truth.contigs.get(&segment.contig) else {
             return Ok(self.empty());
@@ -504,22 +663,24 @@ impl SegmentCollector<'_> {
         let cascade = self.stage1.is_some();
         let mapping = PileupMappingParams {
             engine: if cascade { Engine::PairHmm } else { Engine::ColumnsOnly },
+            downsample,
             ..PileupMappingParams::default()
         };
         let SegmentColumns { segment, mut columns, held } =
-            segment_columns(readers, segment, &mapping)?;
+            segment_columns(readers, segment, &mapping, Some(run_depth))?;
         if let Some(stage1) = self.stage1 {
             crate::call::process::score_on_cpu(&mut columns, stage1, |_, _| true)?;
             held.score_snv_clusters(&segment, &mut columns, &mapping);
         }
         let mut collected = self.empty();
-        let mut examples = Examples { collected: &mut collected, contig: &segment.contig, keys };
+        let mut examples =
+            Examples { collected: &mut collected, contig: &segment.contig, keys: &self.keys, row };
         // The overlap columns stay in as neighbours, as in `call`, but only
         // the core offers candidates: the neighbouring segment offers the rest.
         map_surrounding(&mut columns, |before, column, after| {
             if segment.is_core(column.pos)
                 && self.truth.claims(&segment.contig, column.pos.as_u64())
-                && let Err(error) = self.snvs(truth, &mut examples, before, column, after)
+                && let Err(error) = self.snvs(truth, &mut examples, &segment, before, column, after)
             {
                 warn!(
                     error = format!("{error:#}"),
@@ -534,6 +695,7 @@ impl SegmentCollector<'_> {
         &self,
         truth: &ContigTruth,
         examples: &mut Examples<'_>,
+        segment: &Segment,
         before: Option<&PileupMetrics>,
         column: &PileupMetrics,
         after: Option<&PileupMetrics>,
@@ -551,7 +713,10 @@ impl SegmentCollector<'_> {
                 alt_base,
             });
             match ml_row(&candidate, before, after) {
-                Ok((model, row)) => examples.add(model, &row, label, pos)?,
+                Ok((model, row)) => {
+                    let category = self.categories.of(segment, column);
+                    examples.add(model, &row, label, category, pos, alt_base)?;
+                }
                 Err(Unscored::NoFeatures(model)) => examples.collected[model].reject(),
                 Err(Unscored::PreMl) => {}
             }
@@ -564,18 +729,36 @@ impl SegmentCollector<'_> {
 struct Examples<'a> {
     collected: &'a mut Collected,
     contig: &'a SmolStr,
-    keys: &'a mut ByModel<KeySource>,
+    keys: &'a ByModel<SiteKeys>,
+    /// The pass's first row number.
+    row: u32,
 }
 
 impl Examples<'_> {
-    fn add(&mut self, model: MlModel, row: &Array2<f32>, in_truth: bool, pos: u64) -> Result<()> {
-        let row = row.as_slice().wrap_err("Feature row is not contiguous")?;
+    fn add(
+        &mut self,
+        model: MlModel,
+        row: &Array2<f32>,
+        in_truth: bool,
+        category: Category,
+        pos: u64,
+        alt: Base,
+    ) -> Result<()> {
+        let values = row.as_slice().wrap_err("Feature row is not contiguous")?;
+        let alt_row = match alt {
+            Base::A => 0,
+            Base::C => 1,
+            Base::G => 2,
+            Base::T | Base::Unknown => 3,
+        };
         self.collected[model].add_example(
-            row,
+            values,
             Label::of(in_truth),
+            category,
             self.contig.clone(),
             pos,
-            &mut self.keys[model],
+            self.row.saturating_add(alt_row),
+            self.keys[model],
         )
     }
 }
@@ -746,7 +929,7 @@ fn fit_model(
 ) -> Result<(RandomForest, PlattScaling)> {
     info!(seed, examples = data.len(), "Training model");
 
-    let reservoir::Split { train, holdout } = reservoir::split(data, request, seed)?;
+    let reservoir::Split { train, holdout } = reservoir::split(data, request)?;
     let train_positives = train.labels.iter().filter(|&&l| l == Label::Positive.weight()).count();
     info!(
         training = train.labels.len(),
@@ -983,6 +1166,23 @@ mod tests {
         Ok(())
     }
 
+    #[hegel::test]
+    fn the_grid_runs_log_evenly_from_the_minimum_depth_to_the_input(tc: hegel::TestCase) {
+        use hegel::generators as gs;
+        let depth = tc.draw(gs::floats::<f64>().min_value(1.0).max_value(200.0));
+        let grid = depth_grid(depth);
+        let close = |a: f64, b: f64| (a - b).abs() <= 1e-9 * b.abs().max(1.0);
+        if depth <= MIN_TRAINING_DEPTH {
+            assert_eq!(grid, vec![1.0]);
+            return;
+        }
+        assert_eq!(grid.len(), usize::try_from(DEPTH_GRID).unwrap());
+        assert!(close(grid.first().unwrap() * depth, MIN_TRAINING_DEPTH), "{grid:?} at {depth}");
+        assert!(close(*grid.last().unwrap(), 1.0), "{grid:?}");
+        let ratios: Vec<f64> = grid.windows(2).map(|w| w[1] / w[0]).collect();
+        assert!(ratios.iter().all(|&r| r > 1.0 && close(r, ratios[0])), "{grid:?}");
+    }
+
     /// Every positional but the last is a BAM, so one or several parse the
     /// same way.
     #[test]
@@ -1030,9 +1230,15 @@ mod tests {
 
         let mut readers = call.segments.pileup_readers()?;
         let segment = readers.segments(10_000, 0)?.next().wrap_err("no segment")?;
+        let depth = |mapping| RunDepth::measure(&readers, mapping);
+        let (trained_at, called_at) =
+            (depth(PileupMappingParams::default())?, depth(call.pileup_mapping())?);
+        assert_eq!(trained_at, called_at);
         let training =
-            segment_columns(&mut readers, &segment, &PileupMappingParams::default())?.columns;
-        let calling = segment_columns(&mut readers, &segment, &call.pileup_mapping())?.columns;
+            segment_columns(&mut readers, &segment, &PileupMappingParams::default(), trained_at)?
+                .columns;
+        let calling =
+            segment_columns(&mut readers, &segment, &call.pileup_mapping(), called_at)?.columns;
 
         let training: HashMap<_, _> = training.iter().map(|column| (column.pos, column)).collect();
         let mut compared = 0;
@@ -1051,7 +1257,7 @@ mod tests {
     #[test]
     fn the_defaults_are_the_bundled_recipe() {
         let params = model_parameters(&[]);
-        assert_eq!((params.max_features, params.max_depth, params.min_samples_leaf), (4, 40, 10));
+        assert_eq!((params.max_features, params.max_depth, params.min_samples_leaf), (4, 40, 1));
         assert_eq!(params.sampling_request(), ByLabel { positive: 8_000, negative: 200_000 });
     }
 
@@ -1108,9 +1314,17 @@ mod tests {
     /// `--export-features` is joined against VCFs, whose positions are 1-based.
     #[test]
     fn exported_features_carry_1_based_positions() -> Result<()> {
-        let mut data = TrainingData::for_request(2, SamplingRequest { positive: 1, negative: 1 });
-        let mut keys = KeySource::for_segment(0, 0, MlModel::Cpg);
-        data.add_example(&[0.5, 1.5], Label::Positive, "chr1".into(), 99, &mut keys)?;
+        let mut data =
+            TrainingData::for_request(2, SamplingRequest { positive: 1, negative: 1 }, 1, 1);
+        data.add_example(
+            &[0.5, 1.5],
+            Label::Positive,
+            Category(0),
+            "chr1".into(),
+            99,
+            0,
+            SiteKeys::new(0, MlModel::Cpg),
+        )?;
         let dir = tempfile::tempdir()?;
         export_features_tsv(&data, "cpg", &["a", "b"], dir.path())?;
         let tsv = std::fs::read_to_string(dir.path().join("cpg_features.tsv"))?;
@@ -1130,6 +1344,9 @@ mod tests {
             truth: &truth,
             stage1: None,
             request: model_parameters(&[]).sampling_request(),
+            categories: &Categories::Derived,
+            keys: ByModel::from_fn(|model| SiteKeys::new(0, model)),
+            rows_per_site: 1,
         };
         let mut params = ReaderParams::test_data();
         params.regions = Some(crate::utils::CliRegionInput::from_region(
@@ -1138,13 +1355,12 @@ mod tests {
         let offered = |max_length: u64, overlap: u64| -> Result<u64> {
             let mut readers = params.pileup_readers()?;
             let segments: Vec<ChunkRegion> = readers.segments(max_length, overlap)?.collect();
+            let depth = RunDepth::measure(&readers, PileupMappingParams::default())?
+                .wrap_err("no read covers the test BAM")?;
             let mut offered = 0;
-            for (index, segment) in segments.iter().enumerate() {
-                let collected = collector.segment(
-                    &mut readers,
-                    segment,
-                    &mut ByModel::from_fn(|model| KeySource::for_segment(0, index, model)),
-                )?;
+            for segment in &segments {
+                let collected =
+                    collector.segment(&mut readers, segment, Downsample::default(), depth, 0)?;
                 offered += collected.iter().map(|(_, data)| data.seen().negative).sum::<u64>();
             }
             Ok(offered)
@@ -1171,16 +1387,18 @@ mod tests {
                 truth: &truth,
                 stage1,
                 request: model_parameters(&[]).sampling_request(),
+                categories: &Categories::Derived,
+                keys: ByModel::from_fn(|model| SiteKeys::new(0, model)),
+                rows_per_site: 1,
             };
             let mut readers = params.pileup_readers()?;
             let segments: Vec<ChunkRegion> = readers.segments(100_000, 0)?.collect();
+            let depth = RunDepth::measure(&readers, PileupMappingParams::default())?
+                .wrap_err("no read covers the test BAM")?;
             let mut offered = 0;
-            for (index, segment) in segments.iter().enumerate() {
-                let collected = collector.segment(
-                    &mut readers,
-                    segment,
-                    &mut ByModel::from_fn(|model| KeySource::for_segment(0, index, model)),
-                )?;
+            for segment in &segments {
+                let collected =
+                    collector.segment(&mut readers, segment, Downsample::default(), depth, 0)?;
                 offered += collected.iter().map(|(_, data)| data.seen().negative).sum::<u64>();
             }
             Ok(offered)

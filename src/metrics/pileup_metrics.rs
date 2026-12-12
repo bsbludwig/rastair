@@ -216,9 +216,12 @@ impl PileupMetrics {
         TapsContext::of(self).in_cpg()
     }
 
-    /// A read reaches this column.
+    /// A read reaches this column, or the pair-HMM scored reads for an indel
+    /// anchored here (a strand-merged allele's column has no pileup of its
+    /// own).
     pub fn covered(&self) -> bool {
         self.pos_metrics.depth > 0
+            || self.indel_data.as_ref().is_some_and(|data| data.scored.is_some())
     }
 
     /// The CpG side `base` takes here: beside its reference neighbours, or
@@ -298,6 +301,10 @@ pub struct PositionMetrics {
     pub mapq: RootMeanSquare,
     /// Number of reads with mapping quality 0
     pub mapq0: u32,
+    /// The run's depth (`process::RunDepth`), which the model's read counts
+    /// are taken relative to; 0 when no read passed the filters where it is
+    /// measured.
+    pub expected_depth: f32,
     /// Entropy of the surrounding region
     pub region_entropy: f64,
     /// Estimated genotype, set once the alts are called
@@ -319,6 +326,7 @@ impl PositionMetrics {
             baseq,
             mapq,
             mapq0,
+            expected_depth: 0.0,
             region_entropy,
             genotype: None,
             methylated: Methylated::default(),
@@ -520,7 +528,7 @@ mod size_tests {
     fn pileup_metrics_stays_small() {
         let size = std::mem::size_of::<PileupMetrics>();
         assert_eq!(
-            size, 616,
+            size, 624,
             "PileupMetrics is {size} bytes. If that is deliberate, measure what it costs \
              (chr12:20–30 Mb, `--gpu -@ 8`, user CPU and peak RSS) and update this number."
         );

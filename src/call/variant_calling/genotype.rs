@@ -103,7 +103,11 @@ impl PileupMetrics {
         let log10 = verdict.genotype_likelihoods(&events, |event| {
             self.alt_here(scores, called, event).is_none() && verdict.is_called(event)
         })?;
-        Some(AltLikelihoods { alts: scored.iter().map(|&(index, _)| index).collect(), log10 })
+        Some(AltLikelihoods {
+            alts: scored.iter().map(|&(index, _)| index).collect(),
+            log10,
+            phase_linked: false,
+        })
     }
 
     /// The alts marked `called`, by their 1-based index.
@@ -301,6 +305,24 @@ pub struct EstimatedGenotype {
     pub source: GenotypeSource,
 }
 
+impl EstimatedGenotype {
+    pub(crate) fn revise_hom_alt(&mut self, log10: GenotypeLikelihoods) -> bool {
+        let (GenotypeTag::HomAlt(alt), GenotypeSource::Engine(source)) =
+            (self.genotype, &mut self.source)
+        else {
+            return false;
+        };
+        if source.alts.as_ref() != [alt] {
+            return false;
+        }
+        self.genotype = GenotypeTag::RefHet(alt);
+        self.quality = log10.quality(GtAllele::Ref, GtAllele::Alt(NonZeroU8::MIN));
+        source.log10 = log10;
+        source.phase_linked = true;
+        true
+    }
+}
+
 /// What a genotype was estimated from.
 #[derive(Debug, Clone)]
 pub enum GenotypeSource {
@@ -326,6 +348,8 @@ impl GenotypeSource {
 pub struct AltLikelihoods {
     pub alts: SmallVec<NonZeroU8, 2>,
     pub log10: GenotypeLikelihoods,
+    /// Independent marker evidence revised the first-pass homozygote.
+    pub(crate) phase_linked: bool,
 }
 
 impl AltLikelihoods {
@@ -428,7 +452,7 @@ mod tests {
     #[test]
     fn a_linked_snv_the_reads_cannot_place_is_a_low_quality_call() {
         use crate::call::{
-            pair_hmm::{Allele, Cluster, Event, HaplotypeScores, ReadScores, fixtures::NO},
+            pair_hmm::{Allele, Cluster, Event, HaplotypeScores, ReadScores, row4},
             pileup::indels::IndelAllele,
         };
         use std::sync::Arc;
@@ -441,16 +465,10 @@ mod tests {
         ];
         let cluster = Cluster::new(events.into_iter().collect()).expect("a cluster");
         // By haplotype: reference, deletion, SNV, both.
-        let both = ReadScores::new(
-            None,
-            MappingQuality::from_byte(60),
-            [-9.0, -4.5, -9.0, 0.0, NO, NO, NO, NO],
-        );
-        let other = ReadScores::new(
-            None,
-            MappingQuality::from_byte(60),
-            [0.0, -4.5, 0.0, -4.5, NO, NO, NO, NO],
-        );
+        let both =
+            ReadScores::new(None, MappingQuality::from_byte(60), row4([-9.0, -4.5, -9.0, 0.0]));
+        let other =
+            ReadScores::new(None, MappingQuality::from_byte(60), row4([0.0, -4.5, 0.0, -4.5]));
         let reads: Vec<_> = std::iter::repeat_n(both, 6).chain(std::iter::once(other)).collect();
         site.snv_scores =
             Some(Arc::new(HaplotypeScores::new(cluster, reads.into()).expect("scores")));
@@ -524,7 +542,7 @@ mod tests {
     #[hegel::test]
     fn the_genotype_is_the_likeliest_of_its_likelihoods(tc: TestCase) {
         use crate::call::{
-            pair_hmm::{Allele, Cluster, Event, HaplotypeScores, ReadScores, fixtures::NO},
+            pair_hmm::{Allele, Cluster, Event, HaplotypeScores, ReadScores, row4},
             pileup::indels::IndelAllele,
         };
         use std::sync::Arc;
@@ -546,7 +564,7 @@ mod tests {
         let reads: Vec<_> = rows
             .into_iter()
             .map(|[a, b, c, d]| {
-                ReadScores::new(None, MappingQuality::from_byte(60), [a, b, c, d, NO, NO, NO, NO])
+                ReadScores::new(None, MappingQuality::from_byte(60), row4([a, b, c, d]))
             })
             .collect();
         site.snv_scores =

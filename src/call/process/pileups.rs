@@ -5,7 +5,8 @@
 //!
 //! 1. The column loop scores only the indel clusters and keeps each
 //!    sub-segment's engine (`PileupGuard::into_inner`) in [`HeldReads`],
-//!    returned with the columns by `call::segment_columns`.
+//!    used by `placements` to jointly score compatible OT/OB placements
+//!    and returned with the columns by `call::segment_columns`.
 //! 2. `process_segment` scores every alt with the model's top-level forests.
 //! 3. [`HeldReads::score_snv_clusters`] scores, as pair-HMM substitution
 //!    events, the alts whose first score is at least `CASCADE_MIN_SCORE`
@@ -39,16 +40,17 @@ use crate::{
         pair_hmm::{Event, MAX_EVENTS},
         pileup::from_seqair::{
             CandidateFloor, ClusterContext, ClusterPass, ColumnDraft, ColumnScratch,
-            DenovoNeighbour, SnvCluster, SnvColumn, cascade_events, cluster_candidates,
-            cluster_chains, flush_clusters, plain_reference_column, score_cluster, snv_clusters,
+            DenovoNeighbour, Reach, SnvCluster, SnvColumn, cascade_events, cluster_candidates,
+            cluster_chains, events_reach, flush_clusters, plain_reference_column, score_cluster,
+            snv_clusters,
         },
         require_tags::TagRequirement,
         variant_calling::{IndelParams, VariantCallingParams},
     },
     metrics::{PileupMetrics, entropy::SlidingEntropy},
     sequence::{
-        ByteBudget, ChunkRegion, IndexDepth, RastairReadExtras, ReferenceWindow, Segment,
-        SeqairReaders,
+        ByteBudget, ChunkRegion, Downsample, IndexDepth, Mapq0Coverage, RastairReadExtras,
+        ReferenceWindow, Segment, SeqairReaders,
     },
 };
 use color_eyre::eyre::{Result, WrapErr as _};
@@ -82,6 +84,9 @@ pub struct PileupMappingParams {
     pub uncovered_cpgs: UncoveredCpgs,
     /// Score the pair-HMM on the GPU.
     pub gpu: bool,
+    /// The share of read pairs loaded; training lowers it to see its library
+    /// at other depths.
+    pub downsample: Downsample,
 }
 
 /// Whether the column loop runs the pair-HMM.
@@ -146,18 +151,80 @@ pub struct HeldReads {
     /// The region's depth, for the phasing depth guard. A read crossing a
     /// sub-segment boundary counts once per sub-segment.
     pub depth: IndexDepth,
+    /// The depth of every covered column of the region, kept or not.
+    pub column_depths: DepthHistogram,
+}
+
+/// How many covered columns had each depth. The kept columns alone would be a
+/// biased sample of a region: the ones kept for an alt gather where coverage
+/// is unusual, and reference CpGs are GC-rich, which a library may cover
+/// unevenly.
+#[derive(Debug, Default)]
+pub struct DepthHistogram(Vec<u32>);
+
+impl DepthHistogram {
+    /// Depths beyond this count as this, so that a pile-up of reads in a
+    /// satellite cannot grow the histogram without bound.
+    const MAX_DEPTH: usize = 1 << 16;
+
+    pub fn add(&mut self, depth: usize) {
+        if depth == 0 {
+            return;
+        }
+        let depth = depth.min(Self::MAX_DEPTH);
+        if self.0.len() <= depth {
+            self.0.resize(depth + 1, 0);
+        }
+        if let Some(count) = self.0.get_mut(depth) {
+            *count = count.saturating_add(1);
+        }
+    }
+
+    /// Add `other`'s columns to these.
+    pub fn merge(&mut self, other: &Self) {
+        if self.0.len() < other.0.len() {
+            self.0.resize(other.0.len(), 0);
+        }
+        for (count, &more) in self.0.iter_mut().zip(&other.0) {
+            *count = count.saturating_add(more);
+        }
+    }
+
+    /// The depth at index `n / 2` of the `n` covered columns' sorted depths.
+    pub fn median(&self) -> Option<u32> {
+        let total: u64 = self.0.iter().map(|&count| u64::from(count)).sum();
+        let mut seen = 0;
+        for (depth, &count) in self.0.iter().enumerate() {
+            seen += u64::from(count);
+            if seen > total / 2 {
+                return u32::try_from(depth).ok();
+            }
+        }
+        None
+    }
+}
+
+impl FromIterator<u32> for DepthHistogram {
+    fn from_iter<I: IntoIterator<Item = u32>>(depths: I) -> Self {
+        let mut histogram = Self::default();
+        for depth in depths {
+            histogram.add(depth as usize);
+        }
+        histogram
+    }
 }
 
 struct HeldPart {
     engine: PileupEngine<RastairReadExtras>,
     /// First and last position of the sub-segment's kept columns.
     columns: RangeInclusive<Pos0>,
-    /// Its indel chains, with the events the indel pass scored: an SNV
-    /// cluster near one takes them as context.
-    indel_chains: Vec<IndelChain>,
+    /// Position chains provide the indel context for nearby SNVs.
+    snv_context: Vec<IndelChain>,
+    /// Placement must retain every candidate scored together in a tandem tract.
+    placement_chains: Vec<IndelChain>,
 }
 
-/// An indel cluster's columns, by position, and the events scored over them.
+/// A chain's columns and the events admitted for that chain.
 struct IndelChain {
     positions: Vec<Pos0>,
     events: SmallVec<Event, MAX_EVENTS>,
@@ -184,7 +251,7 @@ impl HeldReads {
                 columns.get(lo..hi).unwrap_or_default(),
             );
             let indel_chains = part
-                .indel_chains
+                .snv_context
                 .into_iter()
                 .map(|IndelChain { positions, events }| SnvCluster {
                     columns: positions
@@ -255,13 +322,14 @@ pub fn get_pileups_held(
 
     // Install the reference window so compute() can do mismatch inference.
     let customize = readers.inner_mut().customize_mut();
-    customize.reference = Some(ref_window);
+    customize.reference = Some(ref_window.clone());
     customize.read_flags = params.read_flags.clone();
     customize.pairing = params.pairing();
     customize.min_mapq = params.quality.min_mapq;
     customize.tag_requirement = params.require_tags.clone();
     customize.strand_source = params.strand_source();
     customize.read_masking = params.read_masking.clone();
+    customize.downsample = params.downsample;
 
     let depth_limit = params.max_coverage.depth_limit();
 
@@ -305,7 +373,11 @@ pub fn get_pileups_held(
     let leaf_bin_len = readers.leaf_bin_len().unwrap_or(1).max(1);
     let mut last_bin = None;
 
+    // Each sub-segment's MAPQ 0 reads, for the columns it owns: a read
+    // overlapping two sub-segments is fetched, and counted, by both.
+    let mut mapq0 = Vec::with_capacity(seqair_segments.len());
     for seqair_seg in &seqair_segments {
+        readers.inner_mut().customize_mut().mapq0.clear();
         // Fetch BAM records + FASTA into PileupEngine (compute() runs here).
         // Under `Engine::PairHmm` each sub-segment's store is kept in `held` for
         // the SNV engine, so the region's reads are all in memory at once;
@@ -324,6 +396,7 @@ pub fn get_pileups_held(
         // Indel columns are scored once the sub-segment's columns are all
         // drafted, so the haplotype window knows the variants around them.
         let sub_segment_start = columns.kept.len();
+        let owned_from = seqair_seg.core_span().start.max(start);
         while let Some(col) = guard.pileups() {
             let pos = col.pos().as_u64();
             if !region.contains(pos) {
@@ -337,6 +410,7 @@ pub fn get_pileups_held(
                 held.depth.covered_bases += bin_end.saturating_sub(bin_start.max(region.start));
             }
             columns.reach(pos)?;
+            held.column_depths.add(col.depth());
             if let Some(neighbour) =
                 plain_reference_column(&col, &segment, params, columns.previous)
             {
@@ -352,24 +426,76 @@ pub fn get_pileups_held(
         }
 
         let pending_indels = std::mem::take(&mut columns.pending_indels);
+        let reach = Reach::Tract { reference: &ref_window, floor: params.indel_floor };
+        let base_at = |pos| segment.base_at(pos);
+        // By position, since an event's anchor may need a column inserted,
+        // which moves every later index.
+        let mut chains: Vec<(Vec<Pos0>, SmallVec<Event, MAX_EVENTS>)> =
+            cluster_chains(&columns.kept, &pending_indels, reach)
+                .into_iter()
+                .map(|chain| {
+                    let chain = || chain.iter().filter_map(|&i| columns.kept.get(i));
+                    let events = cluster_candidates(chain(), params.indel_floor, base_at);
+                    (chain().map(|column| column.pos).collect(), events)
+                })
+                .collect();
+        let pending_positions: Vec<Pos0> =
+            pending_indels.iter().filter_map(|&i| columns.kept.get(i).map(|p| p.pos)).collect();
+        for (positions, events) in &mut chains {
+            // An event with no column for its record would only take reads
+            // from the spellings it merged (an anchor left-normalised out of
+            // the sub-segment).
+            let mut kept = SmallVec::new();
+            for event in events.drain(..) {
+                if columns.indel_anchor(event.anchor, sub_segment_start, owned_from)? {
+                    positions.push(event.anchor);
+                    kept.push(event);
+                }
+            }
+            *events = kept;
+            positions.sort_unstable();
+            positions.dedup();
+        }
         let pileup_metrics = &mut columns.kept;
+        let index_of = |pileups: &[PileupMetrics], pos: &Pos0| {
+            let sub_segment = pileups.get(sub_segment_start..).unwrap_or_default();
+            sub_segment.binary_search_by_key(pos, |p| p.pos).ok().map(|i| i + sub_segment_start)
+        };
+        let pending_indels: Vec<usize> =
+            pending_positions.iter().filter_map(|pos| index_of(pileup_metrics, pos)).collect();
         let context = ClusterContext::new(
             guard.store(),
             &segment,
             params,
             pileup_metrics.get(sub_segment_start..).unwrap_or_default(),
         );
-        let mut indel_chains = Vec::new();
-        for chain in cluster_chains(pileup_metrics, &pending_indels) {
-            let columns = chain.iter().filter_map(|&i| pileup_metrics.get(i));
-            let events = cluster_candidates(columns, params.indel_floor);
+        let mut placement_chains = Vec::new();
+        for (positions, events) in chains {
+            let chain: Vec<usize> =
+                positions.iter().filter_map(|pos| index_of(pileup_metrics, pos)).collect();
+            let Some(reach) = events_reach(&events) else { continue };
             if params.engine == Engine::PairHmm {
-                let positions = chain.iter().filter_map(|&i| pileup_metrics.get(i).map(|p| p.pos));
-                indel_chains
-                    .push(IndelChain { positions: positions.collect(), events: events.clone() });
+                placement_chains.push(IndelChain { positions, events: events.clone() });
             }
+            let spanning = guard.records_overlapping(*reach.start(), *reach.end());
             let pass = ClusterPass::Indels;
-            score_on(pileup_metrics, chain, chain, events, pass, &guard, &context, &mut scratch);
+            score_cluster(pileup_metrics, &chain, events, pass, spanning, &context, &mut scratch);
+        }
+        // The SNV pass takes its indel context by position: tracts join an
+        // indel's spellings, which an SNV's context does not need.
+        // shortcut: these chains see the strands' spellings, not the allele
+        // they merge into (twins this far apart are not one chain, and a
+        // merged allele's inserted column is no pending indel), so an SNV
+        // beside a strand-merged indel is scored against its spellings;
+        // carry the indel pass's events over if SNVs there turn out wrong.
+        let mut indel_chains = Vec::new();
+        if params.engine == Engine::PairHmm {
+            for chain in cluster_chains(pileup_metrics, &pending_indels, Reach::Position) {
+                let columns = chain.iter().filter_map(|&i| pileup_metrics.get(i));
+                let events = cluster_candidates(columns.clone(), params.indel_floor, base_at);
+                let positions = columns.map(|p| p.pos).collect();
+                indel_chains.push(IndelChain { positions, events });
+            }
         }
         // Before the next sub-segment's reads are loaded: a launch's prepared
         // reads held across that load cost 100 MB at 73x, and almost every
@@ -383,14 +509,43 @@ pub fn get_pileups_held(
         {
             held.parts.push(HeldPart {
                 columns: first.pos..=last.pos,
-                indel_chains,
+                snv_context: indel_chains,
+                placement_chains,
                 engine: guard.into_inner(),
             });
+        } else {
+            drop(guard);
         }
+        let core = seqair_seg.core_span();
+        mapq0.push((core.start..=core.last, readers.inner_mut().customize_mut().mapq0.take()));
     }
 
-    let kept = columns.finish(region.end)?;
+    let mut kept = columns.finish(region.end)?;
+    count_mapq0(&mut kept, &mapq0);
+    placements::rescore(readers, &segment, &mut kept, &held, params)?;
     Ok((segment, kept, held))
+}
+
+/// Set every column's [`PositionMetrics::expected_depth`] to the run's
+/// depth; without one it stays 0.
+///
+/// [`PositionMetrics::expected_depth`]: crate::metrics::PositionMetrics::expected_depth
+pub fn set_expected_depth(columns: &mut [PileupMetrics], run: Option<super::RunDepth>) {
+    let Some(run) = run else { return };
+    for column in columns {
+        column.pos_metrics.expected_depth = run.get();
+    }
+}
+
+/// Add each column's MAPQ 0 reads that the read filter kept out: the store
+/// holds none of them, so the column could not count them itself.
+fn count_mapq0(kept: &mut [PileupMetrics], parts: &[(RangeInclusive<Pos0>, Mapq0Coverage)]) {
+    for column in kept {
+        if let Some((_, coverage)) = parts.iter().find(|(core, _)| core.contains(&column.pos)) {
+            let mapq0 = &mut column.pos_metrics.mapq0;
+            *mapq0 = mapq0.saturating_add(coverage.at(column.pos));
+        }
+    }
 }
 
 /// A region's columns, in ascending position, each kept or rejected as soon as
@@ -487,6 +642,35 @@ impl<'s> Columns<'s> {
         self.previous = Some(neighbour);
     }
 
+    /// Whether a kept column at or after `from` is at `anchor` to write an
+    /// indel record, after inserting one where there was none: a
+    /// strand-merged allele can sit where no read's alignment put an indel.
+    /// Only from `owned_from`, the sub-segment's first position, after any
+    /// column the sub-segment before kept, to its last kept column: later
+    /// ones are still to come. A merged allele can lie left of every kept
+    /// column, as its spellings are right of it.
+    fn indel_anchor(&mut self, anchor: Pos0, from: usize, owned_from: Pos0) -> Result<bool> {
+        let before = from.checked_sub(1).and_then(|i| self.kept.get(i)).map(|p| p.pos);
+        let sub_segment = self.kept.get(from..).unwrap_or_default();
+        let Some(last) = sub_segment.last() else { return Ok(false) };
+        if anchor < owned_from || before.is_some_and(|pos| anchor <= pos) || anchor > last.pos {
+            return Ok(false);
+        }
+        let at = match sub_segment.binary_search_by_key(&anchor, |p| p.pos) {
+            Ok(i) => i + from,
+            Err(i) => {
+                // The region entropy is an SNV feature, and this column has no alts.
+                let column = ColumnDraft::indel_anchor(anchor, self.segment)?.finish(0.0)?;
+                self.kept.insert(i + from, column);
+                i + from
+            }
+        };
+        if let Some(column) = self.kept.get_mut(at) {
+            column.indel_data.get_or_insert_default();
+        }
+        Ok(true)
+    }
+
     /// Move on to the column at `pos`, first giving each reference CpG before
     /// it that no read reaches a column of its own.
     fn reach(&mut self, pos: u64) -> Result<()> {
@@ -536,11 +720,44 @@ impl<'s> Columns<'s> {
     }
 }
 
+mod placements;
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::sequence::ReaderParams;
     use color_eyre::eyre::Result;
+
+    #[hegel::test]
+    fn the_median_is_the_middle_covered_depth(tc: hegel::TestCase) {
+        use hegel::generators as gs;
+        let n = tc.draw(gs::integers::<usize>().max_value(40));
+        let depths: Vec<u32> =
+            (0..n).map(|_| tc.draw(gs::integers::<u32>().max_value(80))).collect();
+        let mut covered: Vec<u32> = depths.iter().copied().filter(|&depth| depth > 0).collect();
+        covered.sort_unstable();
+        let histogram: DepthHistogram = depths.into_iter().collect();
+        assert_eq!(histogram.median(), covered.get(covered.len() / 2).copied());
+    }
+
+    #[test]
+    fn every_column_expects_the_run_depth() -> Result<()> {
+        use crate::call::tests::utils::{ReadLine, create_pileups};
+        use Base::*;
+        let reference = vec![A, C, G];
+        let read = ReadLine { bases: reference.clone(), strand: seqair_types::Strand::OT };
+        let (segment, pileups) = create_pileups(reference, vec![read]);
+        let mut columns =
+            pileups.iter().map(|pileup| pileup.metrics(&segment)).collect::<Result<Vec<_>>>()?;
+        let expected = |columns: &[PileupMetrics]| -> Vec<f32> {
+            columns.iter().map(|column| column.pos_metrics.expected_depth).collect()
+        };
+        set_expected_depth(&mut columns, None);
+        assert_eq!(expected(&columns), [0.0; 3]);
+        set_expected_depth(&mut columns, super::super::RunDepth::new(30.0));
+        assert_eq!(expected(&columns), [30.0; 3]);
+        Ok(())
+    }
 
     #[test]
     fn test_reading_bounds() -> Result<()> {

@@ -36,6 +36,7 @@ fn count_bed_lines() -> Result<()> {
 
     assert_snapshot!(call.stderr(), @r#"
     [TIME] INFO rastair: Rastair is free for research use. For commercial use, please refer to https://github.com/bsbludwig/rastair/blob/v2.3.0-rc1/LICENSE.txt or contact enquiries@innovation.ox.ac.uk
+    [TIME] INFO rastair::call: Measured the run's median depth depth=20.0
     [TIME] INFO rastair::runtime::partial_output: Wrote BED output file="-"
     [TIME] INFO rastair: Call finished [DURATION]
     "#);
@@ -65,6 +66,7 @@ fn count_vcf_lines() -> Result<()> {
 
     assert_snapshot!(call.stderr(), @r#"
     [TIME] INFO rastair: Rastair is free for research use. For commercial use, please refer to https://github.com/bsbludwig/rastair/blob/v2.3.0-rc1/LICENSE.txt or contact enquiries@innovation.ox.ac.uk
+    [TIME] INFO rastair::call: Measured the run's median depth depth=20.0
     [TIME] INFO rastair::runtime::partial_output: Wrote VCF output file="-"
     [TIME] INFO rastair: Call finished [DURATION]
     "#);

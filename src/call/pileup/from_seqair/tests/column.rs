@@ -1,4 +1,5 @@
 use super::*;
+use seqair_types::BaseQuality;
 
 /// Overlap dedup keeps one read per fragment, and the rule can keep the
 /// mate that does *not* span the indel. The fragment's indel evidence must
@@ -25,6 +26,7 @@ fn a_dropped_mate_does_not_take_the_fragments_indel_with_it() {
             mapq: 60,
             cigar: vec![CigarOp::new(CigarOpType::Match, 6)],
             mate_pos: 2,
+            mate_tid: 0,
         },
         TestRead {
             qname: b"pair".to_vec(),
@@ -39,6 +41,7 @@ fn a_dropped_mate_does_not_take_the_fragments_indel_with_it() {
                 CigarOp::new(CigarOpType::Match, 4),
             ],
             mate_pos: 0,
+            mate_tid: 0,
         },
     ];
 
@@ -594,7 +597,7 @@ fn rescued_partner_masking_is_consistent_across_passes() {
 /// Mates that agree on every base: the later one goes, whichever way round
 /// the pair is.
 #[test]
-fn dedup_matches_the_old_rule_when_mates_agree() {
+fn dedup_matches_the_name_collector_when_mates_agree() {
     for (a_flags, b_flags) in [(OT_FIRST, OT_SECOND), (OB_SECOND, OB_FIRST)] {
         let reads = vec![
             TestRead::matching(b"pair", 2, 8, Base::A, a_flags),
@@ -604,11 +607,10 @@ fn dedup_matches_the_old_rule_when_mates_agree() {
     }
 }
 
-/// Mates that disagree at the overlapped base. Which one survives depends
-/// on which is second in the template — the case the single-pass rewrite
-/// had to get right without seeing the pair as a unit.
+/// Mates that disagree at the overlapped base at equal qualities: read 1's
+/// base is counted, whichever mate comes first in the column.
 #[test]
-fn dedup_matches_the_old_rule_when_mates_disagree() {
+fn dedup_matches_the_name_collector_when_mates_disagree() {
     for (a_flags, b_flags) in [(OT_FIRST, OT_SECOND), (OT_SECOND, OT_FIRST)] {
         let reads = vec![
             TestRead::matching(b"pair", 2, 8, Base::A, a_flags),
@@ -618,11 +620,30 @@ fn dedup_matches_the_old_rule_when_mates_disagree() {
     }
 }
 
+/// Mates that disagree at the overlapped base at different qualities: the
+/// base of higher quality is counted, whichever mate is read 1 and whichever
+/// comes first in the column.
+#[test]
+fn disagreeing_mates_count_the_base_of_higher_quality() {
+    for (a_flags, b_flags) in [(OT_FIRST, OT_SECOND), (OT_SECOND, OT_FIRST)] {
+        for (a_qual, b_qual, alt_counted) in [(40, 12, false), (12, 40, true)] {
+            let reads = vec![
+                ref_read(b"pair", 2, 8, a_flags).with_qual(a_qual),
+                ref_read(b"pair", 6, 8, b_flags).with_base_at(0, Base::T).with_qual(b_qual),
+            ];
+            let (column, _) = column_with_scratch(&reads, &dedup_params(), 6);
+            assert_eq!(column.pos_metrics.depth, 1);
+            assert_eq!(column.alt(Base::T).is_some(), alt_counted);
+            assert_same_as_name_collector(&reads, REF, &dedup_params());
+        }
+    }
+}
+
 /// A mate that fails base quality, mapping quality, or read-end masking at
 /// the shared column never forms a pair there, so the other one survives
 /// even though both cover the position.
 #[test]
-fn dedup_matches_the_old_rule_when_one_mate_is_filtered() {
+fn dedup_matches_the_name_collector_when_one_mate_is_filtered() {
     let params = dedup_params();
     let low_baseq = vec![
         TestRead::matching(b"pair", 2, 8, Base::A, OT_FIRST),
@@ -651,7 +672,7 @@ fn dedup_matches_the_old_rule_when_one_mate_is_filtered() {
 /// A deletion in one mate: at the deleted positions it has no base, so no
 /// pair forms and the other mate stands alone.
 #[test]
-fn dedup_matches_the_old_rule_across_a_deletion() {
+fn dedup_matches_the_name_collector_across_a_deletion() {
     let mut with_del = TestRead::matching(b"pair", 6, 8, Base::A, OT_SECOND);
     with_del.cigar = vec![
         CigarOp::new(CigarOpType::Match, 2),
@@ -667,7 +688,7 @@ fn dedup_matches_the_old_rule_across_a_deletion() {
 /// An insertion in one mate — the anchor base is still a normal
 /// observation, and the pair must resolve there like any other column.
 #[test]
-fn dedup_matches_the_old_rule_across_an_insertion() {
+fn dedup_matches_the_name_collector_across_an_insertion() {
     let mut with_ins = TestRead::matching(b"pair", 6, 8, Base::A, OT_SECOND);
     with_ins.cigar = vec![
         CigarOp::new(CigarOpType::Match, 2),
@@ -679,10 +700,10 @@ fn dedup_matches_the_old_rule_across_an_insertion() {
 }
 
 /// The exact edges of the overlap: the pair meets on one base only, at the
-/// last position of the left mate. This is where the half-open/inclusive
-/// mix-up in the overlap interval showed up on real data.
+/// last position of the left mate, where a half-open and an inclusive
+/// overlap interval differ.
 #[test]
-fn dedup_matches_the_old_rule_at_the_overlap_boundaries() {
+fn dedup_matches_the_name_collector_at_the_overlap_boundaries() {
     // Left mate covers 2..=9, right mate 9..=16: they share exactly base 9.
     let reads = vec![
         TestRead::matching(b"pair", 2, 8, Base::A, OT_FIRST),
@@ -701,7 +722,7 @@ fn dedup_matches_the_old_rule_at_the_overlap_boundaries() {
 /// Several pairs at one column, interleaved, some agreeing and some not —
 /// the pending-drop bookkeeping has to keep them apart.
 #[test]
-fn dedup_matches_the_old_rule_for_interleaved_pairs() {
+fn dedup_matches_the_name_collector_for_interleaved_pairs() {
     let reads = vec![
         TestRead::matching(b"p1", 2, 8, Base::A, OT_FIRST),
         TestRead::matching(b"p2", 3, 8, Base::A, OB_FIRST),
@@ -718,7 +739,7 @@ fn dedup_matches_the_old_rule_for_interleaved_pairs() {
 /// mate's aligned base there, so it must dedup against it — which is why
 /// the mate-overlap interval is widened by the overhang.
 #[test]
-fn dedup_matches_the_old_rule_for_a_rescued_soft_clip() {
+fn dedup_matches_the_name_collector_for_a_rescued_soft_clip() {
     // REF has a CpG at 5 (C) / 6 (G). The left mate covers it directly; the
     // right mate's clipped T projects back onto the C.
     let mut clipped = TestRead::matching(b"pair", 6, 3, Base::G, OT_SECOND);
@@ -831,4 +852,242 @@ fn a_fragment_whose_mates_disagree_keeps_one_read() {
     ];
     let (pm, _) = column_with_scratch(&disagree, &dedup_params(), 7);
     assert_eq!(pm.pos_metrics.depth, 1);
+}
+
+/// Two overlapping mates' readings of one column they share, and what the
+/// column counts of them.
+#[derive(Debug)]
+struct SharedColumn {
+    /// As the store is given them.
+    reads: Vec<TestRead>,
+    pos: u32,
+    /// Each mate's base and quality at `pos`, and whether it is read 1.
+    readings: [(Base, u8, bool); 2],
+}
+
+/// A pair over [`REF`] whose mates overlap: the left one at 2, the right
+/// one starting at 2 to 9, eight bases each, either strand's flags either
+/// way round, listed either way. At a shared column each mate reads any
+/// base at any stored quality, a missing one included; every other base
+/// is the reference's at Q40.
+#[hegel::composite]
+fn shared_column(tc: &hegel::TestCase) -> SharedColumn {
+    use hegel::generators as gs;
+    let right = tc.draw(gs::integers::<u32>().min_value(2).max_value(9));
+    let pos = tc.draw(gs::integers::<u32>().min_value(right).max_value(9));
+    let (left_flags, right_flags) = tc.draw(gs::sampled_from(
+        [
+            (OT_FIRST, OT_SECOND),
+            (OT_SECOND, OT_FIRST),
+            (OB_SECOND, OB_FIRST),
+            (OB_FIRST, OB_SECOND),
+        ]
+        .as_slice(),
+    ));
+    let base = || tc.draw(gs::sampled_from([Base::A, Base::C, Base::G, Base::T].as_slice()));
+    let qual = || tc.draw(gs::integers::<u8>());
+    let mut readings = [(base(), qual(), false), (base(), qual(), false)];
+    let mut reads = Vec::new();
+    for ((start, flags), reading) in
+        [(2, left_flags), (right, right_flags)].into_iter().zip(&mut readings)
+    {
+        let at = usize::try_from(pos - start).expect("inside the read");
+        let mut read = ref_read(b"pair", start, 8, flags).with_base_at(at, reading.0);
+        read.quals[at] = reading.1;
+        reading.2 = flags & 0x40 != 0;
+        reads.push(read);
+    }
+    if tc.draw(gs::booleans()) {
+        reads.reverse();
+    }
+    SharedColumn { reads, pos, readings }
+}
+
+/// A shared column counts one base of a pair: the one both mates read, or
+/// of two different ones the base of higher quality, read 1's when the
+/// qualities are equal. A base below the quality floor is not read at all.
+#[hegel::test(test_cases = crate::pinned::cases(1000))]
+fn a_pair_counts_one_base_at_a_shared_column(tc: hegel::TestCase) {
+    let case = tc.draw(shared_column());
+    let params = dedup_params();
+    let (pm, _) = column_with_scratch(&case.reads, &params, case.pos);
+    let kept: Vec<(Base, u8, bool)> = case
+        .readings
+        .into_iter()
+        .filter(|&(_, q, _)| params.quality.keeps_base(BaseQuality::from_byte(q)))
+        .collect();
+    let expected = match kept.as_slice() {
+        [] => None,
+        [(base, ..)] => Some(*base),
+        [(a, qa, a_first), (b, qb, _)] => Some(match qa.cmp(qb) {
+            _ if a == b => *a,
+            Ordering::Greater => *a,
+            Ordering::Less => *b,
+            Ordering::Equal if *a_first => *a,
+            Ordering::Equal => *b,
+        }),
+        _ => unreachable!("two mates"),
+    };
+    let mut counted: Vec<(Base, u32)> = std::iter::once((pm.reference_base, pm.ref_metrics.depth))
+        .chain(pm.alts.iter().map(|alt| (alt.base, alt.metrics.depth)))
+        .filter(|&(_, depth)| depth > 0)
+        .collect();
+    counted.sort_unstable_by_key(|&(base, _)| format!("{base:?}"));
+    assert_eq!(counted, expected.map(|base| (base, 1)).into_iter().collect::<Vec<_>>());
+}
+
+/// A pair over [`REF`] whose mates share the column at `pos`, each mate
+/// with its own strand flags, MAPQ, length, leading soft clip, and base
+/// (`N` included) and quality at `pos`: every attribute a read adds to a
+/// column can differ between them. One mate is read 1 and the other read 2,
+/// facing each other or the same way. The mates start anywhere, the same
+/// base included, and are listed either way.
+#[derive(Debug)]
+struct DistinctMates {
+    reads: Vec<TestRead>,
+    pos: u32,
+}
+
+#[hegel::composite]
+fn distinct_mates(tc: &hegel::TestCase) -> DistinctMates {
+    use hegel::generators as gs;
+    let int = |low: u32, high: u32| tc.draw(gs::integers::<u32>().min_value(low).max_value(high));
+    let last = u32::try_from(REF.len()).expect("a short reference") - 1;
+    let left = int(0, last);
+    let left_end = int(left, last);
+    let right = int(left, left_end);
+    let right_end = int(right, last);
+    let pos = int(right, left_end.min(right_end));
+    let flags = tc.draw(gs::sampled_from(
+        [
+            (OT_FIRST, OT_SECOND),
+            (OT_SECOND, OT_FIRST),
+            (OB_SECOND, OB_FIRST),
+            (OB_FIRST, OB_SECOND),
+            // One orientation for both mates, of one strand or of two.
+            (65, 129),
+            (113, 177),
+            (OT_FIRST, OB_SECOND),
+            (OT_SECOND, OB_FIRST),
+        ]
+        .as_slice(),
+    ));
+    let mut reads: Vec<TestRead> = [(left, left_end, flags.0), (right, right_end, flags.1)]
+        .into_iter()
+        .map(|(start, end, flags)| {
+            let len = usize::try_from(end - start + 1).expect("a short read");
+            let at = usize::try_from(pos - start).expect("inside the read");
+            let base = tc.draw(gs::sampled_from(
+                [Base::A, Base::C, Base::G, Base::T, Base::Unknown].as_slice(),
+            ));
+            let mut read = ref_read(b"pair", start, len, flags)
+                .with_base_at(at, base)
+                .with_mapq(tc.draw(gs::integers::<u8>()));
+            read.quals[at] = tc.draw(gs::integers::<u8>());
+            let clip = tc.draw(gs::integers::<usize>().max_value(4));
+            if clip > 0 {
+                read.bases.splice(0..0, std::iter::repeat_n(Base::T, clip));
+                read.quals.splice(0..0, std::iter::repeat_n(40, clip));
+                let clip = CigarOp::new(CigarOpType::SoftClip, u32::try_from(clip).expect("short"));
+                read.cigar.insert(0, clip);
+            }
+            read
+        })
+        .collect();
+    if tc.draw(gs::booleans()) {
+        reads.reverse();
+    }
+    DistinctMates { reads, pos }
+}
+
+/// The column at `pos` of `reads` over [`REF`], as its `Debug`, and the
+/// flags of the reads over it in the order the column holds them; `None`
+/// when the store holds no read there.
+fn column_and_order(
+    reads: &[TestRead],
+    params: &PileupMappingParams,
+    pos: u32,
+) -> Option<(String, Vec<u16>)> {
+    let seg = segment(REF);
+    let store = store_of(reads, params);
+    let last = u32::try_from(REF.len() - 1).expect("a short reference");
+    let mut engine = PileupEngine::new(store.prepare_for_pileup().input, span(0, last));
+    let mut scratch = ColumnScratch::default();
+    while let Some(col) = engine.pileups() {
+        if col.pos().as_u64() == u64::from(pos) {
+            let order = col.alignments().map(|view| view.flags.raw()).collect();
+            let metrics = PileupMetrics::from_seqair(&col, seg.clone(), params, &mut scratch)
+                .expect("a column");
+            return Some((format!("{metrics:?}"), order));
+        }
+    }
+    None
+}
+
+/// A pair adds to a column it shares exactly what the mate whose base it
+/// counts adds alone: its strand, base and mapping quality, position in the
+/// read and the read's length, its neighbouring bases. The counted mate is
+/// the one whose base clears the quality floor and whose MAPQ the minimum,
+/// both drawn; of two, the earlier in the column when the bases agree, else
+/// the one of higher quality, read 1 when the qualities are equal.
+#[hegel::test(test_cases = crate::pinned::cases(1000))]
+fn a_pair_adds_to_a_column_what_its_counted_mate_adds_alone(tc: hegel::TestCase) {
+    use hegel::generators as gs;
+    let case = tc.draw(distinct_mates());
+    let mut params = dedup_params();
+    // Any threshold, the usual ones drawn as often as the rest.
+    let threshold = |usual: u8| {
+        if tc.draw(gs::booleans()) {
+            tc.draw(gs::integers::<u8>().max_value(usual))
+        } else {
+            tc.draw(gs::integers::<u8>())
+        }
+    };
+    params.variant_calling.quality.min_baseq = BaseQuality::from_byte(threshold(40));
+    params.variant_calling.quality.min_mapq = MappingQuality::from_byte(threshold(60));
+    let paired = column_and_order(&case.reads, &params, case.pos);
+    let order = paired.as_ref().map(|(_, order)| order.clone()).unwrap_or_default();
+    let reading = |read: &TestRead| {
+        let clip = read.cigar.first().filter(|op| op.op_type() == CigarOpType::SoftClip);
+        let at = usize::try_from(case.pos - read.pos + clip.map_or(0, |op| op.len()))
+            .expect("inside the read");
+        (read.bases[at], read.quals[at])
+    };
+    let held =
+        |read: &TestRead| MappingQuality::from_byte(read.mapq).at_least(params.quality.min_mapq);
+    let read = |read: &TestRead| {
+        held(read) && params.quality.keeps_base(BaseQuality::from_byte(reading(read).1))
+    };
+    let [a, b] = [&case.reads[0], &case.reads[1]];
+    let counted = match (read(a), read(b)) {
+        (true, false) => a,
+        // Neither counts: the column a mate the store holds makes alone.
+        (false, false) if held(a) => a,
+        (false, false) => b,
+        (false, true) => b,
+        (true, true) => {
+            let ((base_a, qual_a), (base_b, qual_b)) = (reading(a), reading(b));
+            let earlier = |x: &TestRead| order.iter().position(|&f| f == x.flags);
+            match qual_a.cmp(&qual_b) {
+                _ if base_a == base_b => {
+                    if earlier(a) < earlier(b) {
+                        a
+                    } else {
+                        b
+                    }
+                }
+                Ordering::Greater => a,
+                Ordering::Less => b,
+                Ordering::Equal => {
+                    if a.flags & 0x40 != 0 {
+                        a
+                    } else {
+                        b
+                    }
+                }
+            }
+        }
+    };
+    let alone = column_and_order(std::slice::from_ref(counted), &params, case.pos);
+    assert_eq!(paired.map(|(column, _)| column), alone.map(|(column, _)| column));
 }

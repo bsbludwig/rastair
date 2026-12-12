@@ -96,7 +96,7 @@ pub(crate) fn with_indels(
     let scores = HaplotypeScores::new(cluster, reads.into()).expect("reads the haplotypes explain");
     let alleles = scored
         .iter()
-        .map(|allele| IndelAlleleCounts { allele: allele.clone(), total: 6 })
+        .map(|allele| IndelAlleleCounts { allele: allele.clone(), total: 6, strands: default() })
         .collect();
     let counts = IndelCounts { alleles };
     let scored = Some(Scored::new(Arc::new(scores), column.pos));

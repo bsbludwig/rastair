@@ -1,13 +1,39 @@
 //! The compair side: haplotypes built from a cluster's events, reads with their
 //! gap model, and one batched alignment per cluster.
 //!
-//! Gaps are scored by compair's `PcrIndelModel` (GATK's PCR indel model) with
-//! the tandem-repeat gap open floored at Q20. [`prepare`] builds the cluster,
+//! Gaps open at a quality that falls with the repetitions of the tandem run
+//! a read base sits in ([`gap_open_qual`]), the shape of compair's
+//! `PcrIndelModel` but with homopolymers on their own curve, fitted with
+//! `rastair stutter`. A gap's further bases extend at GATK's Q10, except in
+//! dinucleotide runs, where a further whole unit costs the two-unit over
+//! one-unit slip ratio `rastair stutter` measures (`dinucleotide_extension`).
+//! In homopolymers the measured ratio falls from Q10 at 11 repetitions to Q5
+//! at 16, but compair has one extension track for insertions and deletions,
+//! and pricing it there won deletions and lost insertion hets of 10 to 12
+//! repetitions; separate tracks would be the way to try it again.
+//! [`prepare`] builds the cluster,
 //! haplotypes, reads and bands; [`Prepared::align`] runs the CPU kernel and
 //! [`Prepared::push`] / [`Prepared::finish_gpu`] the GPU one, both through
 //! `rows`. In an all-substitution cluster a haplotype carrying a divergent CpG
 //! goes to the kernel twice, once per level (`Levels`), and `rows` writes each
 //! score into its array.
+//!
+//! The kernel aligns reads; what is scored is a [`HaplotypeFragment`], the
+//! mates one molecule produced (mates that register arrive joined into one
+//! read, [`Mates::Joined`], cut into two rows where it is longer than either
+//! mate, see `from_seqair::cluster`). Each mate is its own
+//! kernel row with its own band, and `rows` sums the mates' log likelihoods
+//! per haplotype, which is the fragment's likelihood under that haplotype:
+//! both mates came from the same one. A pair's likelihood then draws the
+//! whole fragment from one of its haplotypes, so a fragment whose mates each
+//! cover one event links them. A row outside the band on every haplotype is
+//! left out of its fragment, which a fragment of one joined read loses
+//! whole; joined rows left out are counted on the thread that scores them
+//! ([`take_unexplained_joined_rows`]).
+//!
+//! The CpG profile (`Conversions::at`) reads a row's base at a window index
+//! from the row's offset, its own indels ignored; a joined read's bases are
+//! read where their mates' alignments place them ([`Placement`]).
 
 use super::{
     Allele, Cluster, Event, HapIdx, HaplotypeScores, MAX_EVENTS, MAX_HAPLOTYPES, ReadScores,
@@ -17,28 +43,227 @@ use crate::{
     vcf::CpgSide,
 };
 use compair::{
-    Band, Betas, ConversionModel, CpgRole, Haplotype, Log10Likelihood, PcrIndelModel, Probability,
-    Read, TapsEmission, Workspace,
+    Band, Betas, ConversionModel, CpgRole, Haplotype, Log10Likelihood, Probability, Read,
+    TapsEmission, Workspace,
 };
 use seqair_types::{Base, BaseQuality, MappingQuality, Pos0, SmallVec, Strand};
-use std::borrow::Cow;
+use std::{borrow::Cow, cell::Cell};
 
-/// GATK's conservative PCR indel model, but with the gap-open quality in a
-/// tandem repeat floored at Q20 rather than Q10: the library's PCR stutter
-/// rate in a long tract.
-const PCR_INDEL_MODEL: PcrIndelModel = PcrIndelModel {
-    gap_open: BaseQuality::from_byte(45),
-    floor: BaseQuality::from_byte(20),
-    rate: 3.0,
-    max_unit: 8,
-    max_repeats: 20,
-};
+/// Gap-open quality outside any tandem run.
+const GAP_OPEN: u8 = 45;
+/// Longest tandem unit looked for.
+const MAX_UNIT: usize = 8;
+/// Repetitions beyond this count as this many.
+const MAX_REPEATS: usize = 20;
 
-/// Gap extension everywhere (GATK's).
+/// How the gap-open quality falls with a tandem run's repetitions `r`:
+/// `GAP_OPEN - exp(r / (rate · ln 2)) + 1`, rounded, at least `floor`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct RepeatCurve {
+    floor: u8,
+    rate: f64,
+}
+
+/// One-unit stutter in homopolymers as `rastair stutter` measures it, the
+/// same within 1–2 Phred on five TAPS and 5base libraries (10x to 73x, 1 ng
+/// to 100 ng): about Q36 per base at 7 repetitions, Q27 at 9. The curve
+/// reaches the floor at 10, where the measured rate is still Q24.5 (Q22.6 at
+/// 11), and the floor is below the measured Q21–22 from 12 on: a floor of 22
+/// cost 0.01 deletion F1 at 26x, for a reason not yet known; pricing two-unit
+/// slips as measured did not stop the loss.
+const HOMOPOLYMER: RepeatCurve = RepeatCurve { floor: 20, rate: 4.4 };
+
+/// Deletions of units of two to [`MAX_UNIT`] bases, fitted to dinucleotides:
+/// one-unit slips as `rastair stutter` measures them, as the per-base open
+/// that the gap's further bases at [`GAP_EXTEND_QUAL`] bring to that rate
+/// (Q32.5 at 4 repetitions, Q20 at 6, Q16 from 7). Insertions slip 3–5 Phred
+/// less often ([`LONGER_UNIT_INSERTIONS`]). Below the old Q20 floor, these
+/// curves removed false whole-unit deletions on seven datasets and made few
+/// indels that are not whole units cheaper.
+const LONGER_UNIT_DELETIONS: RepeatCurve = RepeatCurve { floor: 17, rate: 2.3 };
+const LONGER_UNIT_INSERTIONS: RepeatCurve = RepeatCurve { floor: 21, rate: 2.5 };
+
+/// Which way a read's gap goes against a haplotype.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Gap {
+    Insertion,
+    Deletion,
+}
+
+impl RepeatCurve {
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "rounded and clamped into floor..=GAP_OPEN first"
+    )]
+    fn at(self, repeats: usize) -> BaseQuality {
+        let open = f64::from(GAP_OPEN);
+        let repeats = f64::from(u32::try_from(repeats.min(MAX_REPEATS)).unwrap_or(u32::MAX));
+        let quality = open - (repeats / (self.rate * std::f64::consts::LN_2)).exp() + 1.0;
+        BaseQuality::from_byte(quality.round().max(f64::from(self.floor)).min(open) as u8)
+    }
+}
+
+/// The gap-open quality at a template base inside `repeats` repetitions of a
+/// `unit`-base unit; one repetition is no run.
+pub(crate) fn gap_open_qual(gap: Gap, unit: usize, repeats: usize) -> BaseQuality {
+    match (unit, gap) {
+        (1, _) => HOMOPOLYMER,
+        (_, Gap::Insertion) => LONGER_UNIT_INSERTIONS,
+        (_, Gap::Deletion) => LONGER_UNIT_DELETIONS,
+    }
+    .at(repeats)
+}
+
+/// Each read base's insertion and deletion gap-open quality and the gap
+/// extension of each: the lowest any tandem run through it gives, each run
+/// counted at its primitive unit only (twelve `A`s are a homopolymer, not
+/// also six `AA`s). A read that needs a deletion against a haplotype is one
+/// unit shorter than the template there, and one that needs an insertion one
+/// longer, so the deletion track takes the run's repetitions plus one and the
+/// insertion track minus one: each slip at the template's length, as
+/// `rastair stutter` measures it. A run's extensions
+/// ([`two_unit_extension`]) move its opens by [`open_compensation`], each
+/// direction by its own.
+fn fill_gap_qualities(bases: &[Base], tracks: GapTracks<'_>) {
+    let GapTracks { insertion, deletion, insertion_extension, deletion_extension } = tracks;
+    insertion.fill(gap_open_qual(Gap::Insertion, MAX_UNIT, 1));
+    deletion.fill(gap_open_qual(Gap::Deletion, MAX_UNIT, 1));
+    insertion_extension.fill(GAP_EXTEND_QUAL);
+    deletion_extension.fill(GAP_EXTEND_QUAL);
+    let lower = |track: &mut [BaseQuality], run: &std::ops::Range<usize>, quality: BaseQuality| {
+        for slot in track.iter_mut().take(run.end).skip(run.start) {
+            if quality.as_byte() < slot.as_byte() {
+                *slot = quality;
+            }
+        }
+    };
+    for unit in 1..=MAX_UNIT {
+        let mut i = unit;
+        while i < bases.len() {
+            let same = |k: usize| k.checked_sub(unit).and_then(|j| bases.get(j)) == bases.get(k);
+            if !same(i) {
+                i += 1;
+                continue;
+            }
+            let mut end = i;
+            while end + 1 < bases.len() && same(end + 1) {
+                end += 1;
+            }
+            let run = i - unit..end + 1;
+            let repeats = run.len() / unit;
+            let motif = bases.get(run.start..run.start + unit).unwrap_or_default();
+            let primitive = (1..unit)
+                .filter(|d| unit % d == 0)
+                .all(|d| motif.iter().zip(motif.iter().skip(d)).any(|(a, b)| a != b));
+            if repeats > 1 && primitive {
+                for (open, extension, gap, template) in [
+                    (&mut *insertion, &mut *insertion_extension, Gap::Insertion, repeats - 1),
+                    (&mut *deletion, &mut *deletion_extension, Gap::Deletion, repeats + 1),
+                ] {
+                    let further = two_unit_extension(gap, unit, repeats);
+                    let compensation = open_compensation(unit, further);
+                    lower(
+                        open,
+                        &run,
+                        compensated(gap_open_qual(gap, unit, template), compensation),
+                    );
+                    lower(extension, &run, further);
+                }
+            }
+            i = end + 1;
+        }
+    }
+}
+
+/// The tracks [`fill_gap_qualities`] writes, each as long as the read.
+struct GapTracks<'a> {
+    insertion: &'a mut [BaseQuality],
+    deletion: &'a mut [BaseQuality],
+    insertion_extension: &'a mut [BaseQuality],
+    deletion_extension: &'a mut [BaseQuality],
+}
+
+/// The gap extension at a base of a read's run of `repeats` units of `unit`
+/// bases, for a gap that goes `gap`. A further whole unit of a slip costs
+/// `unit` extensions, and `rastair stutter` measures how much rarer a
+/// two-unit slip is than a one-unit one by the template's repetitions. The
+/// run is looked up as the template of a read two units off it, shorter for a
+/// deletion and longer for an insertion, which is the template exactly where
+/// a further unit is priced, in a two-unit slip. Runs of three or more bases
+/// a unit keep [`GAP_EXTEND_QUAL`].
+fn two_unit_extension(gap: Gap, unit: usize, repeats: usize) -> BaseQuality {
+    let template = match gap {
+        Gap::Deletion => repeats + 2,
+        Gap::Insertion => repeats.saturating_sub(2),
+    };
+    match unit {
+        1 => homopolymer_extension(gap, template),
+        2 => dinucleotide_extension(template),
+        _ => GAP_EXTEND_QUAL,
+    }
+}
+
+/// Two-unit over one-unit slips in homopolymers of `template` repetitions,
+/// per base: `rastair stutter` measures deletions at Q9.7 of one-unit ones
+/// at 11 repetitions, Q8.4 at 12, Q7.2 at 13, Q6.1 at 14 and Q5.5 at 15, and
+/// insertions about a Phred rarer (Q10.3, Q9.1, Q8.1, Q6.8, Q6.3; aaf and
+/// cc6, 26x; a 1 ng library slips 1–2 Phred more, a 73x 100 ng one 1–3
+/// less). The curves fall a Phred a repetition from Q10, deletions from 11
+/// repetitions and insertions from 12, to Q5, half a Phred above the
+/// measurement.
+fn homopolymer_extension(gap: Gap, template: usize) -> BaseQuality {
+    let past = match gap {
+        Gap::Deletion => 21_usize,
+        Gap::Insertion => 22,
+    };
+    let quality = past.saturating_sub(template).clamp(5, GAP_EXTEND_QUAL.as_byte().into());
+    BaseQuality::from_byte(u8::try_from(quality).unwrap_or(GAP_EXTEND_QUAL.as_byte()))
+}
+
+/// Two-unit over one-unit slips in dinucleotide runs of `template`
+/// repetitions, per base: a further whole unit costs two extensions, and
+/// `rastair stutter` measures a two-unit slip at Q10 of a one-unit one at 6
+/// and 7 template repetitions, Q8.7 at 8, Q7.4 at 9 and Q5 from 11 (aaf, cc6
+/// and a 1 ng library; a 100 ng and a 5base library slip 2–3 Phred less),
+/// insertions as deletions within the floor. Shorter runs keep
+/// [`GAP_EXTEND_QUAL`].
+fn dinucleotide_extension(template: usize) -> BaseQuality {
+    BaseQuality::from_byte(match template {
+        ..6 => GAP_EXTEND_QUAL.as_byte(),
+        6..=7 => 5,
+        8..=9 => 4,
+        _ => 3,
+    })
+}
+
+/// Phred added to a run's gap opens so that a one-unit slip (the open, the
+/// unit's further bases at `extension` and the exit at `1 - extension`, as
+/// compair charges them) keeps the chance the open curves were fitted to with
+/// [`GAP_EXTEND_QUAL`].
+#[expect(clippy::cast_precision_loss, reason = "a unit is at most MAX_UNIT")]
+fn open_compensation(unit: usize, extension: BaseQuality) -> f64 {
+    let fitted = f64::from(GAP_EXTEND_QUAL.as_byte());
+    let quality = f64::from(extension.as_byte());
+    let error = |q: f64| 10_f64.powf(-q / 10.0);
+    (unit - 1) as f64 * (fitted - quality)
+        - 10.0 * ((1.0 - error(fitted)) / (1.0 - error(quality))).log10()
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "rounded and clamped into 0..=93 first"
+)]
+fn compensated(open: BaseQuality, compensation: f64) -> BaseQuality {
+    BaseQuality::from_byte((f64::from(open.as_byte()) + compensation).round().clamp(0.0, 93.0) as u8)
+}
+
+/// Gap extension outside homopolymer and dinucleotide runs (GATK's).
 const GAP_EXTEND_QUAL: BaseQuality = BaseQuality::from_byte(10);
 
 /// What a base without a quality (`0xff` in BAM) is scored at.
-const MISSING_QUAL: BaseQuality = BaseQuality::from_byte(20);
+pub const MISSING_QUAL: BaseQuality = BaseQuality::from_byte(20);
 
 /// The methylation level every CpG is scored at: one half makes a converted
 /// and an unconverted read of a CpG cost the same, so the level cancels out
@@ -81,8 +306,43 @@ pub struct HaplotypeRead {
     read: Read,
     /// Window index the read's first base is expected at.
     offset: i32,
-    fragment: Option<FragmentId>,
-    mapq: MappingQuality,
+    mates: Mates,
+}
+
+/// Which reads of a pair one kernel row reads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Mates {
+    /// One read, placed from its first base.
+    One,
+    /// Two overlapping mates joined into one read, placed from its first base
+    /// as the forward mate is, and its bases where the mates' alignments put
+    /// them, sorted by window index.
+    Joined { placements: Vec<Placement>, indels: MateIndels },
+}
+
+/// Whether either mate of a pair has an insertion or deletion in its CIGAR.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MateIndels {
+    Gapless,
+    Indel,
+}
+
+impl MateIndels {
+    fn slot(self) -> usize {
+        match self {
+            Self::Gapless => 0,
+            Self::Indel => 1,
+        }
+    }
+}
+
+/// A joined read's base at a window index, as the alignment of a mate that
+/// reads it puts it there. Bases a mate aligns as inserted or clipped have
+/// none from that mate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Placement {
+    pub window: i32,
+    pub index: usize,
 }
 
 impl HaplotypeRead {
@@ -92,8 +352,6 @@ impl HaplotypeRead {
         quals: &[BaseQuality],
         offset: i32,
         strand: Strand,
-        fragment: Option<FragmentId>,
-        mapq: MappingQuality,
     ) -> Result<Self, compair::Error> {
         let quals: Cow<'_, [BaseQuality]> = if quals.contains(&BaseQuality::UNAVAILABLE) {
             quals
@@ -103,9 +361,99 @@ impl HaplotypeRead {
         } else {
             Cow::Borrowed(quals)
         };
-        let read =
-            Read::with_pcr_indel_model(bases, &quals, &PCR_INDEL_MODEL, GAP_EXTEND_QUAL, strand)?;
-        Ok(Self { read, offset, fragment, mapq })
+        let (mut insertion, mut deletion) = (
+            vec![BaseQuality::UNAVAILABLE; bases.len()],
+            vec![BaseQuality::UNAVAILABLE; bases.len()],
+        );
+        let (mut insertion_extension, mut deletion_extension) = (
+            vec![BaseQuality::UNAVAILABLE; bases.len()],
+            vec![BaseQuality::UNAVAILABLE; bases.len()],
+        );
+        fill_gap_qualities(
+            bases,
+            GapTracks {
+                insertion: &mut insertion,
+                deletion: &mut deletion,
+                insertion_extension: &mut insertion_extension,
+                deletion_extension: &mut deletion_extension,
+            },
+        );
+        let read = Read::with_split_gaps(
+            bases,
+            &quals,
+            &insertion,
+            &deletion,
+            &insertion_extension,
+            &deletion_extension,
+            strand,
+        )?;
+        Ok(Self { read, offset, mates: Mates::One })
+    }
+
+    /// This read as two mates joined, its bases at `placements`.
+    #[must_use]
+    pub fn joined(self, mut placements: Vec<Placement>, indels: MateIndels) -> Self {
+        if !placements.is_sorted() {
+            placements.sort_unstable();
+        }
+        placements.dedup();
+        Self { mates: Mates::Joined { placements, indels }, ..self }
+    }
+
+    /// The base at window index `q`, if the read reaches it. A single read's
+    /// own indels are ignored, as the column's count ignores them. A joined
+    /// read's is the base its mates' alignments put at `q`, none where they
+    /// put different bases there (a mate aligned without the molecule's
+    /// indel misplaces the bases past it).
+    pub(crate) fn base_at(&self, q: i64) -> Option<Base> {
+        let bases = self.read.bases();
+        let Mates::Joined { placements, .. } = &self.mates else {
+            let i = usize::try_from(q - i64::from(self.offset)).ok()?;
+            return bases.get(i).copied();
+        };
+        let q = i32::try_from(q).ok()?;
+        let first = placements.partition_point(|p| p.window < q);
+        let mut at = placements.get(first..)?.iter().take_while(|p| p.window == q);
+        let index = at.next()?.index;
+        if at.next().is_some() {
+            return None;
+        }
+        bases.get(index).copied()
+    }
+}
+
+/// Mates a fragment has at most: a pair's two.
+pub const MAX_MATES: usize = 2;
+
+/// A fragment as the pair-HMM scores it: the mates one molecule produced,
+/// each placed on the window, scored together under every haplotype.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HaplotypeFragment {
+    mates: SmallVec<HaplotypeRead, MAX_MATES>,
+    fragment: Option<FragmentId>,
+    /// The lower of the mates': a pair is mismapped when either mate is.
+    mapq: MappingQuality,
+}
+
+impl HaplotypeFragment {
+    #[must_use]
+    pub fn new(
+        mates: SmallVec<HaplotypeRead, MAX_MATES>,
+        fragment: Option<FragmentId>,
+        mapq: MappingQuality,
+    ) -> Self {
+        Self { mates, fragment, mapq }
+    }
+
+    /// A fragment of one read: a read without a mate over the cluster.
+    #[cfg(test)]
+    #[must_use]
+    pub fn single(read: HaplotypeRead, fragment: Option<FragmentId>, mapq: MappingQuality) -> Self {
+        Self::new(std::iter::once(read).collect(), fragment, mapq)
+    }
+
+    pub fn mates(&self) -> impl Iterator<Item = &HaplotypeRead> {
+        self.mates.iter()
     }
 }
 
@@ -123,12 +471,12 @@ pub fn score(
     reference: &[Base],
     window_start: Pos0,
     events: impl IntoIterator<Item = Event>,
-    reads: Vec<HaplotypeRead>,
+    fragments: Vec<HaplotypeFragment>,
     scratch: &mut HaplotypeScratch,
 ) -> Option<HaplotypeScores> {
     let conversion =
         crate::call::variant_calling::VariantCallingParams::default().conversion_model();
-    prepare(reference, window_start, events, reads, conversion)?.align(scratch)
+    prepare(reference, window_start, events, fragments, conversion)?.align(scratch)
 }
 
 /// Which of a haplotype's scores a kernel haplotype gives.
@@ -152,12 +500,13 @@ pub struct Prepared {
     haplotypes: Vec<Haplotype>,
     /// By kernel haplotype: whose score it is, and which.
     slots: Vec<(HapIdx, Levels)>,
-    reads: Vec<HaplotypeRead>,
+    fragments: Vec<HaplotypeFragment>,
+    /// One per mate, in [`Self::mates`] order.
     bands: Vec<Band>,
     conversion: ConversionModel,
 }
 
-/// Score `reads` against the `reference` window, which starts at genomic
+/// Score `fragments` against the `reference` window, which starts at genomic
 /// `window_start`, and against it with every compatible subset of `events`
 /// applied, each at its own genomic anchor, up to the alignment. An event
 /// that does not fit the window is left out. `None` when no event fits, the
@@ -166,10 +515,10 @@ pub fn prepare(
     reference: &[Base],
     window_start: Pos0,
     events: impl IntoIterator<Item = Event>,
-    reads: Vec<HaplotypeRead>,
+    fragments: Vec<HaplotypeFragment>,
     conversion: ConversionModel,
 ) -> Option<Prepared> {
-    prepare_with(reference, window_start, events, reads, conversion, CpgLevels::Profiled)
+    prepare_with(reference, window_start, events, fragments, conversion, CpgLevels::Profiled)
 }
 
 /// The methylation level a divergent `CpG` is scored at.
@@ -186,7 +535,7 @@ fn prepare_with(
     reference: &[Base],
     window_start: Pos0,
     events: impl IntoIterator<Item = Event>,
-    reads: Vec<HaplotypeRead>,
+    fragments: Vec<HaplotypeFragment>,
     conversion: ConversionModel,
     levels: CpgLevels,
 ) -> Option<Prepared> {
@@ -236,8 +585,13 @@ fn prepare_with(
     let (haplotypes, slots) = if levels == CpgLevels::Profiled && substitutions_only {
         let anchors: SmallVec<usize, MAX_EVENTS> =
             cluster.events().iter().filter_map(window_anchor).collect();
-        let profiled =
-            with_profiled_cpgs(cluster.haplotypes(), &reference, &haplotypes, &anchors, &reads)?;
+        let profiled = with_profiled_cpgs(
+            cluster.haplotypes(),
+            &reference,
+            &haplotypes,
+            &anchors,
+            &fragments,
+        )?;
         cluster.divergent_cpgs = profiled.masks;
         (profiled.kernel, profiled.slots)
     } else {
@@ -245,8 +599,9 @@ fn prepare_with(
         (haplotypes.into(), slots)
     };
 
-    let bands = reads
+    let bands = fragments
         .iter()
+        .flat_map(HaplotypeFragment::mates)
         .map(|read| Band::new(width, read.offset))
         .collect::<Result<Vec<_>, compair::Error>>()
         .inspect_err(|error| {
@@ -261,7 +616,7 @@ fn prepare_with(
     if bands.is_empty() {
         return None;
     }
-    Some(Prepared { cluster, haplotypes, slots, reads, bands, conversion })
+    Some(Prepared { cluster, haplotypes, slots, fragments, bands, conversion })
 }
 
 /// Keeps one haplotype per sequence: the one with the fewest events, the
@@ -313,7 +668,7 @@ fn with_profiled_cpgs(
     reference: &Haplotype,
     haplotypes: &[Haplotype],
     anchors: &[usize],
-    reads: &[HaplotypeRead],
+    fragments: &[HaplotypeFragment],
 ) -> Option<Profiled> {
     let role_at = |haplotype: &Haplotype, q: usize| haplotype.site(q).map(|site| site.cpg);
     // A substitution changes the roles of its own base and its two neighbours.
@@ -339,7 +694,7 @@ fn with_profiled_cpgs(
                 continue;
             }
             mask |= 1 << bit;
-            let counts = Conversions::at(reads, q, role)?;
+            let counts = Conversions::at(fragments, q, role)?;
             let partner = Partner::at(haplotypes, reference, q, role, &counts);
             if let Some(slot) = alone.get_mut(q) {
                 *slot = Probability::new(counts.alone(partner)).ok();
@@ -424,9 +779,10 @@ struct Conversions {
 }
 
 impl Conversions {
-    /// Reads covering window index `q` on the strand that converts `role`,
-    /// a read's own indels ignored. `None` for [`CpgRole::None`].
-    fn at(reads: &[HaplotypeRead], q: usize, role: CpgRole) -> Option<Self> {
+    /// Fragments covering window index `q` on the strand that converts
+    /// `role`, each once, by the first of its mates reaching `q`, a read's
+    /// own indels ignored. `None` for [`CpgRole::None`].
+    fn at(fragments: &[HaplotypeFragment], q: usize, role: CpgRole) -> Option<Self> {
         let side = match role {
             CpgRole::TopC => CpgSide::C,
             CpgRole::BottomG => CpgSide::G,
@@ -437,13 +793,14 @@ impl Conversions {
         let q = i64::try_from(q).ok()?;
         let mut counts =
             Self { converted: 0.0, unconverted: 0.0, converted_base, unconverted_base };
-        for read in reads.iter().filter(|read| read.read.strand() == strand) {
-            let base = usize::try_from(q - i64::from(read.offset))
-                .ok()
-                .and_then(|i| read.read.bases().get(i));
+        for fragment in fragments {
+            let base = fragment
+                .mates()
+                .filter(|mate| mate.read.strand() == strand)
+                .find_map(|mate| mate.base_at(q));
             match base {
-                Some(&b) if b == converted_base => counts.converted += 1.0,
-                Some(&b) if b == unconverted_base => counts.unconverted += 1.0,
+                Some(b) if b == converted_base => counts.converted += 1.0,
+                Some(b) if b == unconverted_base => counts.unconverted += 1.0,
                 _ => {}
             }
         }
@@ -477,8 +834,13 @@ impl Prepared {
         TapsEmission::new(self.conversion, Betas::OfHaplotype(UNKNOWN_BETA))
     }
 
+    /// Every mate of every fragment, in fragment order: the kernel's rows.
+    fn mates(&self) -> impl Iterator<Item = &HaplotypeRead> {
+        self.fragments.iter().flat_map(HaplotypeFragment::mates)
+    }
+
     fn pairs(&self) -> Vec<(&Read, Band)> {
-        self.reads.iter().map(|read| &read.read).zip(self.bands.iter().copied()).collect()
+        self.mates().map(|read| &read.read).zip(self.bands.iter().copied()).collect()
     }
 
     /// The scoring from the alignment on, on the CPU.
@@ -493,7 +855,7 @@ impl Prepared {
     }
 
     fn finish(self, scores: &[Log10Likelihood]) -> Option<HaplotypeScores> {
-        let reads = rows(scores, &self.slots, &self.reads)?;
+        let reads = rows(scores, &self.slots, &self.fragments)?;
         HaplotypeScores::new(self.cluster, reads)
     }
 
@@ -512,7 +874,7 @@ impl Prepared {
         let emission = &self.emission();
         let rows = scores.chunks_exact(self.haplotypes.len().max(1));
         let likelihoods: Vec<Log10Likelihood> = rows
-            .zip(self.reads.iter().zip(&self.bands))
+            .zip(self.mates().zip(&self.bands))
             .flat_map(|(row, (read, &band))| {
                 row.iter().zip(&self.haplotypes).map(move |(score, haplotype)| {
                     score.or_rescore(haplotype, &read.read, emission, band)
@@ -535,23 +897,26 @@ fn band_width(longest_indel: usize) -> u32 {
     width.max(Band::DEFAULT_WIDTH).next_multiple_of(8).min(Band::MAX_WIDTH)
 }
 
-/// One row per read from compair's read-major buffer (read `r` against the
-/// `h`th of `slots` at `r * slots.len() + h`), without the reads outside
-/// the band on every haplotype. `None` when the buffer is not one score per
-/// read and haplotype: it has then lost track of which read is which.
+/// One row per fragment from compair's read-major buffer (mate `r` against
+/// the `h`th of `slots` at `r * slots.len() + h`, the mates in fragment
+/// order): the sum of its mates' rows, without a mate outside the band on
+/// every haplotype, and without the fragments with no mate left. `None` when
+/// the buffer is not one score per mate and haplotype: it has then lost
+/// track of which read is which.
 #[expect(clippy::cast_possible_truncation, reason = "likelihoods are stored as f32")]
 fn rows(
     scores: &[Log10Likelihood],
     slots: &[(HapIdx, Levels)],
-    reads: &[HaplotypeRead],
+    fragments: &[HaplotypeFragment],
 ) -> Option<Box<[ReadScores]>> {
     let haplotypes = slots.len();
+    let mates: usize = fragments.iter().map(|fragment| fragment.mates.len()).sum();
     if haplotypes == 0
         || haplotypes > 2 * MAX_HAPLOTYPES
-        || Some(scores.len()) != reads.len().checked_mul(haplotypes)
+        || Some(scores.len()) != mates.checked_mul(haplotypes)
     {
         tracing::warn!(
-            reads = reads.len(),
+            mates,
             haplotypes,
             scores = scores.len(),
             "The pair-HMM returned a score buffer of the wrong length; this cluster is not \
@@ -559,19 +924,33 @@ fn rows(
         );
         return None;
     }
-    Some(
-        scores
-            .chunks_exact(haplotypes)
-            .zip(reads)
-            .filter(|(row, _)| row.iter().any(|l| l.get().is_finite()))
-            .map(|(row, read)| {
-                let mut scores =
-                    ReadScores::new(read.fragment, read.mapq, [f32::NEG_INFINITY; MAX_HAPLOTYPES]);
+    let mut rows = scores.chunks_exact(haplotypes);
+    let mut unexplained_joined = [0u64; 2];
+    let scored = fragments
+        .iter()
+        .filter_map(|fragment| {
+            let mut scores = ReadScores::new(
+                fragment.fragment,
+                fragment.mapq,
+                [f32::NEG_INFINITY; MAX_HAPLOTYPES],
+            );
+            let mut summed = 0usize;
+            // The mates first: `zip` would take a row past the last mate.
+            for (mate, row) in fragment.mates.iter().zip(rows.by_ref()) {
+                if !row.iter().any(|l| l.get().is_finite()) {
+                    if let Mates::Joined { indels, .. } = mate.mates
+                        && let Some(count) = unexplained_joined.get_mut(indels.slot())
+                    {
+                        *count += 1;
+                    }
+                    continue;
+                }
                 for (&(hap, levels), l) in slots.iter().zip(row) {
                     let l = l.get() as f32;
+                    // The first mate sets the slot; the others add to it.
                     let set = |log10: &mut [f32; MAX_HAPLOTYPES]| {
                         if let Some(slot) = log10.get_mut(hap.index()) {
-                            *slot = l;
+                            *slot = if summed == 0 { l } else { *slot + l };
                         }
                     };
                     match levels {
@@ -583,10 +962,41 @@ fn rows(
                         Levels::Doubled => set(&mut scores.log10_doubled),
                     }
                 }
-                scores
-            })
-            .collect(),
-    )
+                summed += 1;
+            }
+            (summed > 0).then_some(scores)
+        })
+        .collect();
+    UNEXPLAINED_JOINED_ROWS.with(|counts| {
+        let mut sum = counts.get();
+        for (total, n) in sum.iter_mut().zip(unexplained_joined) {
+            *total += n;
+        }
+        counts.set(sum);
+    });
+    Some(scored)
+}
+
+thread_local! {
+    /// Joined rows `rows` left out on this thread because no haplotype
+    /// explains them, by [`MateIndels::slot`], since they were last taken.
+    static UNEXPLAINED_JOINED_ROWS: Cell<[u64; 2]> = const { Cell::new([0; 2]) };
+}
+
+/// The joined rows no haplotype explained on this thread since the last
+/// call, by [`MateIndels::slot`]: a joined read whose mates do not fit one
+/// haplotype's band, whose fragment is then dropped from the cluster. The
+/// thread that scores a cluster, on the CPU or settling a GPU launch, is
+/// the worker that reports its pairs.
+pub fn take_unexplained_joined_rows() -> [u64; 2] {
+    UNEXPLAINED_JOINED_ROWS.take()
+}
+
+/// How many joined rows of pairs `indels` no haplotype explained on this
+/// thread and are not yet taken.
+#[cfg(test)]
+pub fn unexplained_joined_rows(indels: MateIndels) -> u64 {
+    UNEXPLAINED_JOINED_ROWS.get().get(indels.slot()).copied().unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -594,6 +1004,134 @@ mod tests {
     use super::*;
     use crate::call::pair_hmm::{EventIdx, HapIdx, HapPair, fixtures::ALT};
     use crate::call::{test_helpers::pos0, variant_calling::VariantCallingParams};
+
+    #[test]
+    fn a_homopolymer_takes_its_own_curve_at_the_templates_length() {
+        let [insertion, deletion, ..] = gap_qualities(b"CGAAAAAAAAGT");
+        assert_eq!(deletion.get(2..10), Some(&[HOMOPOLYMER.at(9); 8][..]));
+        assert_eq!(insertion.get(2..10), Some(&[HOMOPOLYMER.at(7); 8][..]));
+        assert_eq!(deletion.first(), Some(&BaseQuality::from_byte(GAP_OPEN - 1)));
+    }
+
+    #[test]
+    fn a_dinucleotide_run_takes_the_longer_units_curve() {
+        let [insertion, deletion, ..] = gap_qualities(b"GACACACACACAG");
+        let deletion_open = compensated(
+            LONGER_UNIT_DELETIONS.at(6),
+            open_compensation(2, dinucleotide_extension(7)),
+        );
+        let insertion_open = compensated(
+            LONGER_UNIT_INSERTIONS.at(4),
+            open_compensation(2, dinucleotide_extension(3)),
+        );
+        assert_eq!(deletion.get(1..12), Some(&[deletion_open; 11][..]));
+        assert_eq!(insertion.get(1..12), Some(&[insertion_open; 11][..]));
+    }
+
+    /// The measured homopolymer curve at the repetitions `rastair stutter`
+    /// was fitted on, and the floor beyond.
+    #[test]
+    fn the_homopolymer_curve_falls_to_its_floor_by_ten_repetitions() {
+        let at: Vec<u8> = (5..=11).map(|r| HOMOPOLYMER.at(r).as_byte()).collect();
+        assert_eq!(at, [41, 39, 36, 32, 27, 20, 20]);
+    }
+
+    /// The insertion and deletion gap opens and extensions of a read.
+    fn gap_qualities(read: &[u8]) -> [Vec<BaseQuality>; 4] {
+        let bases: Vec<Base> = read.iter().map(|&b| Base::from(b)).collect();
+        let mut tracks = [(); 4].map(|()| vec![BaseQuality::UNAVAILABLE; bases.len()]);
+        let [insertion, deletion, insertion_extension, deletion_extension] = &mut tracks;
+        fill_gap_qualities(
+            &bases,
+            GapTracks { insertion, deletion, insertion_extension, deletion_extension },
+        );
+        tracks
+    }
+
+    /// Each direction's extension at the first base of runs of `2..=max`
+    /// repetitions of `unit`.
+    fn extensions(unit: &str, max: usize) -> [Vec<u8>; 2] {
+        let at = |r: usize| {
+            let read = format!("G{}T", unit.repeat(r));
+            let [_, _, insertion, deletion] = gap_qualities(read.as_bytes());
+            let first = |track: &[BaseQuality]| track.get(1).expect("a run base").as_byte();
+            (first(&insertion), first(&deletion))
+        };
+        let (insertion, deletion) = (2..=max).map(at).unzip();
+        [insertion, deletion]
+    }
+
+    /// Two-unit slips in dinucleotide runs as `rastair stutter` measures
+    /// them, each direction at the template of a read two units off.
+    #[test]
+    fn a_dinucleotide_run_extends_at_the_measured_two_unit_ratio() {
+        let [insertion, deletion] = extensions("AC", 12);
+        assert_eq!(deletion, [10, 10, 5, 5, 4, 4, 3, 3, 3, 3, 3]);
+        assert_eq!(insertion, [10, 10, 10, 10, 10, 10, 5, 5, 4, 4, 3]);
+    }
+
+    /// Two-unit slips in homopolymers, deletions a repetition before
+    /// insertions, each direction at the template of a read two bases off.
+    #[test]
+    fn a_homopolymer_extends_at_the_measured_two_unit_ratio() {
+        let [insertion, deletion] = extensions("C", 20);
+        let deletion_want: Vec<u8> =
+            (4..=22).map(|t: u8| 21_u8.saturating_sub(t).clamp(5, 10)).collect();
+        let insertion_want: Vec<u8> =
+            (0..=18).map(|t: u8| 22_u8.saturating_sub(t).clamp(5, 10)).collect();
+        assert_eq!(deletion, deletion_want);
+        assert_eq!(insertion, insertion_want);
+        assert_eq!(&deletion[7..14], [10, 9, 8, 7, 6, 5, 5]);
+        assert_eq!(&insertion[12..19], [10, 9, 8, 7, 6, 5, 5]);
+        let [_, _, insertion, deletion] = gap_qualities(b"GCACGTACGT");
+        assert!(insertion.iter().chain(&deletion).all(|&q| q == GAP_EXTEND_QUAL));
+    }
+
+    /// A one-unit slip in a homopolymer or dinucleotide run (open, the
+    /// unit's further bases, exit) keeps the chance the open curves were
+    /// fitted to with the Q10 extension, in each direction, within the half
+    /// Phred that rounding the open leaves. A run's open is never above the
+    /// one outside runs.
+    #[hegel::test]
+    fn a_two_unit_extension_keeps_the_one_unit_slip(tc: hegel::TestCase) {
+        use hegel::generators as gs;
+        let repeats = tc.draw(gs::integers::<usize>().min_value(2).max_value(MAX_REPEATS));
+        let (motif, left, right) = tc.draw(gs::sampled_from(
+            [
+                ("A", "G", "T"),
+                ("C", "A", "G"),
+                ("AC", "G", "T"),
+                ("CA", "G", "T"),
+                ("AG", "C", "T"),
+                ("GA", "C", "T"),
+                ("CT", "A", "G"),
+                ("TG", "A", "C"),
+            ]
+            .as_slice(),
+        ));
+        let unit = motif.len();
+        let read = format!("{left}{}{right}", motif.repeat(repeats));
+        let [insertion, deletion, insertion_extension, deletion_extension] =
+            gap_qualities(read.as_bytes());
+        let phred = |q: BaseQuality| f64::from(q.as_byte());
+        let at = |track: &[BaseQuality]| phred(*track.get(repeats).expect("a run base"));
+        let error = |q: f64| 10_f64.powf(-q / 10.0);
+        #[expect(clippy::cast_precision_loss, reason = "a unit of one or two bases")]
+        let slip = |open: f64, extension: f64| {
+            let further = (unit - 1) as f64;
+            open - 10.0 * (error(extension).powf(further) * (1.0 - error(extension))).log10()
+        };
+        for (open, extension, gap, template) in [
+            (&insertion, &insertion_extension, Gap::Insertion, repeats - 1),
+            (&deletion, &deletion_extension, Gap::Deletion, repeats + 1),
+        ] {
+            let fitted_open = phred(gap_open_qual(gap, unit, template))
+                .min(phred(gap_open_qual(gap, MAX_UNIT, 1)));
+            let fitted = slip(fitted_open, phred(GAP_EXTEND_QUAL));
+            let priced = slip(at(open), at(extension));
+            assert!((fitted - priced).abs() <= 0.5, "{gap:?} at {repeats}: {fitted} vs {priced}");
+        }
+    }
 
     const WINDOW: &[u8] = b"ACGTTAGCATCGGATCCATGACTGATCGGCTAGCTTACGGATCCTAGGCTAAGCTTTTTTTTTTTTTGACTAGCATCGGATCGATCAGCTAGCTGATCGATGCTAGCTAGTC";
 
@@ -612,15 +1150,26 @@ mod tests {
 
     /// A read copied off `haplotype` from `start`, `len` long, at Q30, its own
     /// fragment.
-    fn read_of(haplotype: &[u8], start: usize, len: usize, strand: Strand) -> HaplotypeRead {
+    fn read_of(haplotype: &[u8], start: usize, len: usize, strand: Strand) -> HaplotypeFragment {
+        let fragment = FragmentId::new(u64::try_from(start).expect("fits") + 1);
+        HaplotypeFragment::single(mate_of(haplotype, start, len, strand), fragment, MAPQ)
+    }
+
+    /// One mate copied off `haplotype` from `start`, `len` long, at Q30.
+    fn mate_of(haplotype: &[u8], start: usize, len: usize, strand: Strand) -> HaplotypeRead {
         let slice = &haplotype[start..(start + len).min(haplotype.len())];
         let bases: Vec<Base> = slice.iter().map(|&b| Base::from(b)).collect();
         let quals = vec![BaseQuality::from_byte(30); slice.len()];
         let offset = i32::try_from(start).expect("fits");
-        let fragment = FragmentId::new(u64::try_from(start).expect("fits") + 1);
-        HaplotypeRead::new(&bases, &quals, offset, strand, fragment, MappingQuality::from_byte(60))
-            .expect("a read")
+        HaplotypeRead::new(&bases, &quals, offset, strand).expect("a read")
     }
+
+    /// `mates` as one fragment.
+    fn fragment_of(mates: impl IntoIterator<Item = HaplotypeRead>, id: u64) -> HaplotypeFragment {
+        HaplotypeFragment::new(mates.into_iter().collect(), FragmentId::new(id), MAPQ)
+    }
+
+    const MAPQ: MappingQuality = MappingQuality::from_byte(60);
 
     /// The window with `n` bases of the T run deleted.
     fn alt_window(n: usize) -> Vec<u8> {
@@ -630,7 +1179,7 @@ mod tests {
         w
     }
 
-    fn indels(alleles: &[IndelAllele], reads: &[HaplotypeRead]) -> Option<HaplotypeScores> {
+    fn indels(alleles: &[IndelAllele], reads: &[HaplotypeFragment]) -> Option<HaplotypeScores> {
         let window: Vec<Base> = WINDOW.iter().map(|&b| Base::from(b)).collect();
         let anchor = u32::try_from(anchor()).expect("fits");
         let events = alleles
@@ -651,15 +1200,178 @@ mod tests {
             &[BaseQuality::UNAVAILABLE, BaseQuality::from_byte(30)],
             0,
             Strand::OT,
-            None,
-            MappingQuality::from_byte(60),
         )
         .expect("a read");
         assert_eq!(read.read.base_quals(), [MISSING_QUAL, BaseQuality::from_byte(30)]);
-        assert!(
-            HaplotypeRead::new(&[Base::A], &[], 0, Strand::OT, None, MappingQuality::from_byte(60))
-                .is_err()
+        assert!(HaplotypeRead::new(&[Base::A], &[], 0, Strand::OT).is_err());
+    }
+
+    /// A fragment's row is the sum of its mates' rows: one molecule produced
+    /// both, so a haplotype explains them together.
+    #[test]
+    fn a_fragment_is_the_sum_of_its_mates() {
+        let alt = alt_window(1);
+        let (left, right) = (mate_of(&alt, 10, 60, Strand::OT), mate_of(&alt, 40, 60, Strand::OT));
+        let apart = [fragment_of([left.clone()], 1), fragment_of([right.clone()], 2)];
+        let apart = indels(&[deletion(1)], &apart).expect("scores");
+        let together = indels(&[deletion(1)], &[fragment_of([left, right], 3)]).expect("scores");
+        assert_eq!(apart.reads.len(), 2);
+        assert_eq!(together.reads.len(), 1);
+        assert_eq!(together.reads[0].fragment, FragmentId::new(3));
+        for hap in [HapIdx::REFERENCE, HapIdx::of_event(EventIdx::new(0).expect("event"))] {
+            assert_eq!(
+                together.reads[0].log10_alone(hap),
+                apart.reads[0].log10_alone(hap) + apart.reads[1].log10_alone(hap)
+            );
+        }
+    }
+
+    /// A mate outside the band on every haplotype says nothing and leaves the
+    /// fragment to its other mate; a fragment with no mate left has no row.
+    #[test]
+    fn a_mate_outside_every_band_leaves_its_fragment_to_the_other() {
+        let [reference, alt] =
+            [HapIdx::REFERENCE, HapIdx::of_event(EventIdx::new(0).expect("event"))];
+        let slots = [reference, alt].map(|hap| (hap, Levels::Shared));
+        let fragment = fragment_of(
+            [mate_of(WINDOW, 0, 60, Strand::OT), mate_of(WINDOW, 3, 60, Strand::OT)],
+            1,
         );
+        let scored = |log10: [f64; 4]| {
+            let scores = log10.map(Log10Likelihood::new);
+            rows(&scores, &slots, std::slice::from_ref(&fragment)).expect("rows")
+        };
+        let one = scored([f64::NEG_INFINITY, f64::NEG_INFINITY, -1.0, -2.0]);
+        assert_eq!(one.len(), 1);
+        assert_eq!((one[0].log10_alone(reference), one[0].log10_alone(alt)), (-1.0, -2.0));
+        let both = scored([-1.0, -2.0, -3.0, -5.0]);
+        assert_eq!((both[0].log10_alone(reference), both[0].log10_alone(alt)), (-4.0, -7.0));
+        assert!(scored([f64::NEG_INFINITY; 4]).is_empty());
+    }
+
+    /// A joined row outside the band on every haplotype is left out and
+    /// counted: the fragment loses the whole joined read.
+    #[test]
+    fn an_unexplained_joined_row_is_counted() {
+        let slots = [HapIdx::REFERENCE, HapIdx::of_event(EventIdx::new(0).expect("event"))]
+            .map(|hap| (hap, Levels::Shared));
+        let joined = mate_of(WINDOW, 0, 60, Strand::OT).joined(Vec::new(), MateIndels::Indel);
+        let fragments =
+            [fragment_of([joined], 1), fragment_of([mate_of(WINDOW, 3, 60, Strand::OT)], 2)];
+        let before = unexplained_joined_rows(MateIndels::Indel);
+        let scores = [f64::NEG_INFINITY, f64::NEG_INFINITY, -1.0, -2.0].map(Log10Likelihood::new);
+        let rows = rows(&scores, &slots, &fragments).expect("rows");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].fragment, FragmentId::new(2));
+        assert_eq!(unexplained_joined_rows(MateIndels::Indel), before + 1);
+    }
+
+    /// A joined read's base sits where its placements put it, none where no
+    /// placement reaches or two put different bases.
+    #[test]
+    fn a_joined_reads_bases_sit_at_their_placements() {
+        let read = mate_of(WINDOW, 0, 20, Strand::OT);
+        let at = |window: i32, index: usize| Placement { window, index };
+        let mut placements: Vec<Placement> =
+            (0..12).map(|i| at(i32::try_from(i).expect("fits"), i)).collect();
+        placements.extend((12..20).map(|i| at(i32::try_from(i + 5).expect("fits"), i)));
+        placements.extend([at(17, 12), at(30, 3), at(30, 4)]);
+        let read = read.joined(placements, MateIndels::Gapless);
+        let bases: Vec<Base> = WINDOW[..20].iter().map(|&b| Base::from(b)).collect();
+        for q in 0..12 {
+            assert_eq!(read.base_at(q), Some(bases[usize::try_from(q).expect("fits")]));
+        }
+        for q in 12..17 {
+            assert_eq!(read.base_at(q), None, "window index {q}");
+        }
+        for (i, q) in (12..20).zip(17..25) {
+            assert_eq!(read.base_at(q), Some(bases[i]), "window index {q}");
+        }
+        assert_eq!(read.base_at(25), None);
+        assert_eq!(read.base_at(30), None, "two bases placed at one index");
+        assert_eq!(mate_of(WINDOW, 4, 20, Strand::OT).base_at(23), Some(Base::from(WINDOW[23])));
+    }
+
+    /// Two deletions 13 bp apart on one chromosome, the other the reference,
+    /// and no read reaching both: every fragment's first mate ends between
+    /// them and its second starts there. Read by read, cis `(ref, both)` and
+    /// trans `(del1, del2)` tie, since a mate that does not reach a deletion
+    /// fits the haplotype carrying it for free; fragment by fragment, trans
+    /// has to explain one mate of every carrier fragment with the wrong
+    /// haplotype, and cis wins.
+    #[test]
+    fn mates_each_covering_one_event_link_them() {
+        const FIRST: usize = 30;
+        const SECOND: usize = FIRST + 13;
+        let mut both = WINDOW[..=FIRST].to_vec();
+        both.extend_from_slice(&WINDOW[FIRST + 3..=SECOND]);
+        both.extend_from_slice(&WINDOW[SECOND + 2..]);
+        let window: Vec<Base> = WINDOW.iter().map(|&b| Base::from(b)).collect();
+        let at = |anchor: usize, deleted: &[u8]| Event {
+            anchor: pos0(u32::try_from(anchor).expect("fits")),
+            allele: IndelAllele::Deletion(deleted.iter().map(|&b| Base::from(b)).collect()).into(),
+        };
+        let events = || {
+            [at(FIRST, &WINDOW[FIRST + 1..FIRST + 3]), at(SECOND, &WINDOW[SECOND + 1..SECOND + 2])]
+        };
+        // The first mate ends before the second deletion, the second mate
+        // starts after the first; the carrier's second mate sits two
+        // bases earlier in its own coordinates.
+        let mates = |haplotype: &[u8], shift: usize, i: usize| {
+            let strand = if i.is_multiple_of(2) { Strand::OT } else { Strand::OB };
+            [mate_of(haplotype, i, 39 - i, strand), mate_of(haplotype, 42 - shift + i, 60, strand)]
+        };
+        let id = |i: usize| u64::try_from(i).expect("fits");
+        let fragments: Vec<_> = (0..8)
+            .flat_map(|i| {
+                [
+                    fragment_of(mates(&both, 2, i), 1 + id(i)),
+                    fragment_of(mates(WINDOW, 0, i), 101 + id(i)),
+                ]
+            })
+            .collect();
+        let singles: Vec<_> = fragments
+            .iter()
+            .enumerate()
+            .flat_map(|(i, fragment)| {
+                fragment
+                    .mates()
+                    .cloned()
+                    .enumerate()
+                    .map(move |(j, mate)| fragment_of([mate], 1000 + id(2 * i + j)))
+            })
+            .collect();
+        let [first, second] = [0, 1].map(|i| EventIdx::new(i).expect("event"));
+        let both = HapIdx::of_event(first).index() | HapIdx::of_event(second).index();
+        let cis = HapPair::new(HapIdx::REFERENCE, HapIdx(u8::try_from(both).expect("fits")));
+        let trans = HapPair::new(HapIdx::of_event(first), HapIdx::of_event(second));
+        let pure = |scores: &HaplotypeScores, pair: HapPair| {
+            scores
+                .verdict
+                .pure_scores
+                .iter()
+                .find(|(p, _)| *p == pair)
+                .map(|(_, s)| *s)
+                .expect("a pair")
+        };
+
+        let scratch = &mut HaplotypeScratch::default();
+        let by_read = score(&window, Pos0::ZERO, events(), singles, scratch).expect("scores");
+        assert!(
+            (pure(&by_read, cis) - pure(&by_read, trans)).abs() < 0.01,
+            "{:?}",
+            by_read.verdict
+        );
+
+        let by_fragment = score(&window, Pos0::ZERO, events(), fragments, scratch).expect("scores");
+        assert_eq!(by_fragment.verdict.called_pair(), cis, "{:?}", by_fragment.verdict);
+        assert!(
+            pure(&by_fragment, cis) - pure(&by_fragment, trans) > 2.0,
+            "{:?}",
+            by_fragment.verdict
+        );
+        assert_eq!(by_fragment.verdict.copies_of(first), 1);
+        assert_eq!(by_fragment.verdict.copies_of(second), 1);
     }
 
     /// A reference-length stutter read at a homozygous deletion in a long run
@@ -902,7 +1614,7 @@ mod tests {
         shown: u8,
         i: usize,
         strand: Strand,
-    ) -> HaplotypeRead {
+    ) -> HaplotypeFragment {
         let mut bases = haplotype.to_vec();
         bases[at] = shown;
         let fragment = 1000 + u64::try_from(i).expect("fits");
@@ -913,7 +1625,7 @@ mod tests {
 
     /// The substitution of `alt` at `at` scored over `reads`, with the
     /// divergent `CpG`s profiled or at one half.
-    fn snv(at: usize, alt: u8, reads: &[HaplotypeRead], levels: CpgLevels) -> HaplotypeScores {
+    fn snv(at: usize, alt: u8, reads: &[HaplotypeFragment], levels: CpgLevels) -> HaplotypeScores {
         let window: Vec<Base> = WINDOW.iter().map(|&b| Base::from(b)).collect();
         let event = Event {
             anchor: pos0(u32::try_from(at).expect("fits")),
@@ -1095,5 +1807,54 @@ mod tests {
             .map(|hap| (hap, Levels::Shared));
         assert!(rows(&scores, &slots, &reads).is_none());
         assert_eq!(rows(&[scores[0]; 4], &slots, &reads).map(|r| r.len()), Some(2));
+    }
+
+    /// Two mates anywhere on the window, each copied off the reference or
+    /// the deletion haplotype, on either strand, scored against an indel.
+    #[derive(Debug)]
+    struct TwoMates {
+        mates: [HaplotypeRead; 2],
+        allele: IndelAllele,
+    }
+
+    #[hegel::composite]
+    fn two_mates(tc: &hegel::TestCase) -> TwoMates {
+        use hegel::generators as gs;
+        let alt = alt_window(1);
+        let mate = || {
+            let haplotype: &[u8] = if tc.draw(gs::booleans()) { WINDOW } else { &alt };
+            let start = tc.draw(gs::integers::<usize>().max_value(haplotype.len() - 1));
+            let len = tc.draw(gs::integers::<usize>().min_value(1).max_value(90));
+            let strand = tc.draw(gs::sampled_from([Strand::OT, Strand::OB].as_slice()));
+            mate_of(haplotype, start, len, strand)
+        };
+        let mates = [mate(), mate()];
+        let allele = tc.draw(gs::sampled_from(
+            [deletion(1), deletion(2), insertion("T"), insertion("TT")].as_slice(),
+        ));
+        TwoMates { mates, allele }
+    }
+
+    /// A fragment of two mates scores the sum of the two scored apart, under
+    /// every haplotype; a mate no haplotype explains adds nothing, and with
+    /// neither left the fragment has no row.
+    #[hegel::test(test_cases = crate::pinned::cases(1000))]
+    fn a_fragment_scores_the_sum_of_its_mates_apart(tc: hegel::TestCase) {
+        let TwoMates { mates: [a, b], allele } = tc.draw(two_mates());
+        let apart = [fragment_of([a.clone()], 1), fragment_of([b.clone()], 2)];
+        let apart = indels(std::slice::from_ref(&allele), &apart).expect("scores");
+        let together = indels(&[allele], &[fragment_of([a, b], 3)]).expect("scores");
+        let haplotypes = [HapIdx::REFERENCE, HapIdx::of_event(EventIdx::new(0).expect("event"))];
+        let expected: Option<Vec<f32>> = (!apart.reads.is_empty()).then(|| {
+            haplotypes
+                .iter()
+                .map(|&hap| apart.reads.iter().map(|r| r.log10_alone(hap)).sum())
+                .collect()
+        });
+        let scored: Option<Vec<f32>> = together
+            .reads
+            .first()
+            .map(|r| haplotypes.iter().map(|&hap| r.log10_alone(hap)).collect());
+        assert_eq!(scored, expected);
     }
 }

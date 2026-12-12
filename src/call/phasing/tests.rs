@@ -239,3 +239,73 @@ fn two_blocks_opening_on_one_column_get_distinct_sets() {
     assert_eq!(set(both, SiteKind::Indel), Some(call(1081, 0, 31).set));
     assert_eq!(set(third, SiteKind::Snv), Some(call(1081, 0, 31).set));
 }
+
+// ── the indel review: linked fragments against stutter ─────────────────────
+
+use crate::call::variant_calling::GenotypeTag;
+
+/// An insertion at 1040 between `A/G` hets at 1000 and 1080, over `alt`
+/// fragments whose reads show one more base and `reference` that do not,
+/// each read only `strength` log10 likelier under its own length, as in a
+/// long run. Every fragment shows both markers; the inserted base's
+/// fragments are on the markers' alternate haplotype, or, `spread`, the
+/// fragments alternate between the haplotypes whatever they show.
+fn stutter_segment(alt: u64, reference: u64, strength: f32, spread: bool) -> [PileupMetrics; 3] {
+    use super::fixtures::{NO, column, het, insertion, with_indels};
+    let on_alt = |i: u64| if spread { i % 2 == 1 } else { i <= alt };
+    let marker = |pos| {
+        let reads: Vec<_> = (1..=alt + reference)
+            .map(|i| scored(i, if on_alt(i) { ALT1_READ } else { REF_READ }))
+            .collect();
+        het(pos, A, G, &reads)
+    };
+    let row = |i: u64| {
+        if i <= alt { [-1.0 - strength, -1.0, NO] } else { [-1.0, -1.0 - strength, NO] }
+    };
+    let reads: Vec<_> = (1..=alt + reference).map(|i| scored(i, row(i))).collect();
+    let indel = with_indels(
+        column(1040, A, &[], Some(GenotypeTag::HomRef), &[]),
+        &[insertion(&[T])],
+        &reads,
+    );
+    [marker(1000), indel, marker(1080)]
+}
+
+/// The insertion's genotype before and after phasing, and whether the written
+/// genotype is the likeliest of the record's own likelihoods.
+fn reviewed(mut columns: [PileupMetrics; 3]) -> (GenotypeTag, GenotypeTag, bool) {
+    let genotype = |columns: &[PileupMetrics; 3]| {
+        let [_, indel, _] = columns;
+        let records = &indel.indel_data.as_deref().and_then(|d| d.scored.as_ref())?.records;
+        let (call, score) = records.scored_calls().next()?;
+        let likeliest = score.likelihoods.likeliest().map(|[a, b]| GenotypeTag::from_alleles(a, b));
+        Some((call.genotype, likeliest == Some(call.genotype)))
+    };
+    let (before, _) = genotype(&columns).expect("an indel record");
+    phase_segment(&mut columns, |_| true, DepthScale::SegmentOnly, DEFAULT_MIN_SWITCH_QUALITY);
+    let (after, consistent) = genotype(&columns).expect("an indel record");
+    let [_, indel, _] = &columns;
+    assert!(call_of(indel, SiteKind::Indel).is_none(), "a revised indel stays unphased");
+    (before, after, consistent)
+}
+
+/// Four reads of one base more in twelve, each only weakly so: the reads
+/// alone leave the insertion uncalled. On one haplotype it is a het; spread
+/// over both, as stutter is, it stays uncalled.
+#[test]
+fn reads_of_one_length_on_one_haplotype_call_a_het() {
+    use GenotypeTag::{HomRef, RefHet};
+    let het = RefHet(fixtures::ALT_1);
+    assert_eq!(reviewed(stutter_segment(4, 8, 0.6, false)), (HomRef, het, true));
+    assert_eq!(reviewed(stutter_segment(4, 8, 0.6, true)), (HomRef, HomRef, true));
+}
+
+/// Six reads of one base more in eighteen make a het on their own; spread over
+/// both haplotypes they are stutter, and on one they stay a het.
+#[test]
+fn reads_of_one_length_on_both_haplotypes_are_stutter() {
+    use GenotypeTag::{HomRef, RefHet};
+    let het = RefHet(fixtures::ALT_1);
+    assert_eq!(reviewed(stutter_segment(6, 12, 1.2, true)), (het, HomRef, true));
+    assert_eq!(reviewed(stutter_segment(6, 12, 1.2, false)), (het, het, true));
+}

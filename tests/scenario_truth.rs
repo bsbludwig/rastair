@@ -389,3 +389,55 @@ fn an_insertion_after_a_c_makes_a_cpg_of_it() -> Result<()> {
     ensure!(c.line.contains("CPGnovo") && (beta - 0.75).abs() < 0.25, "{}", c.line);
     Ok(())
 }
+
+/// A deletion of two `AC` units at the start of an `AC` tract that ends in a
+/// methylated CpG, on both haplotypes. The OT reads align it at the tract's
+/// left end; on the OB reads the CpG's `G` reads `A`, which lengthens the
+/// tract by one unit, and they align it at the right end with no mismatch.
+/// Both spellings are one event, called once, as the left-aligned `1/1`,
+/// however far apart the tract puts them: from 12 units on they are more than
+/// `CLUSTER_GAP` apart.
+#[hegel::test(test_cases = pinned::cases(4))]
+fn a_tract_event_spelt_at_both_ends_is_called_once(tc: TestCase) {
+    use hegel::generators as gs;
+    check_tract_event_called_once(tc.draw(gs::integers::<usize>().min_value(12).max_value(35)));
+}
+
+/// [`a_tract_event_spelt_at_both_ends_is_called_once`] at the shortest tract
+/// whose two spellings no position rule would chain.
+#[test]
+fn a_tract_event_spelt_at_both_ends_of_12_units_is_called_once() {
+    check_tract_event_called_once(12);
+}
+
+fn check_tract_event_called_once(units: usize) {
+    use utils::scenario::{Hap, Scenario, Strand};
+    const TRACT: usize = 200;
+    let mut tract = b"TAA".to_vec();
+    tract.extend(b"AC".repeat(units));
+    tract.extend(b"GTATG");
+    let mut scenario = Scenario::new(1000)
+        .reference_at(TRACT - 3, &tract)
+        .deletion(TRACT - 1, 4, Hap::One)
+        .deletion(TRACT + 2 * units - 4, 4, Hap::Two)
+        .methylated(Hap::One)
+        .methylated(Hap::Two);
+    for left in (TRACT - 60..=TRACT - 10).step_by(10) {
+        scenario =
+            scenario.pairs(Hap::One, Strand::Top, left, 2).pairs(Hap::Two, Strand::Bottom, left, 2);
+    }
+    let vcf = call_scenario(&scenario, &["--vcf-all-fields"]).expect("rastair call");
+    let indels: Vec<(usize, String, Vec<String>, Option<String>)> = vcf_content_lines(&vcf)
+        .map(|line| Record::parse(line).expect("a VCF record"))
+        .filter(Record::is_indel)
+        .map(|record| {
+            let genotype = format_field(&record.line, "GT").map(str::to_owned);
+            (record.pos, record.reference, record.alts, genotype)
+        })
+        .collect();
+    assert_eq!(
+        indels,
+        [(TRACT, "AACAC".to_owned(), vec!["A".to_owned()], Some("1/1".to_owned()))],
+        "{units} units\n{vcf}"
+    );
+}

@@ -14,11 +14,6 @@ fn record_at(vcf: &str, pos: usize) -> Option<&str> {
         .find(|line| line.split('\t').nth(1) == Some(&pos))
 }
 
-/// An INFO value of a VCF data line, by key.
-fn info_field<'a>(line: &'a str, key: &str) -> Option<&'a str> {
-    line.split('\t').nth(7)?.split(';').find_map(|entry| entry.strip_prefix(key)?.strip_prefix('='))
-}
-
 fn integers(value: &str) -> Result<Vec<u32>> {
     value
         .split(',')
@@ -66,6 +61,37 @@ fn indel_depth_counts_reads_over_one_event_of_a_cluster() -> Result<()> {
             (u32::try_from(over)?, [0, u32::try_from(over)?].as_slice()),
             "DP and AD at {pos} must count the {over} reads over its deletion: {line}"
         );
+    }
+    Ok(())
+}
+
+/// The read filter keeps MAPQ 0 reads out of every column, but `MQ0` still
+/// counts them, as a column counts them when `-q 0` lets them in: the reads of
+/// one haplotype, all MAPQ 0, end on the base before the second SNV.
+#[test]
+fn mq0_counts_the_reads_the_mapq_filter_leaves_out() -> Result<()> {
+    const LAST: usize = 349;
+    const AFTER: usize = 350;
+    const UNPLACED: u32 = 6;
+    let scenario = Scenario::new(800)
+        .mapq(Hap::Two, 0)
+        .reference_at(LAST, b"TT")
+        .hom(LAST, b'A')
+        .hom(AFTER, b'A');
+    // Hap Two's first reads cover 250..=349; Hap One's 260..=359.
+    let scenario = scenario
+        .pairs(Hap::One, Strand::Top, 260, 6)
+        .pairs(Hap::One, Strand::Bottom, 260, 6)
+        .pairs(Hap::Two, Strand::Top, 250, 3)
+        .pairs(Hap::Two, Strand::Bottom, 250, 3);
+    for mapq in ["1", "0"] {
+        let vcf = call_scenario(&scenario, &["-q", mapq, "--vcf-info-fields", "MQ0"])?;
+        for (pos, unplaced) in [(LAST, UNPLACED), (AFTER, 0)] {
+            let line = record_at(&vcf, pos).ok_or_else(|| eyre!("no record at {pos}:\n{vcf}"))?;
+            let mq0: u32 =
+                info_field(line, "MQ0").ok_or_else(|| eyre!("no MQ0: {line}"))?.parse()?;
+            assert_eq!(mq0, unplaced, "MQ0 at {pos} with -q {mapq}: {line}");
+        }
     }
     Ok(())
 }
@@ -299,5 +325,89 @@ fn a_methylation_candidate_over_the_cap_is_m_high_dp() -> Result<()> {
     };
     assert_eq!(filter_of_t("7")?, "m_highDp");
     assert_ne!(filter_of_t("8")?, "m_highDp");
+    Ok(())
+}
+
+/// Each indel record's 0-based position, `REF`, `ALT` and whether it is
+/// called heterozygous.
+fn indel_records(vcf: &str) -> Vec<(usize, &str, &str, bool)> {
+    vcf.lines()
+        .filter(|line| !line.starts_with('#'))
+        .filter_map(|line| {
+            let columns: Vec<&str> = line.split('\t').collect();
+            let (pos, reference, alt) = (columns.get(1)?, columns.get(3)?, columns.get(4)?);
+            let het = matches!(format_field(line, "GT")?, "0/1" | "0|1" | "1|0");
+            (reference.len() != alt.len())
+                .then(|| Some((pos.parse::<usize>().ok()? - 1, *reference, *alt, het)))?
+        })
+        .collect()
+}
+
+/// chr4:105258297 (hg38) in miniature: deleting `AT` from `GACATGTG` makes
+/// `GACGTG`, a methylated CpG. Methylated OT reads show `GATGTG` and are
+/// aligned as the reference without `AC`; OB reads show `GACATG`, the
+/// reference without `TG`. No read spells the deletion of `AT`, and it is the
+/// one record called. An insertion further on, in a cluster of its own, is
+/// called as well: the column the merged deletion needs moves every later
+/// column of the sub-segment.
+#[test]
+fn a_deletion_the_strands_spell_apart_is_called_as_itself() -> Result<()> {
+    const ANCHOR: usize = 302;
+    const LATER: usize = 520;
+    let scenario = Scenario::new(1000)
+        .reference_at(ANCHOR - 3, b"TGACATGTGT")
+        .deletion(ANCHOR, 2, Hap::One)
+        .methylated(Hap::One)
+        .aligned_on(Hap::One, Strand::Top, ANCHOR, ANCHOR - 2)
+        .aligned_on(Hap::One, Strand::Bottom, ANCHOR, ANCHOR + 1)
+        .insertion(LATER, b"AT", Hap::Two)
+        .balanced(230, 480, 8);
+    let vcf = call_scenario(&scenario, &[])?;
+    let indels = indel_records(&vcf);
+    let later = char::from(*scenario.reference().get(LATER).ok_or_eyre("in the reference")?);
+    let (later_ref, later_alt) = (later.to_string(), format!("{later}AT"));
+    assert_eq!(
+        indels,
+        [(ANCHOR, "CAT", "C", true), (LATER, later_ref.as_str(), later_alt.as_str(), true)],
+        "{vcf}"
+    );
+    Ok(())
+}
+
+/// chr3:143429763 (hg38), the reference from 1-based 143429735: `GCG`
+/// inserted after the `A` of `CAGAGCGTG` makes two CpGs, `AGCGGCGTG`.
+/// Methylated OT reads show them as `TG`, `AGTGGTGTG`, and are aligned with
+/// `GTG` inserted after the `A` and a `T` at the reference CpG's `C`;
+/// methylated OB reads show them as `CA`, `AGCAGCATG`, and are aligned with
+/// `AGC` inserted one base to the left and an `A` at the reference CpG's
+/// `G`. No read spells `GCG`, and it is the one record called.
+#[test]
+fn an_insertion_the_strands_spell_apart_is_called_as_itself() -> Result<()> {
+    const ANCHOR: usize = 300;
+    let scenario = Scenario::new(800)
+        .reference_at(ANCHOR - 28, b"TGAGTGTGTGTGGAGTCCTAGTCCTCAGAGCGTGTGTAGGATGAGGCTTCTGCATCAATG")
+        .insertion(ANCHOR, b"GCG", Hap::One)
+        .methylated(Hap::One)
+        .aligned_on(Hap::One, Strand::Bottom, ANCHOR, ANCHOR - 1)
+        .balanced(230, 480, 8);
+    let vcf = call_scenario(&scenario, &[])?;
+    assert_eq!(indel_records(&vcf), [(ANCHOR, "A", "AGCG", true)], "{vcf}");
+    Ok(())
+}
+
+/// The chr14 insertion on one allele, every read methylated: no read spells
+/// it, and its left-normalised anchor lies left of every column a read gives
+/// the sub-segment, so the record needs a column of its own there.
+#[test]
+fn a_merged_allele_left_of_every_column_is_called() -> Result<()> {
+    let scenario = Scenario::new(900)
+        .reference_at(300, b"CAGGTGACGATACTGGC")
+        .insertion(306, b"CGC", Hap::One)
+        .shift_gap(306, Strand::Top, 1)
+        .shift_gap(306, Strand::Bottom, 2)
+        .methylated(Hap::One)
+        .balanced(255, 505, 12);
+    let vcf = call_scenario(&scenario, &[])?;
+    assert_eq!(indel_records(&vcf), [(306, "A", "ACGC", true)], "{vcf}");
     Ok(())
 }

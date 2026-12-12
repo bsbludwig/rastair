@@ -146,6 +146,12 @@ impl Segment {
         (core_start..core_end).contains(&pos.as_u64())
     }
 
+    /// The reference base at `pos`, `None` outside the segment.
+    pub(crate) fn base_at(&self, pos: Pos0) -> Option<Base> {
+        let idx = self.pos_to_idx(pos).ok()?;
+        self.sequence.get(idx).map(|&b| Base::from(b))
+    }
+
     /// Get a slice of the sequence
     pub fn sequence_slice<const N: usize>(
         &self,
