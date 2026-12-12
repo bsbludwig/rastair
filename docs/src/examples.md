@@ -20,6 +20,14 @@ Your reads should come from a mod-C→T experiment, such as @TAPS or @5Base.
 Rastair interprets the C→T (and G→A) mismatches caused by these methods as methylation signal,
 so libraries generated with other conversion methods will not yield meaningful methylation calls.
 
+> [!IMPORTANT]
+> If your reference has `_alt` contigs (GRCh38 does, unless you use the "no-alt analysis set"),
+> align ALT-aware: with bwa and the reference's `.alt` file, followed by `bwa-postalt.js` or
+> [postalt_rs](https://github.com/bsbludwig/postalt_rs). Otherwise many reads in regions with an
+> ALT copy (HLA, KIR, …) get mapping quality 0, and rastair, which skips them, misses the variants
+> there. `rastair call` warns when the header has `_alt` contigs but none carries the `AH` tag that
+> bwa writes when it aligns ALT-aware.
+
 > [!TIP]
 > Nearly all rastair sub-commands are capable of multi-threading.
 > You can e.g. use `-@ 4` to parallelise operations across 4 cores.
