@@ -51,8 +51,8 @@ BAM.
 - **Truth**: GIAB HG001 v4.2.1, with its confident BED as `-R`; `ml train` needs the VCF's
   `.csi` (`tmp/1000genomes/` has one). Plain-text BEDs: the GIAB stratifications are gzipped.
 - **Defaults**: 200 trees, `--max-features 4`, `--max-depth 40`, `--min-samples-leaf 1`.
-  biosphere ignored `min_samples_leaf` until rastair took its fix (a local checkout,
-  `[patch]` in `Cargo.toml`); every leaf was grown to one sample whatever the option said.
+  biosphere ignored `min_samples_leaf` until rastair took its fix (the `[patch]` in
+  `Cargo.toml`); every leaf was grown to one sample whatever the option said.
   Leaves of at least 10 halve the files but add SNV errors, more the deeper the library:
   +0.6% / +1.1% / +1.9% at 10x / 20x / 30x on DRAGEN alignments, and +0.2% / +2.9% / +5.0%
   for the 5-base model at 10x / 30x / 49x.
@@ -64,20 +64,24 @@ BAM.
 
 ## Evaluation
 
-SNV errors (false negatives plus false positives) on the 19 HG001 autosomes not trained on
-(aardvark against GIAB v4.2.1), on the rastair benchmark's bwa-mem3 alignments
-`bams_v2/wgs_{5,10,20,30}x_rep1.bam`, against the model before it, which took read counts
-relative to each segment's median depth:
+SNV errors (false negatives plus false positives) on the HG001 autosomes not trained on
+(aardvark against GIAB v4.2.1), on NA12878 TAPS libraries aligned with bwa-mem3 `--meth`: the
+rastair benchmark's subsamples `bams_v2/taps_{5,10,15}x_rep1.bam` (19 autosomes) and the full
+`NA12878_TAPS_10ng_1.bam`, which `call` measures at 29x (18 autosomes: on chr13 the build of
+83f678d and the segment-depth one loop forever placing a cluster of indels):
 
-| model                                 | 5x      | 10x     | 20x    | 30x    |
-| ------------------------------------- | ------- | ------- | ------ | ------ |
-| segment depth, 200 trees              | 581,027 | 135,486 | 47,060 | 36,933 |
-| TAPS, 200 trees (`rastair_default`)   | 575,163 | 136,472 | 47,098 | 37,107 |
-| TAPS, 800 trees                       | 575,503 | 136,656 | 47,274 | 37,196 |
+| model                                      | 5x      | 10x     | 15x    | 29x    |
+| ------------------------------------------ | ------- | ------- | ------ | ------ |
+| 83f678d                                    | 492,636 | 136,541 | 71,858 | 66,261 |
+| segment depth, 200 trees                   | 473,283 | 130,325 | 70,223 | 63,797 |
+| TAPS, 200 trees (`rastair_default`)        | 470,874 | 130,538 | 70,816 | 64,286 |
+| TAPS, 800 trees                            | 470,752 | 130,212 | 70,375 | 64,090 |
+| TAPS, 200 trees, trained on bwa-mem2 reads | 478,682 | 134,755 | 73,973 | 66,349 |
 
-Indel errors move by 0.1% or less. On the benchmark's earlier DRAGEN and bwa-mem3 subsamples
-(`taps_*_rep1`), the segment-depth model made 4–13% fewer SNV errors than 83f678d's model at
-5–30x.
+The segment-depth model took read counts relative to each segment's median depth, which made a
+call depend on where segments were cut. The bwa-mem2 row is the same recipe on the same library
+(`b79e1d352d594619aaec6226bd2c2d96.bam`, bwa-mem2 2.2.1, also 52x): it makes 3–12% more false
+positives on these bwa-mem3 alignments. Indel errors of all five are within 0.2% of each other.
 
 The 5-base model on `Demo-5base-gDNA-Sample9-NA12878-100ng-B-F01.bam`, another NA12878 5-base
 demo library (49x, subsampled to 30x and 10x):

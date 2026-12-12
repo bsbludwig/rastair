@@ -17,10 +17,19 @@ use seqair::bam::RecordRef;
 use seqair_types::{IupacBase, Strand};
 use std::collections::{BTreeMap, HashMap};
 
+/// Two chains, `first <= last`, joined by the edit both strands imply.
 struct Link {
     first: usize,
     last: usize,
     inferred: Event,
+}
+
+impl Link {
+    /// An event of one chain may lie past the first event of a later chain,
+    /// so the leftmost of two events need not belong to the lower chain.
+    fn new(a: usize, b: usize, inferred: Event) -> Self {
+        Self { first: a.min(b), last: a.max(b), inferred }
+    }
 }
 
 struct Seed<'a> {
@@ -167,7 +176,7 @@ fn links(
                 ))
             });
             if let Some(inferred) = inferred.and_then(|edit| canonical(segment, &edit)) {
-                links.push(Link { first: left.chain, last: right.chain, inferred });
+                links.push(Link::new(left.chain, right.chain, inferred));
             }
         }
     }
@@ -417,4 +426,29 @@ pub(super) fn rescore(
         columns.sort_unstable_by_key(|p| p.pos);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        call::{pair_hmm::Allele, test_helpers::pos0},
+        call_reads::hts_utils::tests::test_segment,
+    };
+    use color_eyre::Result;
+
+    /// `regions` merges links while their chains overlap, so a link from a
+    /// later chain to an earlier one would never be consumed.
+    #[test]
+    fn a_link_from_a_later_chain_to_an_earlier_one_forms_a_region() -> Result<()> {
+        let segment = test_segment(b"ACGTACGTACGTACGTACGT");
+        let chain = |pos| IndelChain { positions: vec![pos0(pos)], events: SmallVec::new() };
+        let chains = [chain(101), chain(104)];
+        let chains: Vec<_> = chains.iter().collect();
+        let deletion = IndelAllele::Deletion(std::iter::once(Base::C).collect());
+        let inferred = Event { anchor: pos0(102), allele: Allele::Indel(deletion) };
+        let (regions, overflow) = regions(&segment, &chains, &[Link::new(1, 0, inferred)])?;
+        assert_eq!((regions.len(), overflow), (1, 0));
+        Ok(())
+    }
 }

@@ -203,7 +203,7 @@ struct ModelParameters {
     /// Number of trees in the random forest
     ///
     /// Trained on every depth of the grid, a TAPS model of 800 trees made
-    /// 0.1–0.4% more SNV errors on HG001 than one of 200, and a 5-base model
+    /// 0.0–0.6% fewer SNV errors on HG001 than one of 200, and a 5-base model
     /// 0.3–0.6% fewer, in files four times the size (275 MB against 69 MB).
     #[arg(long = "n-trees", default_value_t = 200)]
     #[arg(help_heading = cli::sections::TRAINING)]
