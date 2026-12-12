@@ -35,25 +35,25 @@ cpg (61 features)
   29  region_entropy
   30  depth_ratio_ref
   31  depth_ratio_alt
-  32  depth_ratio_ref_ot
-  33  depth_ratio_ref_ob
-  34  depth_ratio_alt_ot
-  35  depth_ratio_alt_ob
+  32  depth_ratio_ref_sense
+  33  depth_ratio_ref_anti
+  34  depth_ratio_alt_sense
+  35  depth_ratio_alt_anti
   36  alt_score
   37  baseq_ref
   38  baseq_alt
-  39  baseq_ref_ot
-  40  baseq_ref_ob
-  41  baseq_alt_ot
-  42  baseq_alt_ob
-  43  mapq_ref_ot
-  44  mapq_ref_ob
-  45  mapq_alt_ot
-  46  mapq_alt_ob
+  39  baseq_ref_sense
+  40  baseq_ref_anti
+  41  baseq_alt_sense
+  42  baseq_alt_anti
+  43  mapq_ref_sense
+  44  mapq_ref_anti
+  45  mapq_alt_sense
+  46  mapq_alt_anti
   47  mapq_ref
   48  mapq_alt
-  49  pos_in_read_ref
-  50  pos_in_read_alt
+  49  pos_from_5p_ref
+  50  pos_from_5p_alt
   51  num_aligned_ref
   52  num_aligned_alt
   53  num_indels_ref
@@ -99,25 +99,25 @@ denovo_cpg (62 features)
   30  region_entropy
   31  depth_ratio_ref
   32  depth_ratio_alt
-  33  depth_ratio_ref_ot
-  34  depth_ratio_ref_ob
-  35  depth_ratio_alt_ot
-  36  depth_ratio_alt_ob
+  33  depth_ratio_ref_sense
+  34  depth_ratio_ref_anti
+  35  depth_ratio_alt_sense
+  36  depth_ratio_alt_anti
   37  alt_score
   38  baseq_ref
   39  baseq_alt
-  40  baseq_ref_ot
-  41  baseq_ref_ob
-  42  baseq_alt_ot
-  43  baseq_alt_ob
-  44  mapq_ref_ot
-  45  mapq_ref_ob
-  46  mapq_alt_ot
-  47  mapq_alt_ob
+  40  baseq_ref_sense
+  41  baseq_ref_anti
+  42  baseq_alt_sense
+  43  baseq_alt_anti
+  44  mapq_ref_sense
+  45  mapq_ref_anti
+  46  mapq_alt_sense
+  47  mapq_alt_anti
   48  mapq_ref
   49  mapq_alt
-  50  pos_in_read_ref
-  51  pos_in_read_alt
+  50  pos_from_5p_ref
+  51  pos_from_5p_alt
   52  num_aligned_ref
   53  num_aligned_alt
   54  num_indels_ref
@@ -160,27 +160,27 @@ others (60 features)
   27  region_entropy
   28  depth_ratio_ref
   29  depth_ratio_alt
-  30  depth_ratio_ref_ot
-  31  depth_ratio_ref_ob
-  32  depth_ratio_alt_ot
-  33  depth_ratio_alt_ob
+  30  depth_ratio_ref_sense
+  31  depth_ratio_ref_anti
+  32  depth_ratio_alt_sense
+  33  depth_ratio_alt_anti
   34  sb_alt
   35  sb_ref
   36  alt_score
   37  baseq_ref
   38  baseq_alt
-  39  baseq_ref_ot
-  40  baseq_ref_ob
-  41  baseq_alt_ot
-  42  baseq_alt_ob
-  43  mapq_ref_ot
-  44  mapq_ref_ob
-  45  mapq_alt_ot
-  46  mapq_alt_ob
+  39  baseq_ref_sense
+  40  baseq_ref_anti
+  41  baseq_alt_sense
+  42  baseq_alt_anti
+  43  mapq_ref_sense
+  44  mapq_ref_anti
+  45  mapq_alt_sense
+  46  mapq_alt_anti
   47  mapq_ref
   48  mapq_alt
-  49  pos_in_read_ref
-  50  pos_in_read_alt
+  49  pos_from_5p_ref
+  50  pos_from_5p_alt
   51  num_aligned_ref
   52  num_aligned_alt
   53  num_indels_ref

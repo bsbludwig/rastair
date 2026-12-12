@@ -841,15 +841,18 @@ mod tests {
     fn the_cascade_scores_only_alts_the_forest_kept() -> Result<()> {
         use crate::{
             call::pileup::from_seqair::CASCADE_MIN_SCORE,
-            metrics::{MetricsForAlt, ml::features::shared::common_sections},
+            metrics::{
+                MetricsForAlt,
+                ml::features::shared::{OrientedSite, common_sections},
+            },
         };
         use seqair_types::Probability;
 
         let params = PileupMappingParams { engine: Engine::PairHmm, ..Default::default() };
         let engine = |column: &PileupMetrics, base: Base| {
             let alt = column.alts.iter().find(|alt| alt.base == base)?;
-            let (_, section) =
-                common_sections(&MetricsForAlt { metrics: column, alt: &alt.metrics });
+            let site = OrientedSite::new(&MetricsForAlt { metrics: column, alt: &alt.metrics });
+            let (_, section) = common_sections(&site);
             Some((column.engine_scored(base), section.engine))
         };
         let reader_params = ReaderParams {

@@ -51,6 +51,14 @@ use seqair::bam::{
 };
 use seqair_types::{Base, Offset, Pos0, QPos, SmallVec, Strand, SumOfSquares};
 
+/// The offset of `qpos` from the 5′ end of the read as sequenced: the stored
+/// sequence of a reverse read starts at its 3′ end. A read and its strand
+/// mirror agree on it. Hard-clipped bases are not in `length`, so a
+/// hard-clipped record counts from the end of what it stores.
+fn from_five_prime(qpos: QPos, length: u32, reverse: bool) -> u32 {
+    if reverse { length.saturating_sub(1).saturating_sub(qpos.get()) } else { qpos.get() }
+}
+
 /// The distance from a column to its neighbour.
 const ONE_BASE: Offset = Offset::new(1);
 use std::{cmp::Ordering, rc::Rc};
@@ -208,7 +216,7 @@ impl ColumnDraft {
                     strand,
                     matching_bases: view.matching_bases,
                     indels: view.indel_bases,
-                    pos_in_read: qpos.get(),
+                    pos_in_read: from_five_prime(qpos, view.seq_len, view.flags.is_reverse()),
                     read_length: view.seq_len,
                 },
             );

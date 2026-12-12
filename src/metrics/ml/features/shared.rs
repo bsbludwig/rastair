@@ -1,19 +1,43 @@
 use super::define_features;
+use super::orientation::{Orientation, Oriented};
 use super::utils::{one_hot_encode_base, safe_div};
 use crate::{
-    metrics::{AlleleMetrics, MetricsForAlt, PileupMetrics},
-    utils::IntoF32 as _,
+    metrics::{AlleleMetrics, MetricsForAlt, PileupMetrics, PositionMetrics},
+    utils::{IntoF32 as _, SequenceContext},
 };
 use seqair_types::Base;
 
+/// A site's inputs to the [`common_sections`], in its row's [`Orientation`].
+pub struct OrientedSite<'a> {
+    pub reference: Oriented<Base>,
+    pub context: Oriented<SequenceContext>,
+    pub reference_allele: Oriented<AlleleMetrics>,
+    pub alt: Oriented<AlleleMetrics>,
+    /// Holds no strand.
+    pub position: &'a PositionMetrics,
+    pub engine: [f32; 5],
+}
+
+impl<'a> OrientedSite<'a> {
+    pub fn new(current: &MetricsForAlt<'a>) -> Self {
+        let orientation = Orientation::of(current);
+        let column = current.metrics;
+        let position = &column.pos_metrics;
+        Self {
+            reference: orientation.orient(&column.reference_base),
+            context: orientation.orient(&column.context),
+            reference_allele: orientation.orient(&column.ref_metrics),
+            alt: orientation.orient(current.alt),
+            position,
+            engine: engine_features(column, current.alt.base, position.expected_depth),
+        }
+    }
+}
+
 /// The features every ML model shares, in two sections separated by
 /// per-model features.
-pub fn common_sections(current: &MetricsForAlt) -> (CommonSectionA, CommonSectionB) {
-    let alt = current.alt;
-    let PileupMetrics { reference_base, context, pos_metrics: pos, ref_metrics: r, .. } =
-        &current.metrics;
-
-    let ref_base = *reference_base;
+pub fn common_sections(site: &OrientedSite<'_>) -> (CommonSectionA, CommonSectionB) {
+    let OrientedSite { reference, context, reference_allele: r, alt, position: pos, engine } = site;
     let depth = pos.depth.f();
     // Prevent division by zero resulting in NaN values
     let depth = if depth > 0.0 { depth } else { 1.0 };
@@ -21,13 +45,12 @@ pub fn common_sections(current: &MetricsForAlt) -> (CommonSectionA, CommonSectio
     // model trained at one depth reads a library of another alike.
     let expected = pos.expected_depth;
 
-    let seq_ctx = context;
-    let (p1a, p1c, p1g, p1t) = one_hot_encode_base(seq_ctx.before_2);
-    let (p2a, p2c, p2g, p2t) = one_hot_encode_base(seq_ctx.before_1);
-    let (p4a, p4c, p4g, p4t) = one_hot_encode_base(seq_ctx.after_1);
-    let (p5a, p5c, p5g, p5t) = one_hot_encode_base(seq_ctx.after_2);
+    let (p1a, p1c, p1g, p1t) = one_hot_encode_base(context.before_2);
+    let (p2a, p2c, p2g, p2t) = one_hot_encode_base(context.before_1);
+    let (p4a, p4c, p4g, p4t) = one_hot_encode_base(context.after_1);
+    let (p5a, p5c, p5g, p5t) = one_hot_encode_base(context.after_2);
 
-    let (ref_a, ref_c, ref_g, ref_t) = one_hot_encode_base(ref_base);
+    let (ref_a, ref_c, ref_g, ref_t) = one_hot_encode_base(**reference);
     let (alt_a, alt_c, alt_g, alt_t) = one_hot_encode_base(alt.base);
 
     let a = CommonSectionA {
@@ -75,7 +98,7 @@ pub fn common_sections(current: &MetricsForAlt) -> (CommonSectionA, CommonSectio
             r.num_indels.f(),
             alt.num_indels.f(),
         ],
-        engine: engine_features(current.metrics, alt.base, expected),
+        engine: *engine,
     };
     (a, b)
 }
@@ -113,6 +136,10 @@ define_features! {
     /// The alt-based models interleave a model-specific scalar (`alt_score`)
     /// between this section and [`CommonSectionB`], which is why the common
     /// features are split into two `#[repr(C)]` pieces instead of one.
+    ///
+    /// Written in the site's [`Orientation`]: bases and context as that
+    /// strand reads them, `sense` the strand that reads it (OT when it is the
+    /// reference's), `anti` the other.
     pub struct CommonSectionA {
         array base_encoding: 8 = [
             "ref_A", "ref_C", "ref_G", "ref_T", "alt_A", "alt_C", "alt_G", "alt_T",
@@ -127,8 +154,8 @@ define_features! {
         scalar region_entropy;
         array depth_ratios: 6 = [
             "depth_ratio_ref", "depth_ratio_alt",
-            "depth_ratio_ref_ot", "depth_ratio_ref_ob",
-            "depth_ratio_alt_ot", "depth_ratio_alt_ob",
+            "depth_ratio_ref_sense", "depth_ratio_ref_anti",
+            "depth_ratio_alt_sense", "depth_ratio_alt_anti",
         ];
     }
 }
@@ -138,14 +165,14 @@ define_features! {
     pub struct CommonSectionB {
         array base_quality_metrics: 6 = [
             "baseq_ref", "baseq_alt",
-            "baseq_ref_ot", "baseq_ref_ob", "baseq_alt_ot", "baseq_alt_ob",
+            "baseq_ref_sense", "baseq_ref_anti", "baseq_alt_sense", "baseq_alt_anti",
         ];
         array mapping_quality_metrics: 6 = [
-            "mapq_ref_ot", "mapq_ref_ob", "mapq_alt_ot", "mapq_alt_ob",
+            "mapq_ref_sense", "mapq_ref_anti", "mapq_alt_sense", "mapq_alt_anti",
             "mapq_ref", "mapq_alt",
         ];
         array read_metrics: 6 = [
-            "pos_in_read_ref", "pos_in_read_alt",
+            "pos_from_5p_ref", "pos_from_5p_alt",
             "num_aligned_ref", "num_aligned_alt",
             "num_indels_ref", "num_indels_alt",
         ];

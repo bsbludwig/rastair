@@ -1,5 +1,5 @@
 use super::super::shared::{
-    CommonSectionA, CommonSectionB, alt_score_methylation_aware, common_sections,
+    CommonSectionA, CommonSectionB, OrientedSite, alt_score_methylation_aware, common_sections,
 };
 use super::super::utils::safe_div;
 use crate::metrics::ml::features::define_features;
@@ -53,7 +53,7 @@ impl DenovoCpgFeatures {
             bail!("denovo CpG alt base must be C or G")
         }
 
-        let (section_a, section_b) = common_sections(current);
+        let (section_a, section_b) = common_sections(&OrientedSite::new(current));
         let alt_score = alt_score_methylation_aware(alt, r, alt.base);
         let AdjecentFeatures { beta_ratio, alt_ad_adj, alt_score_adj, sb_adj } =
             calculate_adjacent_features(current, before, after)

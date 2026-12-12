@@ -4,8 +4,7 @@ const HALF_WINDOW: usize = 50;
 
 pub struct SlidingEntropy<'a> {
     sequence: &'a [u8],
-    // Order: [C, T, A, G]. The entropy is summed in this order, and the trained
-    // models saw exactly those floating-point values, so it must not change.
+    // Order: [C, T, A, G].
     counts: [usize; 4],
     unknown_count: usize,
     window_start: usize,
@@ -114,20 +113,27 @@ impl<'a> SlidingEntropy<'a> {
     }
 
     fn compute_entropy(&self) -> f64 {
-        let total = (self.counts.iter().sum::<usize>() + self.unknown_count) as f64;
-        if total == 0.0 {
+        entropy_of(self.counts, self.unknown_count)
+    }
+}
+
+/// Shannon entropy of base counts in the order `[C, T, A, G]`, summed over
+/// complementary bases in pairs, so the reverse complement of the window has
+/// the same bits.
+fn entropy_of(counts: [usize; 4], unknown: usize) -> f64 {
+    let total = (counts.iter().sum::<usize>() + unknown) as f64;
+    if total == 0.0 {
+        return 0.0;
+    }
+    let term = |count: usize| {
+        if count == 0 {
             return 0.0;
         }
-
-        self.counts
-            .iter()
-            .filter(|&&count| count > 0)
-            .map(|&count| {
-                let p = (count as f64) / total;
-                -p * p.log2()
-            })
-            .sum::<f64>()
-    }
+        let p = (count as f64) / total;
+        -p * p.log2()
+    };
+    let [c, t, a, g] = counts.map(term);
+    (c + g) + (t + a)
 }
 
 /// The window entropy computed from scratch, as the oracle for the
@@ -144,8 +150,6 @@ impl Segment {
 /// Calculate Shannon entropy for sequence context
 #[cfg(test)]
 fn entropy(sequence: &[u8]) -> f64 {
-    // counts order: [C, T, A, G] — matches the original Counter::entries() order to preserve
-    // floating-point summation stability across refactors.
     let mut counts = [0usize; 4];
     let mut unknown = 0usize;
     for &byte in sequence {
@@ -157,20 +161,7 @@ fn entropy(sequence: &[u8]) -> f64 {
             _ => unknown += 1,
         }
     }
-
-    let total = (counts.iter().sum::<usize>() + unknown) as f64;
-    if total == 0.0 {
-        return 0.0;
-    }
-
-    counts
-        .iter()
-        .filter(|&&count| count > 0)
-        .map(|&count| {
-            let p = (count as f64) / total;
-            -p * p.log2()
-        })
-        .sum::<f64>()
+    entropy_of(counts, unknown)
 }
 
 #[cfg(test)]
@@ -192,6 +183,17 @@ mod tests {
             }),
             sequence,
         }
+    }
+
+    /// The reverse complement of a window swaps C with G and T with A.
+    #[hegel::test]
+    fn the_reverse_complement_has_the_same_entropy(tc: TestCase) {
+        let [c, t, a, g] = [(); 4].map(|()| tc.draw(gs::integers::<usize>().max_value(101)));
+        let unknown = tc.draw(gs::integers::<usize>().max_value(101));
+        assert_eq!(
+            entropy_of([c, t, a, g], unknown).to_bits(),
+            entropy_of([g, a, t, c], unknown).to_bits()
+        );
     }
 
     fn assert_sliding_matches(segment: &Segment, positions: &[usize]) {

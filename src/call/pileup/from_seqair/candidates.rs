@@ -49,7 +49,7 @@ use crate::call::pileup::indels::{IndelAllele, IndelAlleleCounts, strand_merged}
 use crate::sequence::ReferenceWindow;
 use crate::{
     call::pair_hmm::{Allele, Cluster, Event, MAX_EVENTS, SNV_CLUSTER_EVENTS},
-    metrics::{Alt, PileupMetrics},
+    metrics::{Alt, PileupMetrics, ml::features::orientation::Orientation},
     utils::ByStrand,
 };
 use seqair_types::{Base, Pos0, SmallVec, Strand};
@@ -317,7 +317,11 @@ pub(crate) fn cascade_events(column: &PileupMetrics) -> SmallVec<Event, 2> {
         .filter(|alt| alt.base.known_index().is_some())
         .filter(|alt| score(alt) >= CASCADE_MIN_SCORE)
         .collect();
-    admitted.sort_by(|a, b| score(b).total_cmp(&score(a)).then(a.base.cmp(&b.base)));
+    // Ties by the base as a pyrimidine reference reads it, which the strand
+    // mirror of the column shares.
+    let orientation = Orientation::pyrimidine(column.reference_base);
+    let base = |alt: &Alt| *orientation.orient(&alt.base);
+    admitted.sort_by(|a, b| score(b).total_cmp(&score(a)).then(base(a).cmp(&base(b))));
     admitted
         .into_iter()
         .take(2)

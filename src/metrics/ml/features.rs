@@ -20,6 +20,10 @@
 //!   there, or training will not see it.
 //!   `train::tests::training_and_calling_see_the_same_common_features` checks
 //!   that the two agree.
+//! - **One orientation.** A row is written from one strand per site
+//!   ([`orientation`]), so an alt and its strand mirror get the same row and
+//!   the same forest. A feature that reads a base or an OT/OB pair goes
+//!   through [`shared::OrientedSite`], or picks its strands by CpG side.
 //! - **Layout fingerprint.** `RastairFlatModel.feature_layout` holds an FNV-1a
 //!   hash of each forest's `feature_names()`, one for both forest sets;
 //!   `load_combined_model` refuses a model whose fingerprint differs from this
@@ -31,6 +35,7 @@ use crate::metrics::{MetricsForAlt, PileupMetrics};
 use color_eyre::{Result, eyre::Context as _};
 use ndarray::Array2;
 
+pub mod orientation;
 pub mod shared;
 pub mod standard;
 pub mod utils;

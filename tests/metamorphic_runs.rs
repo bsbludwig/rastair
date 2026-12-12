@@ -334,8 +334,8 @@ fn convert_writes_the_bed_of_call(tc: TestCase) {
 /// called as the mirror image of the scenario: at mirrored positions, with
 /// complemented alleles, the same genotypes, filters and methylation.
 ///
-/// The forest scores and genotype likelihoods are compared by the two ignored
-/// properties below, each failing on a bug of its own.
+/// The forest scores and genotype likelihoods are compared by the two
+/// properties below.
 #[hegel::test(test_cases = pinned::cases(4))]
 fn the_strand_mirror_is_called_mirrored(tc: TestCase) {
     let plan = tc.draw(planted::plans(kinds(false)));
@@ -345,9 +345,9 @@ fn the_strand_mirror_is_called_mirrored(tc: TestCase) {
 }
 
 /// The forest scores (`ML`, `QUAL`) of the mirror are the scores of the
-/// scenario. Smallest failure: one reference CpG, haplotype two 25 %
-/// methylated, 32x. Its `C>T` and `G>A` alts score 0.000320460 and
-/// 0.000320459; mirrored back they score 0.000340878 and 0.000325447.
+/// scenario: every feature row is written in one strand orientation
+/// (`metrics::ml::features::orientation`). The case: one reference CpG,
+/// haplotype two 25 % methylated, 32x.
 #[hegel::test(test_cases = pinned::cases(4))]
 #[hegel::explicit_test_case(plan = Plan {
     seed: 1,
@@ -357,7 +357,6 @@ fn the_strand_mirror_is_called_mirrored(tc: TestCase) {
     methylation: [0.0, 0.25],
     indel_flanks: IndelFlanks::Random,
 }, all = false)]
-#[ignore = "bug: the mirror of a CpG scores differently, still after the M5 fixes"]
 fn the_strand_mirror_is_scored_mirrored(tc: TestCase) {
     let plan = tc.draw(planted::plans(kinds(false)));
     let all = tc.draw(gs::booleans());
@@ -366,10 +365,18 @@ fn the_strand_mirror_is_scored_mirrored(tc: TestCase) {
 }
 
 /// The genotype likelihoods (`PL`, `GQ`) of the mirror are those of the
-/// scenario. The case: three het `T>C` de-novo CpGs and a het `G>A`, 8 bp
-/// apart on haplotype one, 32x, unmethylated. An event scored beside its
-/// linked neighbours has `0/0` at PL 255 and on its own at about 90, so
-/// SNV clusters cut left to right (three and one) gave the mirror other PLs.
+/// scenario. A record's likelihoods depend on which events share its SNV
+/// cluster: an event scored beside its linked neighbours has `0/0` at PL 255
+/// and on its own at about 90. The first case holds three het `T>C` de-novo
+/// CpGs and a het `G>A`, 8 bp apart on haplotype one, 32x, unmethylated: a
+/// chain of four the clusters must cut alike from either side.
+///
+/// The second: two het `T>C` de-novo CpGs on haplotype one, 25 % methylated,
+/// and 9 bp further a hom `C>G` that makes a CpG, 16x. One OB read of that
+/// CpG is methylated and reads `A` over its `G`, its mirror an OT `T` over a
+/// `C`. Should the first-stage forest score the two differently, one side of
+/// `CASCADE_MIN_SCORE` each, only one run's SNV engine scores four events,
+/// cut into two clusters, and the `T>C` records' likelihoods differ.
 #[hegel::test(test_cases = pinned::cases(4))]
 #[hegel::explicit_test_case(plan = Plan {
     seed: 1,
@@ -382,6 +389,18 @@ fn the_strand_mirror_is_scored_mirrored(tc: TestCase) {
     step: 25,
     copies: 1,
     methylation: [0.0, 0.0],
+    indel_flanks: IndelFlanks::Random,
+}, all = false)]
+#[hegel::explicit_test_case(plan = Plan {
+    seed: 63,
+    events: vec![
+        (1014, Event::DenovoC { carrier: Carrier::One }),
+        (1022, Event::DenovoC { carrier: Carrier::One }),
+        (1031, Event::Snv { alt: 1, carrier: Carrier::Both }),
+    ],
+    step: 50,
+    copies: 1,
+    methylation: [0.25, 0.0],
     indel_flanks: IndelFlanks::Random,
 }, all = false)]
 fn the_strand_mirror_has_mirrored_likelihoods(tc: TestCase) {

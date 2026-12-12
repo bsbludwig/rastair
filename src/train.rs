@@ -1207,7 +1207,7 @@ mod tests {
     /// features are the same on both paths.
     #[test]
     fn training_and_calling_see_the_same_common_features() -> Result<()> {
-        use crate::metrics::ml::features::shared::common_sections;
+        use crate::metrics::ml::features::shared::{OrientedSite, common_sections};
 
         #[derive(clap::Parser)]
         struct CallCli {
@@ -1222,7 +1222,7 @@ mod tests {
         ])?
         .call;
         let common = |column: &PileupMetrics, alt: Base| -> Option<Vec<f32>> {
-            let (a, b) = common_sections(&column.alt_metrics(alt)?);
+            let (a, b) = common_sections(&OrientedSite::new(&column.alt_metrics(alt)?));
             let mut row = a.as_row().to_vec();
             row.extend_from_slice(b.as_row());
             Some(row)
