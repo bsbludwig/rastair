@@ -227,19 +227,19 @@ fn read_order_and_names_do_not_change_the_calls(tc: TestCase) {
     assert!(result.is_ok(), "{result:?}");
 }
 
-/// Reads somewhere else on the contig, with their own events, do not change
-/// the records of the patch.
+/// Events in reads somewhere else on the contig do not change the records of
+/// the patch. Both runs hold the same reads: read counts are relative to the
+/// run's median depth, which reads added anywhere can move.
 #[hegel::test(test_cases = pinned::cases(4))]
-fn reads_elsewhere_do_not_change_the_calls(tc: TestCase) {
+fn events_elsewhere_do_not_change_the_calls(tc: TestCase) {
     let plan = tc.draw(planted::plans(kinds(true)));
     let elsewhere = tc.draw(gs::integers::<usize>().min_value(1).max_value(4));
     let all = tc.draw(gs::booleans());
     let check = || -> Result<()> {
-        // A het SNV every 97 bases, 500 bases past the patch, and a CpG there
-        // that only the reads of `after` cover: under `--all` `before` writes
-        // it uncovered.
+        // Reads from 500 bases past the patch, which in `after` carry a het
+        // SNV every 97 bases.
         let far = ORIGIN + PATCH + 500..CONTIG_LEN;
-        let scenario = plan.scenario().reference_at(far.start + 50, b"CG");
+        let scenario = plan.scenario();
         let args = base_args(all);
         let patch = |records: Vec<String>| -> Vec<String> {
             records
@@ -247,7 +247,8 @@ fn reads_elsewhere_do_not_change_the_calls(tc: TestCase) {
                 .filter(|line| position(line).is_some_and(|pos| pos <= far.start))
                 .collect()
         };
-        let before = patch(Prepared::new(&scenario)?.call("before.vcf", &strs(&args))?);
+        let plain = scenario.clone().tiled(far.start, far.end, 25, 1);
+        let before = patch(Prepared::new(&plain)?.call("before.vcf", &strs(&args))?);
         let mut other = scenario;
         for (index, pos) in far.clone().step_by(97).skip(4).take(elsewhere).enumerate() {
             other = other.snv(pos, if index % 2 == 0 { Hap::One } else { Hap::Two });
