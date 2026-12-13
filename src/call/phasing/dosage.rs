@@ -78,7 +78,8 @@ fn overlaps(a: &RangeInclusive<u64>, b: &RangeInclusive<u64>) -> bool {
 }
 
 /// Where a site sits in a solution: its block, named by the block's first
-/// site, the allele on the block's first haplotype, and the site's phase quality.
+/// unguarded site, the allele on the block's first haplotype, and the site's
+/// phase quality.
 #[derive(Debug, Clone, Copy)]
 struct Frame {
     block: SiteIndex,
@@ -93,7 +94,10 @@ fn frames(problem: &PhaseProblem, solution: &Solution) -> SiteMap<Frame> {
         quality: Cost(Cost::CAP),
     });
     for block in &solution.blocks {
-        if let Some(head) = block.first() {
+        // A guarded site hangs on a block only while its votes count, and a
+        // refit leaves them out, so the name breaking ties in [`link`] would
+        // otherwise depend on which solve placed it.
+        if let Some(head) = block.iter().find(|phased| problem.sites[phased.site].guard.is_none()) {
             for phased in block {
                 frames[phased.site] =
                     Frame { block: head.site, first: phased.allele, quality: phased.quality };
@@ -129,7 +133,7 @@ fn components(problem: &PhaseProblem) -> SiteMap<SiteIndex> {
 }
 
 /// A block as [`link`] tells them apart: whether its frame comes from a
-/// refit, and its first site. A refit names its blocks by sites of the
+/// refit, and its first unguarded site. A refit names its blocks by sites of the
 /// components it solved, which the first pass's blocks used there never mix with.
 type BlockName = (bool, SiteIndex);
 
@@ -876,6 +880,38 @@ mod tests {
         let refit = frames(&problem, &solve(&problem, markers.cut.into()));
         let votes = markers.votes(&left_out, fragments.iter().copied());
         link(&votes, |site| ((false, refit[site].block), refit[site]))
+    }
+
+    /// The guarded site 0 overlaps the candidate and heads the block of sites
+    /// 2–3 only while its votes count. Fragment 3 ties between that block and
+    /// site 1, and the tie must not go by whether site 0 is attached.
+    #[test]
+    fn a_left_out_guarded_head_does_not_rename_its_block() {
+        let fragments = vec![
+            reaching(1, &[support(0, Second, 2), support(2, Second, 2)]),
+            reaching(2, &[support(0, Second, 8), support(2, Second, 8), support(3, Second, 8)]),
+            reaching(3, &[support(1, Second, 1), support(3, Second, 1)]),
+            reaching(4, &[support(0, Second, 6), support(2, Second, 6), support(3, Second, 6)]),
+            reaching(5, &[support(1, Second, 7), support(3, Second, 7)]),
+            reaching(6, &[support(1, Second, 8), support(3, Second, 8)]),
+        ];
+        let sites = [
+            site(1000, Some(Guard::HetDensity)),
+            site(1100, None),
+            site(1200, None),
+            site(1300, None),
+        ];
+        let problem = PhaseProblem { sites: sites.to_vec().into(), fragments };
+        let solution = solve(&problem, CUT.into());
+        let heads: Vec<_> =
+            solution.blocks.iter().filter_map(|b| b.first()).map(|p| p.site).collect();
+        assert_eq!(heads, vec![SiteIndex::new(0)], "site 0 attaches at the front");
+        let markers = Markers::new(&problem, &solution, points(&problem), CUT);
+        let span = 1000..=1000;
+        let fragments: Vec<FragmentId> = (1..=3).map(fragment).collect();
+        let expected = linkage_of_a_full_refit(&markers, &span, &fragments);
+        let linkage = markers.linkage(&span, fragments.iter().copied());
+        assert_eq!(linkage.blocks(), expected.blocks());
     }
 
     #[hegel::test]
