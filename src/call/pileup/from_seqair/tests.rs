@@ -202,8 +202,8 @@ fn store_of(reads: &[TestRead], params: &PileupMappingParams) -> RecordStore<Ras
 }
 
 /// The overlapping-pair rule by read name: group the column's surviving
-/// alignments by qname and, on the second one, keep one of two agreeing
-/// mates, else the base of higher quality, read 1's on a tie. An
+/// alignments by qname and, on the second one, keep the mate of higher
+/// base quality, read 1 on a tie, whether or not the bases agree. An
 /// independent oracle: it pairs reads by matching names, which the mate
 /// links do not do.
 fn kept_by_name_collector(
@@ -239,15 +239,13 @@ fn kept_by_name_collector(
         match first_by_name.iter().find(|(seen, _)| *seen == name) {
             None => first_by_name.push((name, idx)),
             Some(&(_, other)) => {
-                let this_base = view.base();
-                let other_base = alignments[other].base();
                 let quality = |view: &AlignmentView<'_, '_, RastairReadExtras>| view.qual()?.get();
                 let this_loses = match quality(view).cmp(&quality(&alignments[other])) {
                     Ordering::Less => true,
                     Ordering::Greater => false,
                     Ordering::Equal => view.flags.is_second_in_template(),
                 };
-                if this_base == other_base || this_loses {
+                if this_loses {
                     removed.push(idx);
                 } else {
                     removed.push(other);

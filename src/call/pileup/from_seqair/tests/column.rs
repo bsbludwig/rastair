@@ -5,8 +5,8 @@ use seqair_types::BaseQuality;
 /// mate that does *not* span the indel. The fragment's indel evidence must
 /// survive that, through the mate.
 ///
-/// Fixture: mates agree on the anchor base, so the rule drops the right
-/// mate — which is the one carrying the deletion.
+/// Fixture: mates read the anchor base at equal quality, so the rule drops
+/// read 2, the right mate — which is the one carrying the deletion.
 #[test]
 fn a_dropped_mate_does_not_take_the_fragments_indel_with_it() {
     // Segment offsets:  0123456789
@@ -594,8 +594,8 @@ fn rescued_partner_masking_is_consistent_across_passes() {
     assert!(checked, "CpG-C column must be produced");
 }
 
-/// Mates that agree on every base: the later one goes, whichever way round
-/// the pair is.
+/// Mates that agree on every base at equal qualities: read 2 goes,
+/// whichever way round the pair is.
 #[test]
 fn dedup_matches_the_name_collector_when_mates_agree() {
     for (a_flags, b_flags) in [(OT_FIRST, OT_SECOND), (OB_SECOND, OB_FIRST)] {
@@ -1000,14 +1000,9 @@ fn distinct_mates(tc: &hegel::TestCase) -> DistinctMates {
     DistinctMates { reads, pos }
 }
 
-/// The column at `pos` of `reads` over [`REF`], as its `Debug`, and the
-/// flags of the reads over it in the order the column holds them; `None`
+/// The column at `pos` of `reads` over [`REF`], as its `Debug`; `None`
 /// when the store holds no read there.
-fn column_and_order(
-    reads: &[TestRead],
-    params: &PileupMappingParams,
-    pos: u32,
-) -> Option<(String, Vec<u16>)> {
+fn column_debug(reads: &[TestRead], params: &PileupMappingParams, pos: u32) -> Option<String> {
     let seg = segment(REF);
     let store = store_of(reads, params);
     let last = u32::try_from(REF.len() - 1).expect("a short reference");
@@ -1015,10 +1010,9 @@ fn column_and_order(
     let mut scratch = ColumnScratch::default();
     while let Some(col) = engine.pileups() {
         if col.pos().as_u64() == u64::from(pos) {
-            let order = col.alignments().map(|view| view.flags.raw()).collect();
             let metrics = PileupMetrics::from_seqair(&col, seg.clone(), params, &mut scratch)
                 .expect("a column");
-            return Some((format!("{metrics:?}"), order));
+            return Some(format!("{metrics:?}"));
         }
     }
     None
@@ -1028,8 +1022,8 @@ fn column_and_order(
 /// counts adds alone: its strand, base and mapping quality, position in the
 /// read and the read's length, its neighbouring bases. The counted mate is
 /// the one whose base clears the quality floor and whose MAPQ the minimum,
-/// both drawn; of two, the earlier in the column when the bases agree, else
-/// the one of higher quality, read 1 when the qualities are equal.
+/// both drawn; of two, the one of higher quality, read 1 when the
+/// qualities are equal.
 #[hegel::test(test_cases = crate::pinned::cases(1000))]
 fn a_pair_adds_to_a_column_what_its_counted_mate_adds_alone(tc: hegel::TestCase) {
     use hegel::generators as gs;
@@ -1045,8 +1039,7 @@ fn a_pair_adds_to_a_column_what_its_counted_mate_adds_alone(tc: hegel::TestCase)
     };
     params.variant_calling.quality.min_baseq = BaseQuality::from_byte(threshold(40));
     params.variant_calling.quality.min_mapq = MappingQuality::from_byte(threshold(60));
-    let paired = column_and_order(&case.reads, &params, case.pos);
-    let order = paired.as_ref().map(|(_, order)| order.clone()).unwrap_or_default();
+    let paired = column_debug(&case.reads, &params, case.pos);
     let reading = |read: &TestRead| {
         let clip = read.cigar.first().filter(|op| op.op_type() == CigarOpType::SoftClip);
         let at = usize::try_from(case.pos - read.pos + clip.map_or(0, |op| op.len()))
@@ -1065,29 +1058,57 @@ fn a_pair_adds_to_a_column_what_its_counted_mate_adds_alone(tc: hegel::TestCase)
         (false, false) if held(a) => a,
         (false, false) => b,
         (false, true) => b,
-        (true, true) => {
-            let ((base_a, qual_a), (base_b, qual_b)) = (reading(a), reading(b));
-            let earlier = |x: &TestRead| order.iter().position(|&f| f == x.flags);
-            match qual_a.cmp(&qual_b) {
-                _ if base_a == base_b => {
-                    if earlier(a) < earlier(b) {
-                        a
-                    } else {
-                        b
-                    }
-                }
-                Ordering::Greater => a,
-                Ordering::Less => b,
-                Ordering::Equal => {
-                    if a.flags & 0x40 != 0 {
-                        a
-                    } else {
-                        b
-                    }
+        (true, true) => match reading(a).1.cmp(&reading(b).1) {
+            Ordering::Greater => a,
+            Ordering::Less => b,
+            Ordering::Equal => {
+                if a.flags & 0x40 != 0 {
+                    a
+                } else {
+                    b
                 }
             }
-        }
+        },
     };
-    let alone = column_and_order(std::slice::from_ref(counted), &params, case.pos);
-    assert_eq!(paired.map(|(column, _)| column), alone.map(|(column, _)| column));
+    let alone = column_debug(std::slice::from_ref(counted), &params, case.pos);
+    assert_eq!(paired, alone);
+}
+
+/// `read` from the other strand of [`REF`], which is its own reverse
+/// complement: placed from the other end, its bases reverse-complemented
+/// and its qualities and CIGAR reversed. Flipping both reverse flags swaps
+/// OT and OB and keeps read 1 and read 2.
+fn mirrored(read: &TestRead) -> TestRead {
+    let len = u32::try_from(REF.len()).expect("a short reference");
+    let mut mirrored = read.clone();
+    mirrored.pos = len - read.pos - read.ref_span();
+    mirrored.bases = read.bases.iter().rev().map(Base::inverse).collect();
+    mirrored.quals.reverse();
+    mirrored.cigar.reverse();
+    mirrored.flags ^= 0x30;
+    mirrored
+}
+
+/// The strand mirror of a pair keeps the mirror of the mate the pair keeps:
+/// the rule reads nothing the mirror changes, not which mate is left and
+/// not whether their bases agree. Which mate a column keeps is told apart
+/// by the column each mate makes alone.
+#[hegel::test(test_cases = crate::pinned::cases(1000))]
+fn the_strand_mirror_of_a_pair_keeps_the_mirrored_mate(tc: hegel::TestCase) {
+    let bases = |seq: &[u8]| seq.iter().map(|&b| Base::from(b)).collect::<Vec<_>>();
+    let reverse_complement: Vec<Base> = bases(REF).iter().rev().map(Base::inverse).collect();
+    assert_eq!(bases(REF), reverse_complement, "REF is its own mirror");
+
+    let case = tc.draw(shared_column());
+    let params = dedup_params();
+    let last = u32::try_from(REF.len() - 1).expect("a short reference");
+    let keeps = |reads: &[TestRead], pos: u32| {
+        let paired = column_debug(reads, &params, pos);
+        reads
+            .iter()
+            .map(|read| column_debug(std::slice::from_ref(read), &params, pos) == paired)
+            .collect::<Vec<_>>()
+    };
+    let mirror: Vec<TestRead> = case.reads.iter().map(mirrored).collect();
+    assert_eq!(keeps(&case.reads, case.pos), keeps(&mirror, last - case.pos), "{case:?}");
 }

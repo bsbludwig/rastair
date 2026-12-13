@@ -191,7 +191,6 @@ impl ColumnDraft {
                 drops_overlapping_mate(
                     column,
                     &view,
-                    base,
                     baseq,
                     params,
                     reference_base,
@@ -263,8 +262,8 @@ impl ColumnDraft {
                     .flatten();
                 // A deduplicated column keeps one read per fragment, and that
                 // read is not necessarily the one carrying the fragment's
-                // indel: when the mates disagree the rule can drop exactly the
-                // mate that spans it, and the fragment's only indel observation
+                // indel: the rule can drop exactly the mate that spans it,
+                // and the fragment's only indel observation
                 // would go with it. The mate then speaks for the fragment.
                 let observe = |view: &AlignmentView<'_, '_, RastairReadExtras>| {
                     let allele = build_indel_observation(view, idx, draft.segment.as_ref())?;
@@ -494,19 +493,14 @@ enum Overlap {
 /// Called once per read inside an overlap, in column order. The left mate
 /// (lower record index) is always seen first, so it is the one that decides:
 /// it looks its mate up in the column, applies the overlap rule — drop the
-/// later one when both show the same base, else the base of lower quality,
-/// the second-in-template read's when the qualities are equal —
+/// read of lower base quality, the second-in-template one when the
+/// qualities are equal, whether or not the bases agree —
 /// and, when it wins, records the mate for the `mate_drops` check the right
 /// mate then hits. Deciding at the left mate keeps every kept read
 /// accumulating in column order.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the read, its base and quality, and the column around it"
-)]
 fn drops_overlapping_mate(
     column: &PileupColumn<'_, RastairReadExtras>,
     view: &AlignmentView<'_, '_, RastairReadExtras>,
-    base: Base,
     baseq: u8,
     params: &PileupMappingParams,
     reference_base: Base,
@@ -533,19 +527,20 @@ fn drops_overlapping_mate(
     let Some(mate) = scratch.mates.resolve(column, slot, params, reference_base, context) else {
         return Overlap::Keep;
     };
-    let Some(Observed { base: mate_base, baseq: mate_baseq, .. }) = mate.observed else {
+    let Some(Observed { baseq: mate_baseq, .. }) = mate.observed else {
         return Overlap::Keep;
     };
 
-    // A pair counts once: by the earlier read when the bases agree; when
-    // they disagree by the base of higher quality, which is the likelier
-    // one, and by read 1's when the qualities are equal.
+    // A pair counts once, by the read of higher quality: of two different
+    // bases the likelier one. Neither which read is left nor the bases decide
+    // between two agreeing mates, since the strand mirror swaps left and
+    // right but keeps qualities and read numbers; read 1 breaks a tie.
     let mate_wins = match mate_baseq.cmp(&baseq) {
         Ordering::Greater => true,
         Ordering::Less => false,
         Ordering::Equal => !mate.second_in_template,
     };
-    if base != mate_base && mate_wins {
+    if mate_wins {
         return Overlap::Drop;
     }
     if let Err(slot) = scratch.mate_drops.binary_search(&mate_idx) {

@@ -22,12 +22,9 @@
 //! `canonical_rows_are_mirror_invariant` (`standard.rs`) checks the rows of
 //! columns without engine scores (`ev_*`) and with the entropy at 0; the
 //! entropy has a property of its own (`metrics::entropy`).
-//!
-//! shortcut: where overlapping mates agree, the column keeps the mate that
-//! starts first (`drops_overlapping_mate`, `from_seqair::column`), which is
-//! the other mate in the mirror, so the kept read's qualities and position
-//! can differ there; choose the mate by something the mirror keeps when the
-//! models are next retrained.
+//! Of two overlapping mates a column counts the one of higher base quality,
+//! read 1 on a tie (`drops_overlapping_mate`, `from_seqair::column`), which
+//! the mirror keeps: `the_strand_mirror_of_a_pair_keeps_the_mirrored_mate`.
 
 use crate::{
     metrics::{AlleleMetrics, MetricsForAlt},
