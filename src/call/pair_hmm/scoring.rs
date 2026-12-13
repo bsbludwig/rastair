@@ -36,10 +36,12 @@
 //! read where their mates' alignments place them ([`Placement`]).
 
 use super::{
-    Allele, Cluster, Event, HapIdx, HaplotypeScores, MAX_EVENTS, MAX_HAPLOTYPES, ReadScores,
+    Allele, Cluster, Event, EventIdx, HapIdx, HaplotypeScores, MAX_EVENTS, MAX_HAPLOTYPES,
+    ReadScores,
 };
 use crate::{
     call::{phasing::FragmentId, pileup::indels::IndelAllele},
+    utils::ByStrand,
     vcf::CpgSide,
 };
 use compair::{
@@ -597,12 +599,17 @@ fn prepare_with(
     }
     drop_respellings(&mut cluster, &mut haplotypes);
     let width = band_width(longest);
-    // shortcut: indel-made CpGs stay at β ½; extend once SNV-only clusters measure well.
     let substitutions_only =
         cluster.events().iter().all(|event| matches!(event.allele, Allele::Base(_)));
+    let anchors: SmallVec<usize, MAX_EVENTS> =
+        cluster.events().iter().filter_map(window_anchor).collect();
+    // Without conversion no methylation level makes one allele read as
+    // another, so every strand tells the events apart.
+    if substitutions_only && conversion.efficiency() != Probability::ZERO {
+        cluster.confounded = confounded_strands(&cluster, &haplotypes, &anchors);
+    }
+    // shortcut: indel-made CpGs stay at β ½; extend once SNV-only clusters measure well.
     let (haplotypes, slots) = if levels == CpgLevels::Profiled && substitutions_only {
-        let anchors: SmallVec<usize, MAX_EVENTS> =
-            cluster.events().iter().filter_map(window_anchor).collect();
         let profiled = with_profiled_cpgs(
             cluster.haplotypes(),
             &reference,
@@ -635,6 +642,52 @@ fn prepare_with(
         return None;
     }
     Some(Prepared { cluster, haplotypes, slots, fragments, bands, conversion })
+}
+
+/// By event, the TAPS strands that cannot tell it apart: on which a fragment
+/// can read the same under some haplotype carrying the event and some
+/// without it, at some methylation level of their `CpG`s. The haplotypes are
+/// compared at every event's anchor and its two neighbours, where a
+/// substitution changes bases and `CpG` roles. A haplotype's base reads as
+/// itself, and also as `T` at a top-strand `CpG` `C` on OT and as `A` at a
+/// bottom-strand `CpG` `G` on OB.
+///
+/// For substitutions only: an indel shifts the positions it is compared at.
+fn confounded_strands(
+    cluster: &Cluster,
+    haplotypes: &[Haplotype],
+    anchors: &[usize],
+) -> [ByStrand<bool>; MAX_EVENTS] {
+    let positions: SmallVec<usize, { 3 * MAX_EVENTS }> =
+        anchors.iter().flat_map(|&a| a.saturating_sub(1)..=a.saturating_add(1)).collect();
+    let reads_as = |haplotype: &Haplotype, q: usize, strand: Strand| -> SmallVec<Base, 2> {
+        let Some(&base) = haplotype.bases().get(q) else { return SmallVec::new() };
+        let converted = match (haplotype.site(q).map(|site| site.cpg), strand) {
+            (Some(CpgRole::TopC), Strand::OT) => Some(Base::T),
+            (Some(CpgRole::BottomG), Strand::OB) => Some(Base::A),
+            _ => None,
+        };
+        std::iter::once(base).chain(converted).collect()
+    };
+    let alike = |one: &Haplotype, other: &Haplotype, strand: Strand| {
+        positions.iter().all(|&q| {
+            let theirs = reads_as(other, q, strand);
+            reads_as(one, q, strand).iter().any(|base| theirs.contains(base))
+        })
+    };
+    let subsets = || cluster.haplotypes().iter().zip(haplotypes);
+    std::array::from_fn(|position| {
+        let Some(event) = EventIdx::new(position) else { return ByStrand::default() };
+        let confounded = |strand: Strand| {
+            subsets().any(|(with, one)| {
+                with.carries(event)
+                    && subsets().any(|(without, other)| {
+                        !without.carries(event) && alike(one, other, strand)
+                    })
+            })
+        };
+        ByStrand { ot: confounded(Strand::OT), ob: confounded(Strand::OB) }
+    })
 }
 
 /// Keeps one haplotype per sequence: the one with the fewest events, the
@@ -952,6 +1005,8 @@ fn rows(
                 fragment.mapq,
                 [f32::NEG_INFINITY; MAX_HAPLOTYPES],
             );
+            // Both mates of a pair read one strand.
+            scores.strand = fragment.mates().next().map(|mate| mate.read.strand());
             let mut summed = 0usize;
             // The mates first: `zip` would take a row past the last mate.
             for (mate, row) in fragment.mates.iter().zip(rows.by_ref()) {
@@ -1020,7 +1075,7 @@ pub fn unexplained_joined_rows(indels: MateIndels) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::call::pair_hmm::{EventIdx, HapIdx, HapPair, fixtures::ALT};
+    use crate::call::pair_hmm::{EventIdx, HapIdx, HapPair, RecordReads, fixtures::ALT};
     use crate::call::{test_helpers::pos0, variant_calling::VariantCallingParams};
 
     #[test]
@@ -1644,22 +1699,55 @@ mod tests {
     /// The substitution of `alt` at `at` scored over `reads`, with the
     /// divergent `CpG`s profiled or at one half.
     fn snv(at: usize, alt: u8, reads: &[HaplotypeFragment], levels: CpgLevels) -> HaplotypeScores {
-        let window: Vec<Base> = WINDOW.iter().map(|&b| Base::from(b)).collect();
-        let event = Event {
+        snv_over(WINDOW, at, alt, reads, levels)
+    }
+
+    /// [`snv`] in `window`.
+    fn snv_over(
+        window: &[u8],
+        at: usize,
+        alt: u8,
+        reads: &[HaplotypeFragment],
+        levels: CpgLevels,
+    ) -> HaplotypeScores {
+        prepared(window, vec![substitution(at, alt)], reads, levels)
+            .align(&mut HaplotypeScratch::default())
+            .expect("scores")
+    }
+
+    /// The substitution of `alt` at `at`.
+    fn substitution(at: usize, alt: u8) -> Event {
+        Event {
             anchor: pos0(u32::try_from(at).expect("fits")),
             allele: Allele::Base(Base::from(alt)),
-        };
-        prepare_with(
-            &window,
-            Pos0::ZERO,
-            [event],
-            reads.to_vec(),
-            VariantCallingParams::default().conversion_model(),
-            levels,
-        )
-        .expect("prepared")
-        .align(&mut HaplotypeScratch::default())
-        .expect("scores")
+        }
+    }
+
+    /// `events` in `window` over `reads`, ready for the kernel.
+    fn prepared(
+        window: &[u8],
+        events: Vec<Event>,
+        reads: &[HaplotypeFragment],
+        levels: CpgLevels,
+    ) -> Prepared {
+        let efficiency = VariantCallingParams::default().conversion_efficiency;
+        prepared_converting(window, events, reads, levels, efficiency)
+    }
+
+    /// [`prepared`] with TAPS converting a methylated `C` at `efficiency`.
+    fn prepared_converting(
+        window: &[u8],
+        events: Vec<Event>,
+        reads: &[HaplotypeFragment],
+        levels: CpgLevels,
+        efficiency: Probability,
+    ) -> Prepared {
+        let window: Vec<Base> = window.iter().map(|&b| Base::from(b)).collect();
+        let params =
+            VariantCallingParams { conversion_efficiency: efficiency, ..Default::default() };
+        let conversion = params.conversion_model();
+        prepare_with(&window, Pos0::ZERO, events, reads.to_vec(), conversion, levels)
+            .expect("prepared")
     }
 
     /// `log10` of how much likelier the reads are under the homozygote of the
@@ -1813,6 +1901,338 @@ mod tests {
         assert!(close(counts.alone(Partner::Other), 10.0 / 12.0));
         let all_unconverted = Conversions { converted: 0.0, unconverted: 10.0, ..counts };
         assert!(close(all_unconverted.alone(Partner::Converted), 1.0 / 7.0));
+    }
+
+    fn complement(base: u8) -> u8 {
+        match base {
+            b'A' => b'T',
+            b'C' => b'G',
+            b'G' => b'C',
+            b'T' => b'A',
+            other => other,
+        }
+    }
+
+    fn reverse_complement(bases: &[u8]) -> Vec<u8> {
+        bases.iter().rev().map(|&base| complement(base)).collect()
+    }
+
+    /// The strands [`confounded_strands`] finds for the substitution of
+    /// `alt` at `at` in `window`, at conversion `efficiency`.
+    fn confounded_at(window: &[u8], at: usize, alt: u8, efficiency: Probability) -> ByStrand<bool> {
+        confounded_converting(window, vec![substitution(at, alt)], efficiency)[0]
+    }
+
+    /// The strands [`confounded_strands`] finds for each of `events` in
+    /// `window`, in cluster order.
+    fn confounded_of(window: &[u8], events: Vec<Event>) -> Vec<ByStrand<bool>> {
+        let efficiency = VariantCallingParams::default().conversion_efficiency;
+        confounded_converting(window, events, efficiency)
+    }
+
+    fn confounded_converting(
+        window: &[u8],
+        events: Vec<Event>,
+        efficiency: Probability,
+    ) -> Vec<ByStrand<bool>> {
+        let n = events.len();
+        let read = read_of(window, 0, window.len(), Strand::OT);
+        let prepared = prepared_converting(window, events, &[read], CpgLevels::Uniform, efficiency);
+        prepared.cluster.confounded[..n].to_vec()
+    }
+
+    /// `(ot, ob)` of each of `strands`.
+    fn pairs(strands: &[ByStrand<bool>]) -> Vec<(bool, bool)> {
+        strands.iter().map(|by| (by.ot, by.ob)).collect()
+    }
+
+    /// Both bases of a reference `CpG` changed, `C>T` and `G>A`: OT confuses
+    /// the `C>T` (a methylated `C` reads as its `T`), OB the `G>A`.
+    #[test]
+    fn both_bases_of_a_cpg_changed_are_each_confounded_on_their_converting_strand() {
+        let cg = cg();
+        let found = confounded_of(WINDOW, vec![substitution(cg, b'T'), substitution(cg + 1, b'A')]);
+        assert_eq!(pairs(&found), [(true, false), (false, true)]);
+    }
+
+    /// `T>C` and `A>G` side by side make a `CpG` only together: on OT the
+    /// haplotype with both reads its methylated `C` as the one with the `G`
+    /// alone, on OB its methylated `G` as the one with the `C` alone.
+    #[test]
+    fn two_substitutions_making_a_cpg_together_are_each_confounded() {
+        let ta = (30..WINDOW.len() - 1)
+            .find(|&i| WINDOW[i] == b'T' && WINDOW[i + 1] == b'A' && WINDOW[i - 1] != b'C')
+            .expect("a TA");
+        let found = confounded_of(WINDOW, vec![substitution(ta, b'C'), substitution(ta + 1, b'G')]);
+        assert_eq!(pairs(&found), [(true, false), (false, true)]);
+    }
+
+    /// Two alts at an `A` before a `G`, `A>T` and `A>C`: the `A>C` makes a
+    /// `CpG` whose methylated `C` OT reads as the `T`, so a rival allele at
+    /// the site confounds each of them on OT, though neither turns the
+    /// reference into its alt.
+    #[test]
+    fn a_rival_allele_at_the_site_confounds_an_event() {
+        let ag = (30..WINDOW.len() - 1)
+            .find(|&i| WINDOW[i] == b'A' && WINDOW[i + 1] == b'G')
+            .expect("an AG");
+        let found = confounded_of(WINDOW, vec![substitution(ag, b'T'), substitution(ag, b'C')]);
+        assert_eq!(pairs(&found), [(true, false), (true, false)]);
+    }
+
+    /// A `C>T` at a reference `CpG` clustered with a deletion: no strand is
+    /// confounded, and OT reads count for the allele they show.
+    #[test]
+    fn a_cluster_with_an_indel_confounds_no_strand() {
+        let cg = cg();
+        let anchor = cg + 3;
+        let deleted =
+            IndelAllele::Deletion(std::iter::once(Base::from(WINDOW[anchor + 1])).collect());
+        let events = vec![
+            substitution(cg, b'T'),
+            Event { anchor: pos0(u32::try_from(anchor).expect("fits")), allele: deleted.into() },
+        ];
+        let alt = with_base(cg, b'T');
+        let mut reads = Vec::new();
+        for (i, (haplotype, shown, strand)) in [
+            (WINDOW, b'C', Strand::OT),
+            (WINDOW, b'C', Strand::OT),
+            (WINDOW, b'C', Strand::OT),
+            (WINDOW, b'C', Strand::OB),
+            (WINDOW, b'C', Strand::OB),
+            (alt.as_slice(), b'T', Strand::OB),
+            (alt.as_slice(), b'T', Strand::OB),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            reads.push(read_showing(haplotype, cg, shown, i, strand));
+        }
+        let prepared = prepared(WINDOW, events, &reads, CpgLevels::Profiled);
+        assert_eq!(pairs(&prepared.cluster.confounded), [(false, false); MAX_EVENTS]);
+        let scores = prepared.align(&mut HaplotypeScratch::default()).expect("scores");
+        let event = EventIdx::new(0).expect("event");
+        assert_eq!(scores.reads_over(&[event]), RecordReads { ad: [5, 2].into(), depth: 7 });
+    }
+
+    /// A substitution leaves a strand unable to tell it apart exactly where
+    /// TAPS can turn one allele into the other: a `C` and a `T` before a `G`
+    /// on OT, a `G` and an `A` after a `C` on OB, and only where TAPS
+    /// converts methylated bases at all. Its strand mirror swaps the two.
+    #[hegel::test]
+    fn a_strand_is_confounded_where_taps_turns_one_allele_into_the_other(tc: hegel::TestCase) {
+        use hegel::generators as gs;
+        const ACGT: [u8; 4] = *b"ACGT";
+        let converts = tc.draw(gs::booleans());
+        let efficiency = if converts {
+            VariantCallingParams::default().conversion_efficiency
+        } else {
+            Probability::ZERO
+        };
+        let len = tc.draw(gs::integers::<usize>().min_value(3).max_value(12));
+        let window: Vec<u8> =
+            (0..len).map(|_| tc.draw(gs::sampled_from(ACGT.as_slice()))).collect();
+        // Off the window's edges, where a neighbour is missing.
+        let at = tc.draw(gs::integers::<usize>().min_value(1).max_value(len - 2));
+        let reference = window[at];
+        let alt = ACGT
+            .into_iter()
+            .filter(|&b| b != reference)
+            .nth(tc.draw(gs::integers::<usize>().max_value(2)))
+            .expect("three other bases");
+        let alleles = |x, y| (reference, alt) == (x, y) || (reference, alt) == (y, x);
+        let expected = (
+            converts && alleles(b'C', b'T') && window[at + 1] == b'G',
+            converts && alleles(b'G', b'A') && window[at - 1] == b'C',
+        );
+        let found = confounded_at(&window, at, alt, efficiency);
+        assert_eq!((found.ot, found.ob), expected, "{:?}", String::from_utf8_lossy(&window));
+        let mirrored =
+            confounded_at(&reverse_complement(&window), len - 1 - at, complement(alt), efficiency);
+        assert_eq!((mirrored.ob, mirrored.ot), expected);
+    }
+
+    /// A read of `haplotype` from `start`, 50 long, at Q30, as fragment `id`.
+    fn fragment_from(haplotype: &[u8], start: usize, strand: Strand, id: u64) -> HaplotypeFragment {
+        fragment_of([mate_of(haplotype, start, 50, strand)], id)
+    }
+
+    /// The first `CpG` past the window's first thirty bases.
+    fn cg() -> usize {
+        (30..WINDOW.len() - 1).find(|&i| WINDOW[i] == b'C' && WINDOW[i + 1] == b'G').expect("a CpG")
+    }
+
+    /// At a `C>T` in a reference `CpG`, OT reads a methylated reference
+    /// fragment as the alt, so its reads count in neither `AD` nor `DP`; OB
+    /// reads count for the allele they show. The strand mirror, a `G>A` read
+    /// with the strands swapped, counts the same.
+    #[hegel::test(test_cases = crate::pinned::cases(100))]
+    fn a_cpg_c_to_t_counts_the_reads_of_the_unconverted_strand(tc: hegel::TestCase) {
+        use hegel::generators as gs;
+        let cg = cg();
+        // Strand, whether the fragment carries the alt, and its bases at the
+        // `C` and the `G`.
+        let classes = [
+            (Strand::OT, false, b'C', b'G'),
+            (Strand::OT, false, b'T', b'G'),
+            (Strand::OT, true, b'T', b'G'),
+            (Strand::OB, false, b'C', b'G'),
+            (Strand::OB, false, b'C', b'A'),
+            (Strand::OB, true, b'T', b'G'),
+        ];
+        let counts = classes.map(|_| tc.draw(gs::integers::<u32>().max_value(4)));
+        tc.assume(counts.iter().sum::<u32>() > 0);
+        let start = cg - 20;
+        let mirrored_start = WINDOW.len() - start - 50;
+        let mut reads = Vec::new();
+        let mut mirrored = Vec::new();
+        for (&(strand, _, at_c, at_g), &n) in classes.iter().zip(&counts) {
+            let mut shown = WINDOW.to_vec();
+            shown[cg] = at_c;
+            shown[cg + 1] = at_g;
+            let other = match strand {
+                Strand::OT => Strand::OB,
+                Strand::OB => Strand::OT,
+            };
+            for _ in 0..n {
+                let id = u64::try_from(reads.len()).expect("fits") + 1;
+                reads.push(fragment_from(&shown, start, strand, id));
+                mirrored.push(fragment_from(
+                    &reverse_complement(&shown),
+                    mirrored_start,
+                    other,
+                    id,
+                ));
+            }
+        }
+        let ob = |alt: bool| -> u32 {
+            classes
+                .iter()
+                .zip(&counts)
+                .filter(|((strand, carries, ..), _)| *strand == Strand::OB && *carries == alt)
+                .map(|(_, &n)| n)
+                .sum()
+        };
+        let event = EventIdx::new(0).expect("event");
+        let counted = snv(cg, b'T', &reads, CpgLevels::Profiled).reads_over(&[event]);
+        let expected =
+            RecordReads { ad: [ob(false), ob(true)].into(), depth: ob(false) + ob(true) };
+        assert_eq!(counted, expected);
+        let mirror = reverse_complement(WINDOW);
+        let at = mirror.len() - 1 - cg;
+        let mirror_counted =
+            snv_over(&mirror, at, b'A', &mirrored, CpgLevels::Profiled).reads_over(&[event]);
+        assert_eq!(mirror_counted, expected);
+    }
+
+    /// Where TAPS converts no methylated `C`, a `C>T` in a reference `CpG`
+    /// confounds no strand: both strands' reads count for the allele they
+    /// show, and so do the strand mirror's at a `G>A`.
+    #[hegel::test(test_cases = crate::pinned::cases(100))]
+    fn without_conversion_a_cpg_c_to_t_counts_the_reads_of_both_strands(tc: hegel::TestCase) {
+        use hegel::generators as gs;
+        let cg = cg();
+        // Strand and whether the fragment carries the alt.
+        let classes =
+            [(Strand::OT, false), (Strand::OT, true), (Strand::OB, false), (Strand::OB, true)];
+        let counts = classes.map(|_| tc.draw(gs::integers::<u32>().max_value(4)));
+        let start = cg - 20;
+        let mirrored_start = WINDOW.len() - start - 50;
+        let mut reads = Vec::new();
+        let mut mirrored = Vec::new();
+        for (&(strand, carries), &n) in classes.iter().zip(&counts) {
+            let shown = if carries { with_base(cg, b'T') } else { WINDOW.to_vec() };
+            let other = match strand {
+                Strand::OT => Strand::OB,
+                Strand::OB => Strand::OT,
+            };
+            for _ in 0..n {
+                let id = u64::try_from(reads.len()).expect("fits") + 1;
+                reads.push(fragment_from(&shown, start, strand, id));
+                mirrored.push(fragment_from(
+                    &reverse_complement(&shown),
+                    mirrored_start,
+                    other,
+                    id,
+                ));
+            }
+        }
+        // A reference fragment, so that there is always a read to score.
+        reads.push(fragment_from(WINDOW, start, Strand::OB, 1000));
+        mirrored.push(fragment_from(&reverse_complement(WINDOW), mirrored_start, Strand::OT, 1000));
+        let carrying = |alt: bool| -> u32 {
+            classes.iter().zip(&counts).filter(|((_, c), _)| *c == alt).map(|(_, &n)| n).sum()
+        };
+        let expected = RecordReads {
+            ad: [carrying(false) + 1, carrying(true)].into(),
+            depth: carrying(false) + carrying(true) + 1,
+        };
+        let event = EventIdx::new(0).expect("event");
+        let count = |window: &[u8], at: usize, alt: u8, reads: &[HaplotypeFragment]| {
+            let events = vec![substitution(at, alt)];
+            prepared_converting(window, events, reads, CpgLevels::Profiled, Probability::ZERO)
+                .align(&mut HaplotypeScratch::default())
+                .expect("scores")
+                .reads_over(&[event])
+        };
+        assert_eq!(count(WINDOW, cg, b'T', &reads), expected);
+        let mirror = reverse_complement(WINDOW);
+        assert_eq!(count(&mirror, mirror.len() - 1 - cg, b'A', &mirrored), expected);
+    }
+
+    /// A `T>C` that makes a `CpG`: OT reads a methylated alt fragment as the
+    /// reference, so OT reads count nowhere and OB reads for what they show.
+    #[test]
+    fn a_denovo_cpg_counts_the_reads_of_the_unconverted_strand() {
+        let at = tg();
+        let alt = with_base(at, b'C');
+        let mut reads = Vec::new();
+        for (i, (haplotype, shown, strand)) in [
+            (WINDOW, b'T', Strand::OT),
+            (WINDOW, b'T', Strand::OT),
+            (alt.as_slice(), b'C', Strand::OT),
+            (alt.as_slice(), b'T', Strand::OT),
+            (alt.as_slice(), b'T', Strand::OT),
+            (WINDOW, b'T', Strand::OB),
+            (WINDOW, b'T', Strand::OB),
+            (alt.as_slice(), b'C', Strand::OB),
+            (alt.as_slice(), b'C', Strand::OB),
+            (alt.as_slice(), b'C', Strand::OB),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            reads.push(read_showing(haplotype, at, shown, i, strand));
+        }
+        let event = EventIdx::new(0).expect("event");
+        let counted = snv(at, b'C', &reads, CpgLevels::Profiled).reads_over(&[event]);
+        assert_eq!(counted, RecordReads { ad: [2, 3].into(), depth: 5 });
+    }
+
+    /// An `A>T` changes no `CpG`, so every read counts for the allele it
+    /// shows, on either strand.
+    #[test]
+    fn a_substitution_away_from_cpgs_counts_the_reads_of_both_strands() {
+        let at = (30..WINDOW.len() - 30).find(|&i| WINDOW[i] == b'A').expect("an A");
+        let alt = with_base(at, b'T');
+        let mut reads = Vec::new();
+        for (i, (haplotype, shown, strand)) in [
+            (WINDOW, b'A', Strand::OT),
+            (WINDOW, b'A', Strand::OB),
+            (WINDOW, b'A', Strand::OB),
+            (alt.as_slice(), b'T', Strand::OT),
+            (alt.as_slice(), b'T', Strand::OT),
+            (alt.as_slice(), b'T', Strand::OT),
+            (alt.as_slice(), b'T', Strand::OB),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            reads.push(read_showing(haplotype, at, shown, i, strand));
+        }
+        let event = EventIdx::new(0).expect("event");
+        let scores = snv(at, b'T', &reads, CpgLevels::Profiled);
+        assert_eq!(scores.reads_over(&[event]), RecordReads { ad: [3, 4].into(), depth: 7 });
     }
 
     /// A score buffer that is not one score per read and haplotype has lost

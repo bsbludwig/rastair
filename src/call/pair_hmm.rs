@@ -76,6 +76,18 @@
 //! a 1 bp deletion in a 13-base homopolymer is only ~0.9 log10 likelier under
 //! the deletion. `AD` sums to `DP` but for the reads of another allele at the
 //! record's site.
+//! In an all-substitution cluster, a TAPS strand on which some haplotype
+//! carrying an event and some without it read alike, at some methylation
+//! level of their CpGs, cannot tell the event apart, and its reads count in
+//! neither `AD` nor `DP` of the event's record (`scoring::confounded_strands`):
+//! at a `C>T` in a reference CpG, OT's methylated reference fragments read as
+//! the alt; at an SNV that makes a CpG, the converting strand's methylated
+//! alt fragments read as the reference.
+//! A rival allele at the same site can confound an event: at an `A` before a
+//! `G`, OT leaves `A>T` out because a methylated `A>C` reads as the `T`.
+//! The rule does not read the CpG's methylation level, so a strand is left
+//! out where the CpG is unmethylated too; only at a conversion efficiency of
+//! zero is no strand confounded.
 //!
 //! **Genotypes.** A record's `GT`, `GQ` and `PL` all come from
 //! [`Verdict::genotype_likelihoods`], its genotypes over its own alleles with
@@ -107,8 +119,8 @@ use crate::call::{
     pileup::indels::IndelAllele,
     variant_calling::{GenotypeTag, GtAllele},
 };
-use crate::utils::MappingQualityExt;
-use seqair_types::{Base, MappingQuality, Phred, Pos0, SmallVec};
+use crate::utils::{ByStrand, MappingQualityExt};
+use seqair_types::{Base, MappingQuality, Phred, Pos0, SmallVec, Strand};
 use std::num::NonZeroU8;
 
 mod dosage;
@@ -238,6 +250,10 @@ pub struct Cluster {
     /// (a role at a window index some haplotypes have and others not) the
     /// haplotype carries; all zero unless the scoring profiled their levels.
     divergent_cpgs: [u32; MAX_HAPLOTYPES],
+    /// By [`EventIdx::position`], the TAPS strands that cannot tell the
+    /// event apart (`scoring::confounded_strands`); none outside an
+    /// all-substitution cluster.
+    confounded: [ByStrand<bool>; MAX_EVENTS],
 }
 
 impl Cluster {
@@ -252,6 +268,7 @@ impl Cluster {
             haplotypes: HapIdx::all_valid(&events),
             events,
             divergent_cpgs: [0; MAX_HAPLOTYPES],
+            confounded: [ByStrand::default(); MAX_EVENTS],
         })
     }
 
@@ -422,6 +439,9 @@ pub struct ReadScores {
     /// `log10_alone` with the divergent `CpG`s at the level profiled for both
     /// chromosomes carrying them; equal to it for a haplotype without any.
     log10_doubled: [f32; MAX_HAPLOTYPES],
+    /// The fragment's TAPS strand; `None` in a row built from bare scores,
+    /// which no strand leaves out of [`HaplotypeScores::reads_over`].
+    strand: Option<Strand>,
 }
 
 impl ReadScores {
@@ -432,7 +452,7 @@ impl ReadScores {
         mapq: MappingQuality,
         log10: [f32; MAX_HAPLOTYPES],
     ) -> Self {
-        Self { fragment, mapq, log10_alone: log10, log10_doubled: log10 }
+        Self { fragment, mapq, log10_alone: log10, log10_doubled: log10, strand: None }
     }
 
     /// The likelihood under `hap`, its divergent `CpG`s at the level profiled
@@ -726,7 +746,8 @@ impl HaplotypeScores {
     /// one a chromosome cannot carry with them, which counts in `DP` only.
     /// A read counts when that allele beats every other by
     /// [`INFORMATIVE_LOG10`]; one that cannot tell them apart, as one ending
-    /// before the site cannot, counts nowhere.
+    /// before the site cannot, counts nowhere, and so does every read of a
+    /// strand that cannot tell one of `events` from its absence.
     #[must_use]
     pub fn reads_over(&self, events: &[EventIdx]) -> RecordReads {
         let other = events.len() + 1;
@@ -744,8 +765,19 @@ impl HaplotypeScores {
         };
         let alleles: SmallVec<(HapIdx, usize), MAX_HAPLOTYPES> =
             self.cluster.haplotypes.iter().map(|&hap| (hap, allele(hap))).collect();
+        let confounded = |strand: Strand| {
+            events.iter().any(|event| {
+                self.cluster.confounded.get(event.position()).is_some_and(|by| match strand {
+                    Strand::OT => by.ot,
+                    Strand::OB => by.ob,
+                })
+            })
+        };
         let mut reads = RecordReads { ad: std::iter::repeat_n(0, other).collect(), depth: 0 };
         for read in &self.reads {
+            if read.strand.is_some_and(confounded) {
+                continue;
+            }
             let mut best: SmallVec<f32, { MAX_EVENTS + 2 }> =
                 std::iter::repeat_n(f32::NEG_INFINITY, other + 1).collect();
             for &(hap, allele) in &alleles {
