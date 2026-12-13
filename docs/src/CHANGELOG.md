@@ -10,6 +10,7 @@ Calling:
   Along with some other changes, this should be another great performance improvement for Rastair.
 - `call` calls indels in every run, with a TAPS-aware pair-HMM instead of the ML model; `--experimental-indels` is gone, and the bundled model no longer contains indel models.
   Indels at most 20 bp apart are called together, against haplotypes carrying every combination of them, with positions showing a nearby SNV left open.
+- The pair-HMM scores both reads of a pair as one fragment, drawn from one haplotype, where it scored only the read reaching further: the other read's bases count, and a pair whose reads each cover one of two candidates links them. Where the reads overlap they are joined into one read at the shift where their sequences agree, the better-quality base where they disagree, so each base of the molecule counts once; `--keep-overlapping-reads` scores both reads whole instead.
   An indel allele needs at least 5% of the column's depth, besides `--min-indel-ao`, to be scored.
 - An SNV and an indel at one position can sit on the same haplotype, as a complex allele often is spelled; reads carrying both were charged against every haplotype.
 - An indel record's `GT` is the likeliest genotype of its own `PL` among those carrying a called allele, so `GT`, `GQ` and `PL` agree.

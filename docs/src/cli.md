@@ -73,7 +73,7 @@ Only variants that pass all filters are written by default. Use `--all` to get a
   Default value: `false`
 * `--keep-overlapping-reads` — Whether to keep overlapping paired-end reads
 
-   With `--unpaired` this is ignored because read-pair overlap deduplication is disabled.
+   With `--unpaired` this is ignored because read-pair overlap deduplication is disabled. The pair-HMM then scores both mates of a pair whole, instead of joining them into one read where they overlap.
 
   Default value: `false`
 * `--max-coverage <MAX_COVERAGE>` — Maximum number of reads to consider at one position

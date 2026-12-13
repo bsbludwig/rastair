@@ -13,7 +13,9 @@ A cluster's candidates are its indel alleles with at least `--min-indel-ao` read
 Rastair builds a local haplotype for every combination of candidates one allele can carry: the reference, each candidate, and candidates at different positions together (two at the same position, or a deletion over another candidate's position, cannot be on the same allele).
 Every read covering the cluster is then aligned to each haplotype by a pairHMM that takes into a account the possibility of chemical conversion when calculating the probability of a read given a haplotype.
 We also discount gaps inside tandem repeats within a read, where polymerase slippage makes them more common.
-Only one read of each read pair is used (the one reaching further), and only reads with a mapping quality of at least the `call` minimum and a known strand.
+Both reads of a pair are scored together, as one fragment: they come from one molecule, so a haplotype has to explain both, and a pair whose reads each cover one of two candidates says which allele carries both.
+Where the two reads overlap they are joined into one read, at the shift where their sequences agree, so each base of the molecule counts once and a repeat tract that a read ends in is still seen whole: where the reads disagree the base with the higher quality is taken, or neither when they are equal; `--keep-overlapping-reads` scores both reads whole instead.
+Only reads with a mapping quality of at least the `call` minimum and a known strand are used.
 
 Near the cluster, positions where at least five reads show a non-reference base that TAPS conversion cannot explain, most likely a SNV, match any base in every haplotype, so that such a SNV does not count against the reads carrying it.
 
