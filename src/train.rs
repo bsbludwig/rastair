@@ -929,14 +929,25 @@ fn fit_model(
 ) -> Result<(RandomForest, PlattScaling)> {
     info!(seed, examples = data.len(), "Training model");
 
-    let reservoir::Split { train, holdout } = reservoir::split(data, request)?;
+    let reservoir::Split { train, holdout, holdout_sites } = reservoir::split(data, request)?;
     let train_positives = train.labels.iter().filter(|&&l| l == Label::Positive.weight()).count();
     info!(
         training = train.labels.len(),
         positive = train_positives,
         negative = train.labels.len().saturating_sub(train_positives),
         holdout = holdout.labels.len(),
+        holdout_positive_sites = holdout_sites.positive,
+        holdout_negative_sites = holdout_sites.negative,
         "Subsampled"
+    );
+    // One site per class, at however many depths, fits Platt to that site's
+    // scores: the calibration would be meaningless and ship silently.
+    ensure!(
+        holdout_sites.positive >= 2 && holdout_sites.negative >= 2,
+        "Platt calibration needs at least two held-out sites per class, but the holdout has {} \
+         positive and {} negative sites",
+        holdout_sites.positive,
+        holdout_sites.negative
     );
 
     // `max_depth == 0` means unbounded (grow until pure).
@@ -1309,6 +1320,43 @@ mod tests {
         assert!(fit_platt_scaling(&[0.9, 0.1], &[1.0, 1.0]).is_err());
         let platt = fit_platt_scaling(&[0.9, 0.8, 0.2, 0.1], &[1.0, 1.0, 0.0, 0.0]).unwrap();
         assert!(platt.a < 0.0, "higher scores must mean higher probability: {platt:?}");
+    }
+
+    /// Two positive sites leave one for the holdout after the draw takes the
+    /// other; its rows at several depths are still one site.
+    #[test]
+    fn a_holdout_with_one_site_of_a_class_is_refused() -> Result<()> {
+        let params = TrainCli::try_parse_from([
+            "train",
+            "--fasta-file=tests/data/test.fasta.gz",
+            "tests/data/test.bam",
+            "truth.vcf.gz",
+        ])?
+        .train;
+        let request = SamplingRequest { positive: 1, negative: 10 };
+        let mut data = TrainingData::for_request(2, request, 1, 3);
+        let keys = SiteKeys::new(0, MlModel::Cpg);
+        for site in 0..12_u32 {
+            let label = if site < 2 { Label::Positive } else { Label::Negative };
+            for depth in 0..3 {
+                let row = [f32::from(u16::try_from(site)?), f32::from(u16::try_from(depth)?)];
+                data.add_example(
+                    &row,
+                    label,
+                    Category(0),
+                    "chr1".into(),
+                    site.into(),
+                    depth,
+                    keys,
+                )?;
+            }
+        }
+        data.finish();
+        let Err(error) = fit_model(MlModel::Cpg, &data, &params, request, 0) else {
+            return Err(eyre!("one positive site cannot calibrate"));
+        };
+        assert!(error.to_string().contains("1 positive"), "{error}");
+        Ok(())
     }
 
     /// `--export-features` is joined against VCFs, whose positions are 1-based.

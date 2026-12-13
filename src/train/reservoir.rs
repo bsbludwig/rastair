@@ -17,7 +17,8 @@
 //! The draw takes each class's request across the categories in proportion
 //! to the rows collection saw of each, positives lifted to at least
 //! [`CATEGORY_FLOOR`] of the request; the holdout keeps every cell's share of
-//! the population, so an ML threshold means what it did.
+//! the population, so an ML threshold means what it did, except that a cell
+//! the draw exhausted leaves its share to the rest of its class.
 
 use crate::metrics::ml::types::MlModel;
 use color_eyre::eyre::{Context as _, ContextCompat as _, Result, ensure};
@@ -562,17 +563,20 @@ pub(super) struct Matrix {
 pub(super) struct Split {
     pub(super) train: Matrix,
     pub(super) holdout: Matrix,
+    /// Distinct sites in the holdout per class; a site's depths are rows of
+    /// one site.
+    pub(super) holdout_sites: ByLabel<usize>,
 }
 
 /// Draw `request` sites for training (see [`SamplingRequest::by_cell`]), every
 /// row of each, and a holdout from what is left. `data` must be finished.
 ///
 /// The holdout keeps the proportion of rows collection saw of every
-/// [`Cell`]: the reservoir is far more balanced than the population, and
-/// calibrating on it would shift what an ML threshold means. It leaves out
-/// every site the draw took, so that a site the forest was fitted on at one
-/// depth does not calibrate it at another, where it would look surer than it
-/// is.
+/// [`Cell`] ([`holdout_shape`]): the reservoir is far more balanced than the
+/// population, and calibrating on it would shift what an ML threshold means.
+/// It leaves out every site the draw took, so that a site the forest was
+/// fitted on at one depth does not calibrate it at another, where it would
+/// look surer than it is.
 pub(super) fn split(data: &TrainingData, request: SamplingRequest) -> Result<Split> {
     let cells = data.cells();
     let sites: Vec<Vec<&[usize]>> =
@@ -607,20 +611,33 @@ pub(super) fn split(data: &TrainingData, request: SamplingRequest) -> Result<Spl
     let holdout = holdout_shape(&data.seen, &leftover.iter().map(Vec::len).collect::<Vec<_>>());
     let holdout_indices: Vec<usize> =
         leftover.iter().zip(holdout).flat_map(|(left, n)| left.iter().take(n).copied()).collect();
-    Ok(Split { train: build_matrix(data, train)?, holdout: build_matrix(data, holdout_indices)? })
+    let held_sites = |label| {
+        holdout_indices
+            .iter()
+            .filter_map(|&i| data.examples.get(i))
+            .filter(|e| e.label == label)
+            .map(|e| (&e.chrom, e.pos))
+            .collect::<HashSet<_>>()
+            .len()
+    };
+    let holdout_sites =
+        ByLabel { positive: held_sites(Label::Positive), negative: held_sites(Label::Negative) };
+    Ok(Split {
+        train: build_matrix(data, train)?,
+        holdout: build_matrix(data, holdout_indices)?,
+        holdout_sites,
+    })
 }
 
-/// The largest holdout, at most [`MAX_HOLDOUT`] rows, whose cells keep the
-/// population's shares and fit their leftovers. A class with leftovers keeps
-/// at least one row: Platt calibration cannot be fit without both.
+/// The largest holdout, at most [`MAX_HOLDOUT`] rows, that keeps the
+/// population's class ratio and, within each class, the population's shares
+/// of the cells that have leftovers, and fits those leftovers. A cell the
+/// training draw exhausted gives its share to the other cells of its class:
+/// held to it, a single rare site would shrink the whole holdout. A class
+/// with leftovers keeps at least one row: Platt calibration cannot be fit
+/// without both.
 ///
 /// Falls back to [`capped_leftovers`] when there is no population to follow.
-#[expect(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    clippy::cast_precision_loss,
-    reason = "the f64 to usize casts saturate, and each is clamped by a `min` against a count"
-)]
 fn holdout_shape(seen: &[u64], leftover: &[usize]) -> Vec<usize> {
     let total: u64 = seen.iter().sum();
     if total == 0 {
@@ -642,27 +659,50 @@ fn holdout_shape(seen: &[u64], leftover: &[usize]) -> Vec<usize> {
             })
             .collect();
     }
-    let shares: Vec<f64> = seen.iter().map(|&n| n as f64 / total as f64).collect();
-    let mut size = MAX_HOLDOUT.min(leftover.iter().sum());
-    for (share, &left) in shares.iter().zip(leftover) {
-        if *share > 0.0 {
-            size = size.min((left as f64 / share).floor() as usize);
+    let total = u128::from(total);
+    let class = |label| {
+        seen.iter()
+            .zip(leftover)
+            .enumerate()
+            .filter(move |(i, _)| Cell::at(*i).label == label)
+            .map(|(i, (&n, &left))| (i, u128::from(n), left))
+    };
+    let live = |label| class(label).filter(|&(_, n, left)| n > 0 && left > 0);
+    let population = |label| class(label).map(|(_, n, _)| n).sum::<u128>();
+    let live_population = |label| live(label).map(|(_, n, _)| n).sum::<u128>();
+    // The most rows a class can hold with each live cell at its share.
+    let room = |label| {
+        let shared = live_population(label);
+        live(label).map(|(_, n, left)| (left as u128).saturating_mul(shared) / n).min()
+    };
+    let max = MAX_HOLDOUT as u128;
+    let mut size = max.min(leftover.iter().sum::<usize>() as u128);
+    for label in Label::ALL {
+        if let Some(room) = room(label) {
+            size = size.min(room.min(max) * total / population(label));
         }
     }
-    let mut holdout: Vec<usize> = shares
-        .iter()
-        .zip(leftover)
-        .map(|(share, &left)| ((size as f64 * share).round() as usize).min(left))
-        .collect();
-    // A class whose share rounded to nothing still needs one row, or Platt
-    // is fit on one class.
-    for label in Label::ALL {
-        if class_total(&holdout, label) == 0
-            && let Some(i) = (0..leftover.len())
-                .find(|&i| Cell::at(i).label == label && leftover.get(i) > Some(&0))
-            && let Some(n) = holdout.get_mut(i)
-        {
-            *n = 1;
+    let at_least = |label| u128::from(room(label).is_some());
+    let positive = ((size * population(Label::Positive) + total / 2) / total)
+        .min(size.saturating_sub(at_least(Label::Negative)))
+        .max(at_least(Label::Positive));
+    let negative = size.saturating_sub(positive).max(at_least(Label::Negative));
+
+    let mut holdout = vec![0; leftover.len()];
+    for (label, target) in [(Label::Positive, positive), (Label::Negative, negative)] {
+        let shared = live_population(label);
+        if shared == 0 {
+            continue;
+        }
+        // Rounded at cumulative shares, so the cells sum to the target.
+        let (mut cumulative, mut assigned) = (0, 0);
+        for (i, n, left) in live(label) {
+            cumulative += n;
+            let end = (target * cumulative + shared / 2) / shared;
+            if let Some(slot) = holdout.get_mut(i) {
+                *slot = usize::try_from(end - assigned).unwrap_or(left).min(left);
+            }
+            assigned = end;
         }
     }
     holdout
@@ -1056,7 +1096,20 @@ mod tests {
         data.finish();
         let positive = tc.draw(gs::integers::<usize>().min_value(1).max_value(20));
         let negative = tc.draw(gs::integers::<usize>().min_value(1).max_value(20));
-        let split = split(&data, classes(positive, negative)).unwrap();
+        let split = match split(&data, classes(positive, negative)) {
+            Ok(split) => split,
+            // A site with depths in both categories leaves the holdout of one
+            // cell when the other cell's draw takes it. So the holdout can run
+            // out, but only once the draw has taken every site of both
+            // classes, which a class's rounded request exceeds by at most one.
+            Err(error) => {
+                assert!(error.to_string().contains("needs a holdout"), "{error:?}");
+                let (pos_sites, neg_sites) = (sites.div_ceil(2) as usize, (sites / 2) as usize);
+                assert!(pos_sites <= positive + 1, "{pos_sites} positive sites, {positive} drawn");
+                assert!(neg_sites <= negative + 1, "{neg_sites} negative sites, {negative} drawn");
+                return;
+            }
+        };
         #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "small sites")]
         let sites_of = |matrix: &Matrix| -> HashSet<u32> {
             matrix.features.column(0).iter().map(|&site| site as u32).collect()
@@ -1099,6 +1152,79 @@ mod tests {
         let holdout = class_of(&holdout_shape(&cells(3, 10_000_000, 0, 0), &[1, 500_000, 0, 0]));
         assert_eq!(holdout.positive, 1);
         assert!(holdout.negative > 0);
+    }
+
+    /// One rare site the training draw took leaves its category nothing to
+    /// hold out; held to that category's share, the whole holdout would
+    /// shrink to one row per class.
+    #[test]
+    fn an_exhausted_category_gives_its_share_to_the_others_of_its_class() {
+        let holdout = holdout_shape(&cells(10_000, 990_000, 1, 0), &[5_000, 500_000, 0, 0]);
+        assert_eq!(holdout, [1_000, 99_000, 0, 0]);
+    }
+
+    /// The holdout fits the leftovers and the bound and keeps a row for each
+    /// class that has leftovers. With both classes left, it keeps the
+    /// population's class ratio and, within a class, the shares of the
+    /// categories with leftovers, up to rounding; and it is the largest such:
+    /// the bound, or some category's leftovers up to rounding, stops it.
+    #[hegel::test]
+    fn the_holdout_is_the_largest_that_keeps_the_population_shares(tc: hegel::TestCase) {
+        let categories = tc.draw(gs::integers::<usize>().min_value(1).max_value(8));
+        let seen: Vec<u64> = (0..2 * categories)
+            .map(|_| tc.draw(gs::integers::<u64>().max_value(10_000_000)))
+            .collect();
+        let leftover: Vec<usize> = (0..2 * categories)
+            .map(|_| tc.draw(gs::integers::<usize>().max_value(300_000)))
+            .collect();
+        let holdout = holdout_shape(&seen, &leftover);
+        assert_eq!(holdout.len(), leftover.len());
+        assert!(holdout.iter().zip(&leftover).all(|(held, left)| held <= left));
+        let size: usize = holdout.iter().sum();
+        assert!(size <= MAX_HOLDOUT, "{holdout:?}");
+        let total: u64 = seen.iter().sum();
+        if total == 0 {
+            return;
+        }
+
+        #[expect(clippy::cast_precision_loss, reason = "test counts are far below 2^52")]
+        let real = |n: usize| n as f64;
+        #[expect(clippy::cast_precision_loss, reason = "test counts are far below 2^52")]
+        let real64 = |n: u64| n as f64;
+        let in_class = |label| {
+            (0..seen.len()).filter(move |&i| Cell::at(i).label == label).filter_map(|i| {
+                Some((seen.get(i).copied()?, leftover.get(i).copied()?, holdout.get(i).copied()?))
+            })
+        };
+        let live = |label| in_class(label).filter(|&(n, left, _)| n > 0 && left > 0);
+        // With one class exhausted, Platt calibration fails whatever is held.
+        let both_live = Label::ALL.into_iter().all(|label| live(label).next().is_some());
+        for label in Label::ALL {
+            let held = class_total(&holdout, label);
+            let population: u64 = in_class(label).map(|(n, ..)| n).sum();
+            let live_population: u64 = live(label).map(|(n, ..)| n).sum();
+            assert_eq!(held > 0, live_population > 0, "{label:?} in {holdout:?}");
+            assert!(
+                in_class(label).all(|(n, left, h)| h == 0 || (n > 0 && left > 0)),
+                "{holdout:?}"
+            );
+            if both_live {
+                let expected = real(size) * real64(population) / real64(total);
+                assert!(
+                    (real(held) - expected).abs() <= 1.0,
+                    "{label:?}: held {held}, population ratio gives {expected:.2}"
+                );
+            }
+            for (n, _, h) in live(label) {
+                let expected = real(held) * real64(n) / real64(live_population);
+                assert!((real(h) - expected).abs() <= 1.0, "held {h}, share gives {expected:.2}");
+            }
+        }
+        let full = Label::ALL
+            .into_iter()
+            .flat_map(live)
+            .any(|(_, left, held)| held.saturating_add(3) >= left);
+        assert!(!both_live || size + 1 >= MAX_HOLDOUT || full, "{holdout:?} of {leftover:?}");
     }
 
     #[test]

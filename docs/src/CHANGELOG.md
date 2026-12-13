@@ -65,6 +65,7 @@ Calling:
 - The bundled model is retrained on the fixes above and the pair-HMM's evidence, in a flat file format: a model trained with an earlier version cannot be loaded and has to be retrained with `rastair ml train`.
 - `ml train` no longer accepts `--ml-features`; the standard features are the only set.
 - `ml train` takes one or more BAMs before the truth VCF, pooled into one training collection, so one library down-sampled to several depths trains one model.
+- `ml train` keeps the population's class ratio in the calibration holdout when the training draw has taken every site of a rare category: such a category shrank the holdout to one row per class. Training stops with an error when the holdout has fewer than two sites of either class, instead of writing a model calibrated on one.
 - A mapping quality of 255 ("not available" in the SAM spec) counts as 60 in `MQ`, `AMQ`, the model's features and the pair-HMM; it counted as a near-certain mapping. The per-read BED still writes 255.
 - `--max-coverage` counts the reads that pass the flag, mapping-quality and tag filters, so a pileup of MAPQ 0 reads cannot crowd out the usable ones; `0` means no limit.
 - `--require-tags` compares the value as the tag's SAM type: integers and floats by value (`NM=0` matches `NM:i:0`), strings exactly. It compared every tag as a string, so a typed tag such as `HP:i:1` matched no read.
