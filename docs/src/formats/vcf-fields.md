@@ -31,7 +31,7 @@
 | AS_SS_BQ_OB | R | Float | Strand-specific RMS of base quality per allele on the original bottom strand |
 | AS_SS_MQ_OT | R | Float | Strand-specific RMS of mapping quality per allele on the original top strand |
 | AS_SS_MQ_OB | R | Float | Strand-specific RMS of mapping quality per allele on the original bottom strand |
-| PIR | R | Float | RMS of relative position in read |
+| PIR | R | Float | RMS of relative position in read, from its 5' end as sequenced |
 | ENT100 | 1 | Float | Shannon entropy of 100bp sequence context around variant position. Value range (0..2) |
 | NAB | R | Float | RMS of number of aligned bases |
 | NOI | R | Float | RMS of number of indels |

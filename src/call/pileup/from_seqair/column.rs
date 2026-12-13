@@ -262,9 +262,9 @@ impl ColumnDraft {
                     .flatten();
                 // A deduplicated column keeps one read per fragment, and that
                 // read is not necessarily the one carrying the fragment's
-                // indel: the rule can drop exactly the mate that spans it,
-                // and the fragment's only indel observation
-                // would go with it. The mate then speaks for the fragment.
+                // indel: the rule can drop exactly the mate that spans it, and
+                // the fragment's only indel observation would go with it. The
+                // mate then speaks for the fragment.
                 let observe = |view: &AlignmentView<'_, '_, RastairReadExtras>| {
                     let allele = build_indel_observation(view, idx, draft.segment.as_ref())?;
                     Some(IndelObservation { allele, strand: view.extra().strand })

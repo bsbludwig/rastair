@@ -8,10 +8,17 @@ Two models are compiled into the binary (`include_bytes!` in `src/call/ml.rs`):
 and `snv_engine`, which `call --snv-engine` re-scores the engine's SNV candidates with. Indels
 have no model; the pair-HMM calls them.
 
-Both are grown with 200 trees per forest. The same recipes with `--n-trees 800`,
-`rastair_taps_800trees.rff.mpk.lz4` and `rastair_5base_800trees.rff.mpk.lz4`, are published for
-download separately (they are four times the size, and kept out of git); pass one with
-`--model PATH`.
+Both are grown with 200 trees per forest, on feature rows written in one strand orientation per
+site (`metrics::ml::features::orientation`), from columns that keep the overlapping mate of higher
+base quality (`drops_overlapping_mate`) and engine read counts that leave out a strand unable to
+tell an SNV apart (`pair_hmm::scoring::confounded_strands`).
+
+**The TAPS model is provisional.** It was trained on a stand-in library (below), not on
+`NA12878_TAPS_EA.bam`; retrain it with the recipe on that library.
+
+The 800-tree models published for download (`rastair_taps_800trees.rff.mpk.lz4`,
+`rastair_5base_800trees.rff.mpk.lz4`) were fitted on the earlier, reference-oriented layout;
+this build refuses them until they are retrained with `--n-trees 800`.
 
 ## Recipe
 
@@ -31,11 +38,17 @@ rastair ml train --snv-engine \
 ```
 
 The 5-base model takes `Demo-5base-gDNA-Sample1-NA12878-100ng-B-B01.bam` in place of the TAPS
-BAM.
+BAM, with `GRCh38_full_analysis_set_plus_decoy_hla.fa`, the reference it was aligned to, as `-r`.
+
+As run for the bundled models: a release build of a7a79bda7 (2026-12-13); `-@ 8`; the stratifications of GIAB's genome-stratifications
+v3.1 release (`GRCh38/{Union,LowComplexity,GCcontent,OtherDifficult}/`), gunzipped; and for
+TAPS, `SV168_15_deep.bam` in place of `NA12878_TAPS_EA.bam`.
 
 - **BAMs**: `NA12878_TAPS_EA.bam` (library `b79e1d35…`), an NA12878 TAPS library aligned with
-  bwa-mem3 `--meth`, 52x after the read filters. `Demo-5base-gDNA-Sample1-NA12878-100ng-B-B01.bam`,
-  Illumina's NA12878 5-base demo library aligned with DRAGEN 4.4, 54x after the read filters.
+  bwa-mem3 `--meth`, 52x after the read filters. The stand-in, `SV168_15_deep.bam`, an NA12878
+  TAPS library of Watchmaker's `na12878_dnamix_deep` set aligned with bwa-mem, about 73x.
+  `Demo-5base-gDNA-Sample1-NA12878-100ng-B-B01.bam`, Illumina's NA12878 5-base demo library
+  aligned with DRAGEN 4.4, 54x after the read filters.
 - **Depths**: `ml train` reads each BAM at 5x, 11x, 24x and its own depth (`train::depth_grid`),
   and draws sites with their rows at every depth. Each depth's read counts are taken relative to
   its own run depth (`call::process::RunDepth`, the median over 64 index bins), as `call`
@@ -46,8 +59,6 @@ BAM.
 - **Sites**: 8,000 positive and 200,000 negative sites per model, spread over the four GIAB
   categories and `easy` (`train::difficulty`, `train::reservoir`): negatives in proportion to the
   rows collected in each, positives too but at least a twentieth of the draw in each category.
-  Of the TAPS `other` forest's positives, 521 sites are low-mappability, 411 repeats, 407 extreme
-  GC, 393 other difficult and 6,267 easy.
 - **Truth**: GIAB HG001 v4.2.1, with its confident BED as `-R`; `ml train` needs the VCF's
   `.csi` (`tmp/1000genomes/` has one). Plain-text BEDs: the GIAB stratifications are gzipped.
 - **Defaults**: 200 trees, `--max-features 4`, `--max-depth 40`, `--min-samples-leaf 1`.
@@ -55,7 +66,7 @@ BAM.
   `Cargo.toml`); every leaf was grown to one sample whatever the option said.
   Leaves of at least 10 halve the files but add SNV errors, more the deeper the library:
   +0.6% / +1.1% / +1.9% at 10x / 20x / 30x on DRAGEN alignments, and +0.2% / +2.9% / +5.0%
-  for the 5-base model at 10x / 30x / 49x.
+  for the 5-base model at 10x / 30x / 49x (measured on the reference-oriented layout).
 - The top-level forests come from the engine-off collection. The engine forests are fitted on
   the second, cascade-shaped collection: every alt the first stage scores at
   `CASCADE_MIN_SCORE` or more, whatever its read count.
@@ -64,52 +75,59 @@ BAM.
 
 ## Evaluation
 
-SNV errors (false negatives plus false positives) on the HG001 autosomes not trained on
-(aardvark against GIAB v4.2.1), on NA12878 TAPS libraries aligned with bwa-mem3 `--meth`: the
-rastair benchmark's subsamples `bams_v2/taps_{5,10,15}x_rep1.bam` (19 autosomes) and the full
-`NA12878_TAPS_10ng_1.bam`, which `call` measures at 29x (18 autosomes: on chr13 the build of
-83f678d and the segment-depth one loop forever placing a cluster of indels):
+HG001 chromosomes 20 and 12, which neither model was trained on, scored with aardvark against
+GIAB v4.2.1 in its confident regions (`docs/measuring-accuracy.md`), each library at its own
+depth and subsampled to about 10x (`samtools view -s`). Every arm is a release build without
+PGO, run with `--gpu -@ 8`. *Control*: the same recipe, seed and inputs on the build before rows
+were strand-oriented; *oriented*: the same on strand-oriented rows, before overlapping mates were
+chosen by quality and confounded strands left out of the engine read counts; *bundled*: these
+models; *previous*: the models before strand orientation (TAPS: trained on
+`NA12878_TAPS_EA.bam`). SNV errors are false negatives plus false positives; genotype errors are
+aardvark's `truth_fn_gt` plus `query_fp_gt`.
 
-| model                                      | 5x      | 10x     | 15x    | 29x    |
-| ------------------------------------------ | ------- | ------- | ------ | ------ |
-| 83f678d                                    | 492,636 | 136,541 | 71,858 | 66,261 |
-| segment depth, 200 trees                   | 473,283 | 130,325 | 70,223 | 63,797 |
-| TAPS, 200 trees (`rastair_default`)        | 470,874 | 130,538 | 70,816 | 64,286 |
-| TAPS, 800 trees                            | 470,752 | 130,212 | 70,375 | 64,090 |
-| TAPS, 200 trees, trained on bwa-mem2 reads | 478,682 | 134,755 | 73,973 | 66,349 |
+5-base, on `Demo-5base-gDNA-Sample9-NA12878-100ng-B-F01.bam` (another library than the
+training one, 49x after the read filters):
 
-The segment-depth model took read counts relative to each segment's median depth, which made a
-call depend on where segments were cut. The bwa-mem2 row is the same recipe on the same library
-(`b79e1d352d594619aaec6226bd2c2d96.bam`, bwa-mem2 2.2.1, also 52x): it makes 3–12% more false
-positives on these bwa-mem3 alignments. Indel errors of all five are within 0.2% of each other.
+| set       | SNV errors previous | control | oriented | bundled | SNV F1 control | oriented | bundled | genotype errors control | oriented | bundled |
+| --------- | ------------------- | ------- | -------- | ------- | -------------- | -------- | ------- | ----------------------- | -------- | ------- |
+| chr20 49x | 293                 | 297     | 286      | 289     | 0.99786        | 0.99794  | 0.99791 | 42                      | 41       | 40      |
+| chr12 49x | 683                 | 696     | 684      | 667     | 0.99776        | 0.99780  | 0.99785 | 165                     | 160      | 161     |
+| chr20 10x | 6,999               | 7,023   | 6,947    | 6,926   | 0.94785        | 0.94845  | 0.94860 | 1,308                   | 1,302    | 1,301   |
+| chr12 10x | 15,722              | 15,713  | 15,462   | 15,572  | 0.94795        | 0.94884  | 0.94846 | 3,139                   | 3,125    | 3,125   |
 
-The 5-base model on `Demo-5base-gDNA-Sample9-NA12878-100ng-B-F01.bam`, another NA12878 5-base
-demo library (49x, subsampled to 30x and 10x):
+TAPS, on `SV168_16_deep.bam` (a replicate library of the stand-in, about 73x) and
+`aaf06a50d5be4e349ced8a29133b61a2.bam` (an NA12878 TAPS library of its own, about 26x):
 
-| model                                 | 10x     | 30x    | 49x    |
-| ------------------------------------- | ------- | ------ | ------ |
-| TAPS model, segment depth, 800 trees  | 275,739 | 39,950 | 33,814 |
-| 5-base, segment depth, 200 trees      | 267,435 | 21,255 | 13,400 |
-| 5-base, 200 trees (`rastair_5base`)   | 266,547 | 21,189 | 13,315 |
-| 5-base, 800 trees                     | 265,641 | 21,063 | 13,262 |
+| set                | SNV errors previous | control | oriented | bundled | SNV F1 control | oriented | bundled | genotype errors control | oriented | bundled |
+| ------------------ | ------------------- | ------- | -------- | ------- | -------------- | -------- | ------- | ----------------------- | -------- | ------- |
+| SV168_16 chr20 73x | 1,353               | 1,205   | 1,203    | 1,193   | 0.99125        | 0.99126  | 0.99133 | 69                      | 70       | 75      |
+| SV168_16 chr12 73x | 4,451               | 4,095   | 4,073    | 4,091   | 0.98667        | 0.98675  | 0.98669 | 227                     | 225      | 229     |
+| SV168_16 chr20 10x | 8,130               | 8,092   | 8,083    | 8,041   | 0.93952        | 0.93959  | 0.93993 | 1,449                   | 1,445    | 1,441   |
+| SV168_16 chr12 10x | 19,489              | 19,422  | 19,373   | 19,382  | 0.93495        | 0.93510  | 0.93510 | 3,212                   | 3,204    | 3,211   |
+| aaf06a50 chr20 26x | 2,659               | 2,553   | 2,513    | 2,503   | 0.98142        | 0.98172  | 0.98179 | 344                     | 339      | 341     |
+| aaf06a50 chr12 26x | 6,155               | 5,853   | 5,847    | 5,819   | 0.98098        | 0.98100  | 0.98109 | 831                     | 844      | 843     |
+| aaf06a50 chr20 10x | 14,942              | 14,720  | 14,711   | 14,699  | 0.88714        | 0.88722  | 0.88743 | 2,788                   | 2,794    | 2,782   |
+| aaf06a50 chr12 10x | 33,913              | 33,650  | 33,579   | 33,662  | 0.88439        | 0.88466  | 0.88451 | 6,005                   | 6,017    | 6,002   |
 
-Indel errors are within 0.3% of the segment-depth 5-base model's, and within 1.7% of the TAPS
-model's.
+Against the oriented models, the bundled ones make fewer SNV errors on 7 of the 12 sets and more
+on 5, 83 more in all (112,844 against 112,761), and 15 fewer genotype errors.
+Indels have no forest and move only with the SNV calls beside them: the oriented models' indel
+errors are within 5 records (1.2%) of the control's on every set, and the bundled models' within
+9 records (0.9%) of the oriented models', 3 fewer in all. Run time and peak memory of `call`
+show no consistent change between control and oriented.
 
 ## Cost and files
 
-On the cluster (`-@ 16`), the TAPS model took 764 s wall, 10,192 CPU-s user and 48.7 GiB peak
-RSS; the 800-tree one 1,261 s. TAPS pools for the top-level forests (positive / negative rows,
-all depths): other 1,779,926 / 100,999,471, cpg 311,290 / 25,816,987, denovo 352,775 /
-11,211,679; for the engine forests other 1,747,993 / 510,664, cpg 290,871 / 74,938, denovo
-349,110 / 67,330. The 5-base model took 666 s wall, 9,491 CPU-s user and 46.0 GiB peak RSS; the
-800-tree one 1,145 s. 5-base pools for the top-level forests: other 1,814,236 / 92,347,890, cpg
-317,271 / 26,602,269, denovo 364,642 / 3,487,138; for the engine forests other 1,786,651 /
-342,587, cpg 301,305 / 45,095, denovo 361,651 / 58,052.
+On a 14-core, 48 GiB Apple-silicon machine (`-@ 8`): the 5-base model took 2,034 s wall,
+11,113 CPU-s user and 18.1 GB peak RSS, the TAPS model 1,057 s, 7,819 CPU-s and 21.5 GB.
+5-base pools (positive / negative rows, all depths) for the top-level forests: other
+1,814,236 / 92,347,890, cpg 317,271 / 26,602,269, denovo 364,642 / 3,487,138; for the engine
+forests other 1,787,086 / 321,727, cpg 301,239 / 43,598, denovo 361,548 / 53,117. TAPS pools for
+the top-level forests: other 1,739,078 / 31,121,058, cpg 304,452 / 26,480,489, denovo 345,622 /
+2,740,306; for the engine forests other 1,717,268 / 276,168, cpg 289,089 / 47,971, denovo
+343,343 / 62,535.
 
-| file                                 | size   | md5                                |
-| ------------------------------------ | ------ | ---------------------------------- |
-| `rastair_default.rff.mpk.lz4`        | 69 MB  | `d04f20fc660e924361a0dbdc0c9511c1` |
-| `rastair_5base.rff.mpk.lz4`          | 59 MB  | `48c3e378de3dbaf473f10a34f0ec7fd7` |
-| `rastair_taps_800trees.rff.mpk.lz4`  | 275 MB | `2860ee27032bcd4d10a90d13276ecce0` |
-| `rastair_5base_800trees.rff.mpk.lz4` | 237 MB | `84071e0f8418402493824912d9b5c923` |
+| file                          | size  | md5                                |
+| ----------------------------- | ----- | ---------------------------------- |
+| `rastair_default.rff.mpk.lz4` | 63 MB | `3df2be77aab1f0c044fd394d0070c059` |
+| `rastair_5base.rff.mpk.lz4`   | 61 MB | `103638e557756a9b31eb2a690605aa9e` |
