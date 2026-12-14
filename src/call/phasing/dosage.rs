@@ -434,10 +434,11 @@ fn revised_indels(
     {
         return None;
     }
-    if let ([first, second], [GtAllele::Alt(_), GtAllele::Alt(_)]) = (calls.as_ref(), target) {
+    if let [first, second] = calls.as_ref()
+        && let genotype @ GenotypeTag::AltHet(..) = GenotypeTag::from_alleles(low, high)
+    {
         // As sure as its less certain allele, as a first-pass compound is.
         let quality = after.presence(GtAllele::Alt(ONE)).min(after.presence(GtAllele::Alt(TWO)));
-        let genotype = GenotypeTag::alt_het(ONE, TWO);
         return Some(IndelRecords::Compound {
             calls: [
                 IndelCall { genotype, ..(*first).clone() },
