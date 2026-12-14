@@ -57,6 +57,9 @@ struct Template {
     /// Whether this molecule's CpGs are methylated, where the test set it
     /// apart from its haplotype's.
     methylated: Option<bool>,
+    /// The aligner soft-clipped the left read from the first base at or past
+    /// this reference position (an inserted base included) to its end.
+    clipped_from: Option<usize>,
 }
 
 /// Reads of `hap` on `strand` aligned with the indel after `from` placed after
@@ -246,8 +249,24 @@ impl Scenario {
         right: usize,
         copies: usize,
     ) -> Self {
-        let template = Template { hap, strand, left, right, methylated: None };
+        let template = Template { hap, strand, left, right, methylated: None, clipped_from: None };
         self.templates.extend(std::iter::repeat_n(template, copies));
+        self
+    }
+
+    /// One read pair from `hap` on `strand` like [`Self::pairs`], its left
+    /// read soft-clipped from reference position `from` on, as an aligner
+    /// clips a read that ends shortly past an indel it does not place.
+    pub fn clipped_pair(mut self, hap: Hap, strand: Strand, left: usize, from: usize) -> Self {
+        let right = left + INSERT;
+        self.templates.push(Template {
+            hap,
+            strand,
+            left,
+            right,
+            methylated: None,
+            clipped_from: Some(from),
+        });
         self
     }
 
@@ -311,6 +330,10 @@ impl Scenario {
     /// strand at the mirrored place. Position `p` becomes `len - 1 - p`.
     pub fn mirrored(&self) -> Result<Self> {
         ensure!(self.indels.is_empty(), "a mirrored indel would need a new anchor");
+        ensure!(
+            self.templates.iter().all(|t| t.clipped_from.is_none()),
+            "a mirrored clip would need a new position"
+        );
         let len = self.reference.len();
         let mirror = |pos: usize| len - 1 - pos;
         let templates = self
@@ -437,6 +460,22 @@ impl Scenario {
                 }
                 _ => cigar.push(op),
             }
+        }
+        if let Some(from) = template.clipped_from.filter(|_| start == template.left) {
+            let aligned = haplotype
+                .iter()
+                .skip(first)
+                .take(seq.len())
+                .take_while(|&&(pos, _)| pos.is_some_and(|pos| pos < from))
+                .count();
+            ensure!(
+                cigar
+                    .first()
+                    .is_some_and(|op| matches!(op, Cigar::Match(n) if *n as usize >= aligned)),
+                "a clipped read has an indel before its clip"
+            );
+            let clipped = u32::try_from(seq.len() - aligned)?;
+            cigar = vec![Cigar::Match(u32::try_from(aligned)?), Cigar::SoftClip(clipped)];
         }
         // An unconverted read spells the allele as the reference does, and the
         // aligner places it as it places the allele.

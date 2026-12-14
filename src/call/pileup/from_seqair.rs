@@ -29,8 +29,10 @@ pub(crate) mod placement;
 mod tests;
 
 pub(crate) use candidates::{
-    CASCADE_MIN_SCORE, CandidateFloor, ClusterPass, Reach, SnvCluster, SnvColumn, cascade_events,
-    cluster_candidates, cluster_chains, snv_clusters,
+    CASCADE_MIN_SCORE, CandidateFloor, ClusterPass, IndelRecount, Reach, SnvCluster, SnvColumn,
+    UnderFloor, cascade_events, cluster_candidates, cluster_chains, snv_clusters,
 };
-pub(crate) use cluster::{ClusterContext, events_reach, flush_clusters, score_cluster};
+pub(crate) use cluster::{
+    ClusterContext, events_reach, flush_clusters, recount_span, recounted_support, score_cluster,
+};
 pub(crate) use column::{ColumnDraft, ColumnScratch, DenovoNeighbour, plain_reference_column};

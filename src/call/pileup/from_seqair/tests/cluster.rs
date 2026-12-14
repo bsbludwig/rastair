@@ -120,6 +120,103 @@ fn an_allele_below_the_minimum_support_is_not_scored() {
     assert!(pm.indel_data.expect("an insertion column").scored.is_none());
 }
 
+/// A read over offsets 5..30 of [`HAPLOTYPE_SEQ`] aligned up to the anchor,
+/// then soft-clipped: `inserted` and the 20 reference bases after the anchor,
+/// as an aligner writes an insertion near a read's end.
+fn clipped_inserting_read(qname: &[u8], flags: u16, inserted: &[u8]) -> TestRead {
+    let bases: Vec<Base> = HAPLOTYPE_SEQ[5..30]
+        .iter()
+        .chain(inserted)
+        .chain(&HAPLOTYPE_SEQ[30..50])
+        .map(|&b| Base::from(b))
+        .collect();
+    let clip = u32::try_from(bases.len()).unwrap() - 25;
+    TestRead {
+        qname: qname.to_vec(),
+        pos: HAPLOTYPE_START + 5,
+        flags,
+        quals: vec![40; bases.len()],
+        bases,
+        mapq: 60,
+        cigar: vec![
+            CigarOp::new(CigarOpType::Match, 25),
+            CigarOp::new(CigarOpType::SoftClip, clip),
+        ],
+        mate_pos: -1,
+        mate_tid: 0,
+    }
+}
+
+fn recounting(min_log10: &str) -> PileupMappingParams {
+    let indel_recount = min_log10.parse().expect("a recount threshold");
+    PileupMappingParams { engine: Engine::PairHmm, indel_recount, ..default() }
+}
+
+fn insertion_scored(reads: &[TestRead], params: &PileupMappingParams) -> bool {
+    let pm = haplotype_column(reads, params, HAPLOTYPE_ANCHOR);
+    pm.indel_data.expect("an insertion column").scored.is_some()
+}
+
+/// One read spells an insertion and another holds it in a soft clip: the
+/// recount gives the allele the second fragment, so it is scored. Alone,
+/// with reference reads only, the spelling read stays under the floor, and
+/// so does a clip whose MAPQ cannot vouch for the margin asked.
+#[test]
+fn a_soft_clipped_fragment_lifts_a_one_read_insertion_to_the_floor() {
+    let reference = || {
+        (0..3).map(|i| haplotype_read(format!("ref{i}").as_bytes(), HAPLOTYPE_START + 5, 50, 16))
+    };
+    let mut lone = vec![inserting_read(b"ins", 0, b"GA")];
+    lone.extend(reference());
+    let mut clipped = lone.clone();
+    clipped.push(clipped_inserting_read(b"clip", 0, b"GA"));
+    let mut mismapped = lone.clone();
+    mismapped.push(clipped_inserting_read(b"clip", 0, b"GA").with_mapq(10));
+
+    assert!(!insertion_scored(&clipped, &recounting("off")));
+    assert!(insertion_scored(&clipped, &recounting("3")));
+    assert!(!insertion_scored(&lone, &recounting("3")));
+    assert!(!insertion_scored(&mismapped, &recounting("3")));
+    assert!(!insertion_scored(&clipped, &recounting("1000")));
+}
+
+/// Fragments that hold an allele the cluster admits in a soft clip fit a
+/// one-read spelling of part of it better than the reference, but not better
+/// than the allele: the recount scores the part against it, and it stays out.
+#[test]
+fn a_clip_of_an_admitted_allele_does_not_lift_a_part_of_it() {
+    const WHOLE: &[u8] = b"GATCGGTA";
+    let mut reads: Vec<TestRead> =
+        (0..3).map(|i| inserting_read(format!("ins{i}").as_bytes(), 0, WHOLE)).collect();
+    reads.push(inserting_read(b"part", 0, &WHOLE[..7]));
+    reads.extend((0..3).map(|i| clipped_inserting_read(format!("clip{i}").as_bytes(), 0, WHOLE)));
+    reads.extend(
+        (0..3).map(|i| haplotype_read(format!("ref{i}").as_bytes(), HAPLOTYPE_START + 5, 50, 16)),
+    );
+    let pm = haplotype_column(&reads, &recounting("3"), HAPLOTYPE_ANCHOR);
+    let data = pm.indel_data.expect("an insertion column");
+    let scores = data.scored.expect("scores").scores;
+    let inserted = IndelAllele::Insertion(WHOLE.iter().map(|&b| Base::from(b)).collect());
+    assert_eq!(
+        scores.cluster().events().iter().map(|e| &e.allele).collect::<Vec<_>>(),
+        [&inserted.into()]
+    );
+}
+
+/// A fragment whose CIGAR spells a longer insertion at the site fits a
+/// one-read shorter one better than the reference only by the extra bases'
+/// gap extension, far less than the threshold: the two spellings do not lift
+/// each other.
+#[test]
+fn a_fragment_spelling_a_longer_insertion_does_not_lift_a_shorter_one() {
+    let mut reads = vec![inserting_read(b"ins", 0, b"GA"), inserting_read(b"other", 0, b"GAT")];
+    reads.extend(
+        (0..3).map(|i| haplotype_read(format!("ref{i}").as_bytes(), HAPLOTYPE_START + 5, 50, 16)),
+    );
+    let pm = haplotype_column(&reads, &recounting("3"), HAPLOTYPE_ANCHOR);
+    assert!(pm.indel_data.expect("an insertion column").scored.is_none());
+}
+
 fn deleted(bases: &[u8]) -> IndelAllele {
     IndelAllele::Deletion(bases.iter().map(|&b| Base::from(b)).collect())
 }
@@ -141,10 +238,15 @@ fn indel_column(pos: u32, alleles: &[(IndelAllele, u32)]) -> PileupMetrics {
 }
 
 fn events_of(columns: &[PileupMetrics]) -> Vec<(u32, IndelAllele)> {
-    cluster_candidates(columns.iter(), CandidateFloor { min_reads: 2 }, |_| None)
-        .into_iter()
-        .filter_map(|e| Some((e.anchor.as_u32(), e.allele.as_indel()?.clone())))
-        .collect()
+    cluster_candidates(
+        columns.iter(),
+        CandidateFloor { min_reads: 2 },
+        |_| None,
+        |under| under.spelled,
+    )
+    .into_iter()
+    .filter_map(|e| Some((e.anchor.as_u32(), e.allele.as_indel()?.clone())))
+    .collect()
 }
 
 /// Most reads first, then the earlier anchor, then insertions before
@@ -356,6 +458,7 @@ fn snvs_join_a_nearby_indel_chain_or_chain_on_their_own() {
             columns.get(1).into_iter(),
             CandidateFloor { min_reads: 2 },
             |_| None,
+            |under| under.spelled,
         ),
     };
     let clusters = snv_clusters(&columns, vec![chain], &snvs);

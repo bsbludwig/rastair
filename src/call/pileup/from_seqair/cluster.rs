@@ -74,14 +74,17 @@
 //!   (`pair_hmm::take_unexplained_joined_rows`), split the same way: such a
 //!   fragment is dropped from the cluster, not scored as its further mate.
 //!   Lines come from every worker: take the largest value of each field.
+//! - [`recounted_support`] scores an allele under its floor alone, on the
+//!   same reads and with the same alignment, before its cluster is formed
+//!   (`candidates` says when); its pair counts are not logged.
 
-use super::{ClusterPass, ColumnScratch, gpu};
+use super::{ClusterPass, ColumnScratch, UnderFloor, gpu};
 use crate::call::pileup::indels::{IndelAllele, Scored};
 use crate::{
     call::{
         pair_hmm::{
-            self, Event, HaplotypeFragment, HaplotypeRead, HaplotypeScores, MAX_EVENTS, MAX_MATES,
-            MateIndels, Placement, Prepared,
+            self, Event, EventIdx, HaplotypeFragment, HaplotypeRead, HaplotypeScores, MAX_EVENTS,
+            MAX_MATES, MateIndels, Placement, Prepared,
         },
         phasing::FragmentId,
         process::PileupMappingParams,
@@ -92,7 +95,7 @@ use crate::{
     vcf::CpgSide,
 };
 use compair::Read;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use seqair::bam::{
     MateRegistration, RecordIdx, RecordRef, Registration, RegistrationParams, UnpairedReason,
     record_store::RecordStore,
@@ -324,6 +327,151 @@ fn prepare_cluster(
         fragments,
         params.variant_calling.conversion_model(),
     )
+}
+
+/// Bases past an allele, on both sides, that a read's alignment may end and
+/// still be recounted for it: its soft clip can reach the allele.
+const RECOUNT_REACH: i64 = 12;
+
+/// The positions whose reads [`recounted_support`] scores for `event`: its
+/// [`event_span`] (the tandem tract it lies in, if any) widened on both sides
+/// by the allele's length and [`RECOUNT_REACH`], so that a read whose soft
+/// clip holds the allele is in it. In a tract an allele moves the whole tract, so
+/// a read's mismatch anywhere in it can be the allele's.
+pub(crate) fn recount_span(
+    context: &ClusterContext<'_>,
+    event: &Event,
+) -> Option<RangeInclusive<Pos0>> {
+    let reach = Offset::new(FOCUS_REACH);
+    let around =
+        event.anchor.saturating_sub_offset(reach)..=event.anchor.saturating_add_offset(reach);
+    let (start, window) = masked_reference(context, &[], around)?;
+    let span = event_span(&window, event, start)?;
+    let genomic = |i: i32| start.checked_add_offset(Offset::new(i64::from(i)));
+    let len = event.allele.as_indel().map_or(0, IndelAllele::len);
+    let widen = Offset::new(RECOUNT_REACH + i64::try_from(len).ok()?);
+    Some(
+        genomic(*span.start())?.saturating_sub_offset(widen)
+            ..=genomic(*span.end())?.checked_add_offset(widen)?,
+    )
+}
+
+/// The support of `under`'s allele when the fragments of `overlapping` (the
+/// reads over its [`recount_span`]) are scored on the reference with and
+/// without it, as a cluster of it alone would be scored: TAPS conversions,
+/// soft clips and mates as there. A fragment fits when it favours the allele
+/// by `min_log10`, and by as much on its MAPQ (its odds of mapping elsewhere
+/// at all). Fragments whose CIGAR spells it or another allele count too, as
+/// stutter and TAPS readings split one allele's fragments among spellings;
+/// the support is the larger of the fitting fragments and `spelled`. It is
+/// `spelled` without scores, when fewer fragments could fit than `floor`,
+/// and when a rival lies in the span: the rival's fragments
+/// fit its stutter and its parts better than the reference too, and the
+/// rival's spellings already admit the true allele there more often than not.
+///
+/// Only fragments that can fit are scored: those with a CIGAR indel, or
+/// with a soft clip in the span or bases there TAPS does not explain that
+/// cost the reference at least `min_log10` ([`unexplained_in`]). No
+/// haplotype explains a gapless read better than its own alignment does by
+/// more than what its mismatches cost it there.
+pub(crate) fn recounted_support(
+    context: &ClusterContext<'_>,
+    overlapping: impl Iterator<Item = RecordIdx>,
+    span: &RangeInclusive<Pos0>,
+    under: &UnderFloor<'_>,
+    min_log10: f32,
+    scratch: &mut ColumnScratch,
+) -> u32 {
+    let &UnderFloor { ref event, spelled, floor, rivals } = under;
+    let beside = |rival: &Event| {
+        genomic_footprint(rival).is_none_or(|f| f.start() <= span.end() && span.start() <= f.end())
+    };
+    if rivals.iter().any(beside) {
+        return spelled;
+    }
+    let records: Vec<RecordRef<'_, RastairReadExtras>> =
+        overlapping.filter_map(|idx| context.store.record(idx)).collect();
+    let fragment = |rec: &RecordRef<'_, RastairReadExtras>| rec.qname_hash().map(FragmentId::of);
+    let mut gapped = FxHashSet::default();
+    let mut unexplained: FxHashMap<FragmentId, f32> = FxHashMap::default();
+    for rec in &records {
+        let Some(id) = fragment(rec) else { continue };
+        if rec.indel_bases > 0 {
+            gapped.insert(id);
+        } else {
+            *unexplained.entry(id).or_default() += unexplained_in(rec, span, context.segment);
+        }
+    }
+    let differing: FxHashSet<FragmentId> = unexplained
+        .into_iter()
+        .filter(|&(_, log10)| log10 >= min_log10)
+        .map(|(id, _)| id)
+        .collect();
+    let counted = |id: &FragmentId| differing.contains(id) || gapped.contains(id);
+    if u32::try_from(differing.union(&gapped).count()).unwrap_or(u32::MAX) < floor {
+        return spelled;
+    }
+    let scored = records.iter().filter(|rec| fragment(rec).is_some_and(|id| counted(&id)));
+    let events = std::iter::once(event.clone()).collect();
+    let scored = scored.map(RecordRef::idx);
+    let scores = prepare_cluster(context, scored, events, &mut PairCounts::default())
+        .and_then(|prepared| prepared.align(&mut scratch.haplotypes));
+    let Some(scores) = scores.filter(|s| s.cluster().events().first() == Some(event)) else {
+        return spelled;
+    };
+    let Some(allele) = EventIdx::new(0) else { return spelled };
+    let fitting = scores
+        .reads()
+        .iter()
+        .filter(|read| read.fragment.is_some_and(|id| counted(&id)))
+        .filter(|read| {
+            let [without, with] = scores.marginal(read, allele);
+            let favour = with - without;
+            let mapped = f32::from(read.mapq.or_unique()) / 10.0;
+            favour >= min_log10 && mapped >= min_log10
+        })
+        .count();
+    spelled.max(u32::try_from(fitting).unwrap_or(u32::MAX))
+}
+
+/// What gapless `rec`'s alignment costs it in `span`, in log10: infinite
+/// for a soft clip starting or ending there, else each aligned base that is
+/// neither the reference's nor its TAPS conversion at a reference CpG (a `T`
+/// over its `C` on OT, an `A` over its `G` on OB) at its error odds, Phred
+/// over ten and a half for the three bases an error can be. A read of
+/// unknown strand is never scored, so costs nothing.
+fn unexplained_in(
+    rec: &RecordRef<'_, RastairReadExtras>,
+    span: &RangeInclusive<Pos0>,
+    segment: &Segment,
+) -> f32 {
+    let Some(strand) = rec.extra().strand else { return 0.0 };
+    if (rec.leading_soft_clip > 0 && span.contains(&rec.pos))
+        || (rec.trailing_soft_clip > 0 && span.contains(&rec.end_pos))
+    {
+        return f32::INFINITY;
+    }
+    let (seq, qual) = (rec.seq(), rec.qual());
+    let reference = |pos: u64| segment.base_at(Pos0::try_from(pos).ok()?);
+    let (from, to) =
+        ((*span.start()).max(rec.pos).as_u64(), (*span.end()).min(rec.end_pos).as_u64());
+    (from..=to)
+        .filter_map(|pos| {
+            let qpos = usize::try_from(u64::from(rec.leading_soft_clip) + (pos - rec.pos.as_u64()));
+            let qpos = qpos.ok()?;
+            let (read, base) = (seq.get(qpos)?.to_base(), reference(pos)?);
+            let converted = match (strand, base, read) {
+                (Strand::OT, Base::C, Base::T) => reference(pos + 1) == Some(Base::G),
+                (Strand::OB, Base::G, Base::A) => {
+                    pos.checked_sub(1).and_then(reference) == Some(Base::C)
+                }
+                _ => false,
+            };
+            let phred = qual.get(qpos)?.get().unwrap_or(pair_hmm::MISSING_QUAL.as_byte());
+            (read != base && read != Base::Unknown && !converted)
+                .then(|| f32::from(phred) / 10.0 + 0.5)
+        })
+        .sum()
 }
 
 /// How far from its outermost anchors a cluster looks for the tracts its

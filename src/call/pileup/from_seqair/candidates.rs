@@ -29,6 +29,24 @@
 //!   CpG-only record, and the phasing depth guard sees depth 0 there. The SNV
 //!   pass's indel context sees the spellings, not the merge. Debug lines `strand-merged candidate` under
 //!   `RASTAIR_LOG=rastair::pair_hmm::verdict=debug` show each merge.
+//! - An allele under a floor of `min_reads`, at its column's depth and at
+//!   the run's ([`IndelRecount::in_run`]; at most 40x deep at the default),
+//!   is recounted ([`IndelRecount`], `--indel-recount`): a true
+//!   indel's second fragment often holds it in a soft clip, as mismatches,
+//!   or ends inside its tract, so the aligner writes no indel and the allele
+//!   misses the floor by one fragment. `cluster::recounted_support` scores
+//!   the fragments with a CIGAR indel there, or whose bases differ from the
+//!   reference in the allele's tract widened by its length and
+//!   `RECOUNT_REACH` (mismatches weighted by quality, TAPS conversions not
+//!   counted, a clip ending there counting in full), on the reference with
+//!   and without the allele; its support is the number that fit the allele
+//!   better by the threshold, its MAPQ / 10 capping it, when that is more
+//!   than its spellings. An allele overlapping one that reached its
+//!   floor is not recounted, as that allele's clipped fragments fit its
+//!   parts too, and a recounted allele ranks after every allele at its
+//!   floor. The recount runs in the column loop on CPU, so a `--gpu` run
+//!   admits the same events. The SNV pass's indel context leaves it out:
+//!   the engine forests were trained on spelled contexts.
 //! - [`cascade_events`] admits an SNV alt to the SNV engine (see
 //!   `call::process::pileups`): of the alts the first-stage forest scores at
 //!   [`CASCADE_MIN_SCORE`] or more, the two it scores highest. An SNV within
@@ -360,6 +378,80 @@ impl CandidateFloor {
     pub(crate) fn at(self, depth: u32) -> u32 {
         self.min_reads.max((depth * 5).div_ceil(100))
     }
+
+    /// The deepest column whose floor is still `min_reads`.
+    pub(crate) fn deepest_at_min(self) -> u32 {
+        self.min_reads.saturating_mul(20)
+    }
+}
+
+/// How a candidate below its [`CandidateFloor`] is recounted over every
+/// fragment near it, not only those whose CIGAR spells it, or `off`. A true allele's second fragment often holds it in a soft
+/// clip, as mismatches, or ends in it, where the aligner wrote no indel.
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(transparent)]
+pub struct IndelRecount(Option<f32>);
+
+impl IndelRecount {
+    pub const DEFAULT: Self = Self(Some(3.5));
+    pub const OFF: Self = Self(None);
+
+    /// The log10 likelihood a fragment must favour the reference with the
+    /// allele over the reference by, its evidence capped at its mismapping
+    /// odds (MAPQ / 10), to count; `None` when there is no recount.
+    #[must_use]
+    pub fn min_log10(self) -> Option<f32> {
+        self.0
+    }
+
+    /// This recount in a run whose columns are `depth` deep (the median),
+    /// off where `floor` there is over its `min_reads`: in a deep run an
+    /// allele the aligner spells in fewer fragments than that is rarely one
+    /// whose other fragments hide it, and a column as shallow as the floor
+    /// allows is more often a repeat the reads map badly in than one the
+    /// library covers thinly.
+    #[must_use]
+    pub fn in_run(self, floor: CandidateFloor, depth: Option<f32>) -> Self {
+        let deep = |depth: f32| f64::from(depth) > f64::from(floor.deepest_at_min());
+        if depth.is_some_and(deep) { Self::OFF } else { self }
+    }
+}
+
+impl std::fmt::Display for IndelRecount {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            Some(min_log10) => min_log10.fmt(f),
+            None => f.write_str("off"),
+        }
+    }
+}
+
+impl std::str::FromStr for IndelRecount {
+    type Err = color_eyre::Report;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        if s == "off" {
+            return Ok(Self(None));
+        }
+        let min_log10: f32 = s.parse()?;
+        color_eyre::eyre::ensure!(
+            min_log10.is_finite() && min_log10 >= 0.0,
+            "a recount threshold is a log10 likelihood ratio of 0 or more, or `off`"
+        );
+        Ok(Self(Some(min_log10)))
+    }
+}
+
+/// An allele under its floor whose support [`cluster_candidates`] asks for.
+pub(crate) struct UnderFloor<'a> {
+    pub(crate) event: Event,
+    /// Fragments whose CIGARs spell it.
+    pub(crate) spelled: u32,
+    pub(crate) floor: u32,
+    /// The cluster's alleles at their floors by their spellings: a fragment
+    /// of one of them fits a neighbouring spelling of it too, often better
+    /// than the reference.
+    pub(crate) rivals: &'a [Event],
 }
 
 /// The cluster's events: the alleles the most reads carry, of those
@@ -367,11 +459,15 @@ impl CandidateFloor {
 /// go by the allele itself, so neither the choice nor the order depends on
 /// which read the engine yielded first. The alleles include the
 /// [`strand_merged_alleles`] of the columns' alleles, `reference` giving the
-/// reference base at a position.
+/// reference base at a position. An allele under its floor takes the support
+/// `recount` gives it ([`IndelRecount`]), ranked after every allele at its floor
+/// by its spellings; a recount that returns its spelling fragments changes
+/// nothing.
 pub(crate) fn cluster_candidates<'a>(
     columns: impl Iterator<Item = &'a PileupMetrics>,
     floor: CandidateFloor,
     reference: impl Fn(Pos0) -> Option<Base>,
+    mut recount: impl FnMut(&UnderFloor<'_>) -> u32,
 ) -> SmallVec<Event, MAX_EVENTS> {
     let observed: SmallVec<Candidate, 8> = columns
         .filter_map(|column| {
@@ -389,16 +485,41 @@ pub(crate) fn cluster_candidates<'a>(
         })
         .collect();
     let mut alleles = strand_merged_alleles(observed, &reference);
-    alleles.retain(|candidate| candidate.total >= candidate.floor);
-    alleles.sort_by(|a, b| {
+    let rank = |a: &Candidate, b: &Candidate| {
         (Reverse(a.total), a.anchor, allele_order(&a.allele)).cmp(&(
             Reverse(b.total),
             b.anchor,
             allele_order(&b.allele),
         ))
-    });
+    };
+    alleles.sort_by(rank);
+    let event = |c: &Candidate| Event { anchor: c.anchor, allele: c.allele.clone().into() };
+    let (mut spelled, mut recounted): (SmallVec<Candidate, 8>, SmallVec<Candidate, 8>) =
+        alleles.into_iter().partition(|c| c.total >= c.floor);
+    let rivals: SmallVec<Event, 8> = spelled.iter().map(event).collect();
+    // An unknown base matches any read's, so every fragment there would fit.
+    let known = |c: &Candidate| match &c.allele {
+        IndelAllele::Insertion(bases) | IndelAllele::Deletion(bases) => {
+            bases.iter().all(|b| b.known_index().is_some())
+        }
+    };
+    // Only where the floor is still `min_reads`: where 5 % of the column is
+    // more, an allele the aligner spells in fewer fragments is rarely one
+    // whose other fragments hide it, and recounting it added more false
+    // indels than true ones on full-depth libraries.
+    let shallow = |c: &Candidate| c.floor <= floor.min_reads;
+    for candidate in recounted.iter_mut().filter(|c| known(c) && shallow(c)) {
+        let (spelled, floor) = (candidate.total, candidate.floor);
+        let under = UnderFloor { event: event(candidate), spelled, floor, rivals: &rivals };
+        candidate.total = recount(&under);
+    }
+    // After every allele its spellings admit, so that a recount never takes
+    // one's slot: the fragments it gains are often another allele's.
+    recounted.retain(|candidate| candidate.total >= candidate.floor);
+    recounted.sort_by(rank);
+    spelled.extend(recounted);
     let mut events: SmallVec<Event, MAX_EVENTS> = SmallVec::new();
-    for candidate in alleles {
+    for candidate in spelled {
         let event = Event { anchor: candidate.anchor, allele: candidate.allele.into() };
         if Cluster::admits(&events, &event) {
             events.push(event);
@@ -702,6 +823,7 @@ mod tests {
             columns.iter(),
             CandidateFloor { min_reads: 2 },
             reference_of(reference, start),
+            |under| under.spelled,
         )
         .into_iter()
         .filter_map(|e| Some((e.anchor.as_u32(), e.allele.as_indel()?.clone())))
@@ -932,6 +1054,110 @@ mod tests {
             stranded_column(1018, IndelAllele::Deletion(bases(b"GT")), 3, 0),
         ];
         assert_eq!(events(&placed_apart, CHR4, 1000).len(), 3);
+    }
+
+    /// The recount sees only alleles under a floor of `min_reads`, an event
+    /// is always an allele some column's reads spell (strandless reads merge
+    /// nothing), with its spelling or recounted support at its floor, the
+    /// alleles the spellings admit stay first, and a recount that returns the
+    /// spelling fragments changes nothing.
+    #[hegel::test]
+    fn the_recount_only_lifts_spelled_alleles_under_their_floor(tc: TestCase) {
+        let n = tc.draw(gs::integers::<u32>().min_value(1).max_value(8));
+        let columns: Vec<PileupMetrics> = (0..n)
+            .map(|i| {
+                let size = tc.draw(gs::integers::<usize>().min_value(1).max_value(3));
+                let deleted: SmallVec<Base, 4> = (0..size).map(|_| Base::A).collect();
+                let total = tc.draw(gs::integers::<u32>().min_value(1).max_value(4));
+                let allele = IndelAllele::Deletion(deleted);
+                let mut column = stranded_column(1000 + 3 * i, allele, 0, 0);
+                column.pos_metrics.depth = tc.draw(gs::integers::<u32>().max_value(80));
+                if let Some(data) = column.indel_data.as_deref_mut()
+                    && let Some(counted) = data.counts.alleles.first_mut()
+                {
+                    counted.total = total;
+                }
+                column
+            })
+            .collect();
+        let spelled = |event: &Event| {
+            columns.iter().find(|c| c.pos == event.anchor).and_then(|c| {
+                let data = c.indel_data.as_deref()?;
+                let counted = data.counts.alleles.first()?;
+                (Some(&counted.allele) == event.allele.as_indel()).then_some(counted.total)
+            })
+        };
+        let lifts: Vec<u32> =
+            (0..n).map(|_| tc.draw(gs::integers::<u32>().min_value(0).max_value(3))).collect();
+        let lift = |event: &Event| {
+            let i = (event.anchor.as_u32() - 1000) / 3;
+            lifts.get(usize::try_from(i).expect("fits")).copied().unwrap_or(0)
+        };
+        let floor = CandidateFloor { min_reads: 2 };
+        let mut seen = Vec::new();
+        let events = cluster_candidates(
+            columns.iter(),
+            floor,
+            |_| None,
+            |under| {
+                assert_eq!(spelled(&under.event), Some(under.spelled));
+                assert!(under.spelled < under.floor && under.floor <= floor.min_reads);
+                assert!(under.rivals.iter().all(|rival| spelled(rival) >= Some(2)));
+                seen.push(under.event.clone());
+                under.spelled + lift(&under.event)
+            },
+        );
+        for event in &events {
+            let total = spelled(event).expect("an allele the reads spell");
+            let support = if seen.contains(event) { total + lift(event) } else { total };
+            let column = columns.iter().find(|c| c.pos == event.anchor).expect("its column");
+            assert!(support >= floor.at(column.pos_metrics.depth));
+        }
+        let plain = cluster_candidates(columns.iter(), floor, |_| None, |under| under.spelled);
+        assert_eq!(events.get(..plain.len()), Some(&plain[..]), "a recount displaced an allele");
+        let unlifted = cluster_candidates(
+            columns.iter(),
+            floor,
+            |_| None,
+            |under| spelled(&under.event).unwrap_or(0),
+        );
+        assert_eq!(plain, unlifted);
+    }
+
+    /// A column at most `deepest_at_min` deep has a floor of `min_reads`,
+    /// one deeper a higher floor; the recount is off in a run deeper than
+    /// that and as it was in one at most that deep.
+    #[hegel::test]
+    fn the_recount_is_off_exactly_where_the_runs_floor_is_over_min_reads(tc: TestCase) {
+        let floor =
+            CandidateFloor { min_reads: tc.draw(gs::integers::<u32>().min_value(1).max_value(50)) };
+        let deepest = floor.deepest_at_min();
+        assert_eq!(floor.at(deepest), floor.min_reads);
+        assert!(floor.at(deepest + 1) > floor.min_reads);
+        let recount: IndelRecount = "3.5".parse().expect("a threshold");
+        assert_eq!(recount.in_run(floor, None), recount);
+        assert_eq!(
+            recount.in_run(floor, Some(f32::from(u16::try_from(deepest).expect("fits")))),
+            recount
+        );
+        assert_eq!(
+            recount.in_run(floor, Some(f32::from(u16::try_from(deepest + 1).expect("fits")))),
+            IndelRecount::OFF
+        );
+    }
+
+    /// An allele with a base the read did not call matches every fragment
+    /// there, so it is never recounted.
+    #[test]
+    fn an_allele_with_an_unknown_base_is_not_recounted() {
+        let columns = [stranded_column(1000, IndelAllele::Insertion(bases(b"ANA")), 1, 0)];
+        let events = cluster_candidates(
+            columns.iter(),
+            CandidateFloor { min_reads: 2 },
+            |_| None,
+            |_| unreachable!("recounted"),
+        );
+        assert!(events.is_empty());
     }
 
     /// An indel applied to a reference window and read back off it is the

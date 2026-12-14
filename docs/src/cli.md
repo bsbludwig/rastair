@@ -148,6 +148,11 @@ Only variants that pass all filters are written by default. Use `--all` to get a
    Each fragment counts once. The allele also needs at least 5% of the column's depth. A cluster admits the four best-supported candidates, at most two per column. Compatible OT and OB candidates can also nominate a genomic allele with no direct CIGAR observations.
 
   Default value: `2`
+* `--indel-recount <INDEL_RECOUNT>` — Evidence (log10 likelihood ratio) a fragment needs to count for an indel allele under the floor, or `off`
+
+   A true indel's second fragment often holds it in a soft clip, as mismatches, or ends inside it, so the aligner writes no indel. Where the floor is `--min-indel-ao`, at the run's median depth and at the column's (up to 40x deep at the default), an allele that some fragments spell, but too few, is scored against the reference on every fragment near it that could fit it; its support becomes the number that fit it better by this much, each capped by its MAPQ / 10, when that is more. An allele overlapping one that reached the floor is not recounted, and recounted alleles take the cluster's remaining slots.
+
+  Default value: `3.5`
 
 ###### **Input Options:**
 

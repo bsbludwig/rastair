@@ -16,7 +16,10 @@
 use super::GenotypeTag;
 use crate::call::{
     pair_hmm::{EventIdx, GenotypeLikelihoods, HaplotypeScores, MAX_EVENTS},
-    pileup::{from_seqair::CandidateFloor, indels::IndelAllele},
+    pileup::{
+        from_seqair::{CandidateFloor, IndelRecount},
+        indels::IndelAllele,
+    },
 };
 use better_default::Default;
 use seqair_types::{Phred, Pos0, SmallVec};
@@ -35,6 +38,24 @@ pub struct IndelParams {
     #[arg(help_heading = crate::utils::cli::sections::INDELS)]
     #[default(CandidateFloor { min_reads: 2 })]
     pub min_indel_ao: CandidateFloor,
+
+    /// Evidence (log10 likelihood ratio) a fragment needs to count for an
+    /// indel allele under the floor, or `off`
+    ///
+    /// A true indel's second fragment often holds it in a soft clip, as
+    /// mismatches, or ends inside it, so the aligner writes no indel. Where
+    /// the floor is `--min-indel-ao`, at the run's median depth and at the
+    /// column's (up to 40x deep at the default), an allele that some
+    /// fragments spell, but too few, is scored against the
+    /// reference on every fragment near it that could fit it; its support
+    /// becomes the number that fit it better by this much, each capped by
+    /// its MAPQ / 10, when that is more. An allele overlapping one that
+    /// reached the floor is not recounted, and recounted alleles take the
+    /// cluster's remaining slots.
+    #[arg(long, default_value_t = IndelRecount::DEFAULT)]
+    #[arg(help_heading = crate::utils::cli::sections::INDELS)]
+    #[default(IndelRecount::DEFAULT)]
+    pub indel_recount: IndelRecount,
 }
 
 /// Result of indel calling at a single position for one allele.

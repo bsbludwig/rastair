@@ -40,9 +40,9 @@ use crate::{
         pair_hmm::{Event, MAX_EVENTS},
         pileup::from_seqair::{
             CandidateFloor, ClusterContext, ClusterPass, ColumnDraft, ColumnScratch,
-            DenovoNeighbour, Reach, SnvCluster, SnvColumn, cascade_events, cluster_candidates,
-            cluster_chains, events_reach, flush_clusters, plain_reference_column, score_cluster,
-            snv_clusters,
+            DenovoNeighbour, IndelRecount, Reach, SnvCluster, SnvColumn, UnderFloor,
+            cascade_events, cluster_candidates, cluster_chains, events_reach, flush_clusters,
+            plain_reference_column, recount_span, recounted_support, score_cluster, snv_clusters,
         },
         require_tags::TagRequirement,
         variant_calling::{IndelParams, VariantCallingParams},
@@ -73,6 +73,9 @@ pub struct PileupMappingParams {
     /// Support an indel allele needs to be scored; see `IndelParams::min_indel_ao`.
     #[default(IndelParams::default().min_indel_ao)]
     pub indel_floor: CandidateFloor,
+    /// How an indel allele under `indel_floor` is recounted, if at all.
+    #[default(IndelRecount::DEFAULT)]
+    pub indel_recount: IndelRecount,
     /// Per-segment compressed-byte budget; segments estimated above this are
     /// subdivided.
     #[default(ByteBudget::new(32 * 1024 * 1024))]
@@ -428,17 +431,30 @@ pub fn get_pileups_held(
         let pending_indels = std::mem::take(&mut columns.pending_indels);
         let reach = Reach::Tract { reference: &ref_window, floor: params.indel_floor };
         let base_at = |pos| segment.base_at(pos);
+        // An inserted anchor column has no alts, so the mask is the same
+        // before the events' anchors are inserted as after.
+        let context = ClusterContext::new(
+            guard.store(),
+            &segment,
+            params,
+            columns.kept.get(sub_segment_start..).unwrap_or_default(),
+        );
+        let mut recount = |under: &UnderFloor<'_>| {
+            let Some(min_log10) = params.indel_recount.min_log10() else { return under.spelled };
+            let Some(span) = recount_span(&context, &under.event) else {
+                return under.spelled;
+            };
+            let overlapping = guard.records_overlapping(*span.start(), *span.end());
+            recounted_support(&context, overlapping, &span, under, min_log10, &mut scratch)
+        };
         // By position, since an event's anchor may need a column inserted,
         // which moves every later index.
-        let mut chains: Vec<(Vec<Pos0>, SmallVec<Event, MAX_EVENTS>)> =
-            cluster_chains(&columns.kept, &pending_indels, reach)
-                .into_iter()
-                .map(|chain| {
-                    let chain = || chain.iter().filter_map(|&i| columns.kept.get(i));
-                    let events = cluster_candidates(chain(), params.indel_floor, base_at);
-                    (chain().map(|column| column.pos).collect(), events)
-                })
-                .collect();
+        let mut chains: Vec<(Vec<Pos0>, SmallVec<Event, MAX_EVENTS>)> = Vec::new();
+        for chain in cluster_chains(&columns.kept, &pending_indels, reach) {
+            let chain = || chain.iter().filter_map(|&i| columns.kept.get(i));
+            let events = cluster_candidates(chain(), params.indel_floor, base_at, &mut recount);
+            chains.push((chain().map(|column| column.pos).collect(), events));
+        }
         let pending_positions: Vec<Pos0> =
             pending_indels.iter().filter_map(|&i| columns.kept.get(i).map(|p| p.pos)).collect();
         for (positions, events) in &mut chains {
@@ -463,12 +479,6 @@ pub fn get_pileups_held(
         };
         let pending_indels: Vec<usize> =
             pending_positions.iter().filter_map(|pos| index_of(pileup_metrics, pos)).collect();
-        let context = ClusterContext::new(
-            guard.store(),
-            &segment,
-            params,
-            pileup_metrics.get(sub_segment_start..).unwrap_or_default(),
-        );
         let mut placement_chains = Vec::new();
         for (positions, events) in chains {
             let chain: Vec<usize> =
@@ -492,7 +502,12 @@ pub fn get_pileups_held(
         if params.engine == Engine::PairHmm {
             for chain in cluster_chains(pileup_metrics, &pending_indels, Reach::Position) {
                 let columns = chain.iter().filter_map(|&i| pileup_metrics.get(i));
-                let events = cluster_candidates(columns.clone(), params.indel_floor, base_at);
+                // Unrecounted: the engine forests were trained on contexts
+                // of the alleles their CIGARs spell.
+                let events =
+                    cluster_candidates(columns.clone(), params.indel_floor, base_at, |under| {
+                        under.spelled
+                    });
                 let positions = columns.map(|p| p.pos).collect();
                 indel_chains.push(IndelChain { positions, events });
             }

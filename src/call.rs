@@ -126,6 +126,7 @@ impl CallParams {
             require_tags: self.require_tags.filter(),
             engine: process::Engine::PairHmm,
             indel_floor: self.indel.min_indel_ao,
+            indel_recount: self.indel.indel_recount,
             segment_max_bytes: self.segmentation.segment_max_bytes,
             rescue_soft_clip_cpg: self.methylation.rescue_soft_clip_cpg,
             columns: process::ColumnKeep::Candidates,
@@ -345,7 +346,9 @@ fn process_segment(
 ) -> Result<Vec<PileupMetrics>> {
     fault_injection::fault_point(fault_injection::FaultPoint::Worker)?;
 
-    let mapping = params.pileup_mapping();
+    let mut mapping = params.pileup_mapping();
+    mapping.indel_recount =
+        mapping.indel_recount.in_run(mapping.indel_floor, run_depth.map(process::RunDepth::get));
     let SegmentColumns { segment, mut columns, held } =
         segment_columns(readers, region, &mapping, run_depth)?;
     let depth_scale = readers.depth_scale(held.depth);

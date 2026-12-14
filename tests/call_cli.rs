@@ -1659,6 +1659,49 @@ fn the_pair_hmm_calls_a_compound_het_and_a_homozygous_indel() -> Result<()> {
     Ok(())
 }
 
+/// At low depth a het insertion one fragment spells and a second holds in a
+/// soft clip is called, as the recount gives it the clipped fragment; an
+/// insertion only one fragment shows stays out, as does the first without
+/// the recount.
+#[test]
+fn a_soft_clipped_fragment_rescues_a_one_read_het_insertion() -> Result<()> {
+    use utils::scenario::{Hap, Scenario, Strand};
+    const RESCUED: usize = 300;
+    const LONE: usize = 640;
+    let mut scenario = Scenario::new(1000)
+        .insertion(RESCUED, b"GATTACAG", Hap::Two)
+        .insertion(LONE, b"GATTACAG", Hap::Two)
+        .pairs(Hap::Two, Strand::Top, RESCUED - 50, 1)
+        .clipped_pair(Hap::Two, Strand::Bottom, RESCUED - 70, RESCUED + 1)
+        .pairs(Hap::Two, Strand::Top, LONE - 50, 1);
+    for (site, strand) in
+        [RESCUED, LONE].into_iter().flat_map(|s| [(s, Strand::Top), (s, Strand::Bottom)])
+    {
+        scenario = scenario.pairs(Hap::One, strand, site - 60, 2);
+    }
+    let insertions = |vcf: &str| -> Vec<(usize, String, String)> {
+        vcf.lines()
+            .filter(|line| !line.starts_with('#'))
+            .filter_map(|line| {
+                let columns: Vec<&str> = line.split('\t').collect();
+                let (reference, alt) = (*columns.get(3)?, *columns.get(4)?);
+                (alt.len() > reference.len()).then(|| {
+                    Some((
+                        columns.get(1)?.parse().ok()?,
+                        (*columns.get(6)?).to_owned(),
+                        format_field(line, "GT")?.to_owned(),
+                    ))
+                })?
+            })
+            .collect()
+    };
+    let vcf = call_scenario(&scenario, &[])?;
+    assert_eq!(insertions(&vcf), [(RESCUED + 1, "PASS".to_owned(), "0/1".to_owned())], "{vcf}");
+    let vcf = call_scenario(&scenario, &["--indel-recount", "off"])?;
+    assert_eq!(insertions(&vcf), [], "{vcf}");
+    Ok(())
+}
+
 /// Two events of one cluster: two deletions 13 bp apart on both haplotypes
 /// are each a PASS `1/1`, which needs a haplotype carrying both; a deletion
 /// on one haplotype and an insertion 10 bp on, on the other, are each `0/1`.
