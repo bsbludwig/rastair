@@ -2860,10 +2860,64 @@ impl IndelPair {
 fn an_unexplained_joined_read_is_counted_and_dropped(tc: hegel::TestCase) {
     let pair = tc.draw(indel_pair(40));
     tc.assume(pair.joined().is_some());
+    assert_unexplained_joined_rows_dropped(&pair);
+}
+
+/// A 38-base `C` insertion both mates align gapless, the reverse mate 36
+/// bases left of the forward one, with the SNV in a homopolymer of 266 `A`s:
+/// the tract widens the cluster's focus, so the joined read is cut into two
+/// rows, and only the one placed by the reverse mate is unexplained.
+#[test]
+fn a_joined_read_cut_beside_a_homopolymer_keeps_its_explained_row() {
+    let reference = [&[b'A'; 266][..], b"C", &[b'A'; 32], b"C", &[b'A'; 220]].concat();
+    let after = [&b"C"[..], &[b'A'; 32], b"CA"].concat();
+    let molecule: Vec<Aligned> = (263..)
+        .map(Some)
+        .zip(*b"AAA")
+        .chain(std::iter::repeat_n((None, b'C'), 38))
+        .chain((266..).map(Some).zip(after))
+        .collect();
+    let bases = |part: &[Aligned]| part.iter().map(|&(_, b)| b).collect::<Vec<_>>();
+    let gapless = |len| vec![CigarOp::new(CigarOpType::Match, len)];
+    let unavailable = |read: TestRead| TestRead {
+        quals: vec![BaseQuality::UNAVAILABLE.as_byte(); read.bases.len()],
+        ..read
+    };
+    let forward =
+        aligned(b"pair", HAPLOTYPE_START + 263, 163, &bases(&molecule[..75]), gapless(75));
+    let reverse = aligned(b"pair", HAPLOTYPE_START + 227, 83, &bases(&molecule[2..]), gapless(74));
+    let pair = IndelPair {
+        reads: [unavailable(forward), unavailable(reverse)],
+        reference,
+        molecule,
+        aligned_at: Vec::new(),
+        over: (HAPLOTYPE_START + 227, HAPLOTYPE_START + 263),
+        forward_quals: vec![BaseQuality::UNAVAILABLE; 75],
+        reverse_quals: vec![BaseQuality::UNAVAILABLE; 74],
+    };
+    assert!(pair.joined().is_some(), "the mates register");
+    assert_unexplained_joined_rows_dropped(&pair);
+}
+
+/// [`an_unexplained_joined_read_is_counted_and_dropped`] for one pair.
+fn assert_unexplained_joined_rows_dropped(pair: &IndelPair) {
     let first = pair.reads[0].pos;
     let at = usize::try_from(first - HAPLOTYPE_START).unwrap();
     let other = if pair.reference[at] == b'A' { Base::C } else { Base::A };
-    let events = [Event { anchor: pos0(first), allele: Allele::Base(other) }].into_iter().collect();
+    let event = Event { anchor: pos0(first), allele: Allele::Base(other) };
+    // The focus `prepare_cluster` cuts by: the SNV widened over every tandem
+    // run reaching it, within the reads' window.
+    let window: Vec<Base> = pair.reference.iter().map(|&b| Base::from(b)).collect();
+    let span = event_span(&window, &event, pos0(HAPLOTYPE_START)).expect("a span");
+    let in_window = |pos: Pos0| i32::try_from(pos.as_u64() - u64::from(HAPLOTYPE_START)).unwrap();
+    let reads = placed_with(&pair.reference, &pair.reads, pair.over, Overlaps::Join, |r| {
+        (in_window(r.start), in_window(r.end))
+    });
+    let reads = || reads.iter().flatten();
+    let start = reads().map(|&(start, _)| start).min().expect("a read");
+    let end = reads().map(|&(_, end)| end).max().expect("a read");
+    let focus = (*span.start()).max(start)..=(*span.end()).min(end);
+    let events = [event].into_iter().collect();
     let indels = if pair.reads.iter().any(|r| {
         r.cigar
             .iter()
@@ -2883,8 +2937,7 @@ fn an_unexplained_joined_read_is_counted_and_dropped(tc: hegel::TestCase) {
     let after = counted();
     let scored = scores.map_or(0, |scores| scores.reads().len());
     let built: usize = placed_with(&pair.reference, &pair.reads, pair.over, Overlaps::Join, |r| {
-        let at = i32::try_from(first - HAPLOTYPE_START).unwrap();
-        r.haplotype_rows(pos0(HAPLOTYPE_START), &(at..=at), &mut BuiltRows::default()).len()
+        r.haplotype_rows(pos0(HAPLOTYPE_START), &focus, &mut BuiltRows::default()).len()
     })
     .into_iter()
     .flatten()
