@@ -22,6 +22,11 @@
 //! - Overlap dedup keeps one read per fragment and can keep the mate that does
 //!   not span the indel, so the dropped mate stands in:
 //!   `build_indel_observation(view).or_else(mate)`.
+//! - A fragment whose CIGAR indel needs a mismatch within `READING_FLANK`
+//!   bases, which one methylated CpG of another indel of its kind and
+//!   length explains instead, observes that indel (`taps_reading_of`). Only
+//!   a conversion makes a reading: bases that spell another indel exactly
+//!   are the aligner's choice, which TAPS does not decide.
 //! - The CIGAR counts only pick candidates: `IndelCounts` holds, per allele,
 //!   the fragments whose alignment carries it, and nothing reads it for a
 //!   call. There are no read-level indel filters; the pair-HMM weighs each
@@ -32,7 +37,10 @@ use crate::{
     call::{
         ColumnEvidence,
         pair_hmm::HaplotypeScratch,
-        pileup::indels::{IndelAllele, IndelCounts, IndelData, IndelObservation, InsertionFlanks},
+        pileup::indels::{
+            IndelAllele, IndelCounts, IndelData, IndelObservation, InsertionFlanks, TapsReading,
+            taps_reading,
+        },
         process::{ColumnKeep, Engine, PileupMappingParams},
     },
     metrics::{
@@ -266,8 +274,10 @@ impl ColumnDraft {
                 // the fragment's only indel observation would go with it. The
                 // mate then speaks for the fragment.
                 let observe = |view: &AlignmentView<'_, '_, RastairReadExtras>| {
-                    let allele = build_indel_observation(view, idx, draft.segment.as_ref())?;
-                    Some(IndelObservation { allele, strand: view.extra().strand })
+                    let segment = draft.segment.as_ref();
+                    let allele = build_indel_observation(view, idx, segment)?;
+                    let reading = taps_reading_of(view, pos, idx, segment, &allele);
+                    Some(IndelObservation { allele, strand: view.extra().strand, reading })
                 };
                 let evidence = observe(&view).or_else(|| observe(mate.as_ref()?));
                 if let Some(obs) = evidence {
@@ -769,4 +779,66 @@ fn build_indel_observation(
             (!bases.is_empty()).then_some(IndelAllele::Deletion(bases))
         }
     }
+}
+
+/// Reference bases on each side of a read's indel that [`taps_reading_of`]
+/// compares: room for the conversion that moved the gap. Of 1,237 HG001
+/// indels on chr12 and chr20 that a read's CIGAR spelled another way and no
+/// candidate held, 5 and 8 bp read the truth from reads at 181 alike.
+const READING_FLANK: u32 = 8;
+
+/// The [`taps_reading`] of the read in `view`, whose CIGAR puts `allele`
+/// after the column at `pos` (sequence index `idx`); `None` unless the read
+/// is stranded and aligned without another indel or clip over
+/// [`READING_FLANK`] reference bases on each side.
+fn taps_reading_of(
+    view: &AlignmentView<'_, '_, RastairReadExtras>,
+    pos: Pos0,
+    idx: usize,
+    segment: &Segment,
+    allele: &IndelAllele,
+) -> Option<TapsReading> {
+    let strand = view.extra().strand?;
+    let (inserted, deleted) = match allele {
+        IndelAllele::Insertion(bases) => (bases.len(), 0),
+        IndelAllele::Deletion(bases) => (0, bases.len()),
+    };
+    let anchor = pos.as_u32();
+    let gap_end = anchor.checked_add(u32::try_from(deleted).ok()?)?;
+    let left = anchor.checked_sub(READING_FLANK)?;
+    let right = gap_end.checked_add(1 + READING_FLANK)?;
+    let first = idx.checked_sub(usize::try_from(READING_FLANK).ok()?)?;
+    let span = usize::try_from(right - left).ok()?;
+    let reference: Vec<Base> =
+        segment.sequence.get(first..=first + span)?.iter().map(|&b| Base::from(b)).collect();
+    let record = view.record();
+    let mut pairs = record
+        .slim()
+        .aligned_pairs(record.store())
+        .inspect_err(|error| warn!(?error, "Could not read the CIGAR around an indel"))
+        .ok()?
+        .matches_only()
+        .skip_while(|pair| pair.rpos.as_u32() < left);
+    let start = pairs.next()?;
+    if start.rpos.as_u32() != left {
+        return None;
+    }
+    let q = start.qpos.as_usize();
+    // Each reference base of the window but the deleted ones, at the read
+    // offset the one indel puts it.
+    for r in (left + 1..=right).filter(|&r| r <= anchor || r > gap_end) {
+        let pair = pairs.next()?;
+        let offset = usize::try_from(r - left).ok()?;
+        let expected =
+            if r > anchor { (q + offset + inserted).checked_sub(deleted)? } else { q + offset };
+        if pair.rpos.as_u32() != r || pair.qpos.as_usize() != expected {
+            return None;
+        }
+    }
+    let end = (q + span + inserted).checked_sub(deleted)?;
+    let read: Vec<Base> = view.seq().get(q..=end)?.iter().map(|b| b.to_base()).collect();
+    let window_anchor = usize::try_from(READING_FLANK).ok()?;
+    let (at, allele) = taps_reading(&reference, &read, strand, window_anchor, allele)?;
+    let anchor = Pos0::new(left.checked_add(u32::try_from(at).ok()?)?)?;
+    Some(TapsReading { anchor, allele })
 }

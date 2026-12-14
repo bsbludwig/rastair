@@ -395,6 +395,72 @@ fn an_insertion_the_strands_spell_apart_is_called_as_itself() -> Result<()> {
     Ok(())
 }
 
+/// chr12:95001286 (hg38) in miniature: deleting the `A` of `GACAGTG` makes
+/// `GACGTG`. Methylated OT reads show `GATGTG`, and the aligner writes them
+/// with the `C` deleted and an `A>T` mismatch; methylated OB reads show
+/// `GACATG`, the reference without its `G`. Neither strand spells the
+/// deletion of `A`, and the two spellings do not merge, as the OT one needs
+/// its mismatch: read under TAPS, the OT reads are the deletion of `A`.
+#[test]
+fn a_deletion_written_beside_its_converted_cpg_is_called_as_itself() -> Result<()> {
+    const ANCHOR: usize = 306;
+    let scenario = Scenario::new(1000)
+        .reference_at(ANCHOR - 6, b"AGGCGACAGTGAGACC")
+        .deletion(ANCHOR, 1, Hap::One)
+        .methylated(Hap::One)
+        .aligned_on(Hap::One, Strand::Top, ANCHOR, ANCHOR - 1)
+        .aligned_on(Hap::One, Strand::Bottom, ANCHOR, ANCHOR + 1)
+        .balanced(230, 480, 8);
+    let vcf = call_scenario(&scenario, &[])?;
+    assert_eq!(indel_records(&vcf), [(ANCHOR, "CA", "C", true)], "{vcf}");
+    Ok(())
+}
+
+/// The deletion above at low depth, shown by two fragments: one methylated
+/// OT fragment the aligner writes with the `C` deleted beside an `A>T`, and
+/// one OB fragment it soft-clips just past the deletion. The first reads as
+/// the deletion of `A` under TAPS, the recount gives it the clipped
+/// fragment, and the two reach the floor; without the recount the reading
+/// is one fragment, under it.
+#[test]
+fn a_taps_reading_and_a_clipped_fragment_reach_the_floor_together() -> Result<()> {
+    const ANCHOR: usize = 306;
+    let mut scenario = Scenario::new(1000)
+        .reference_at(ANCHOR - 6, b"AGGCGACAGTGAGACC")
+        .deletion(ANCHOR, 1, Hap::Two)
+        .methylated(Hap::Two)
+        .aligned_on(Hap::Two, Strand::Top, ANCHOR, ANCHOR - 1)
+        .pairs(Hap::Two, Strand::Top, ANCHOR - 50, 1)
+        .clipped_pair(Hap::Two, Strand::Bottom, ANCHOR - 70, ANCHOR + 1);
+    for strand in [Strand::Top, Strand::Bottom] {
+        scenario = scenario.pairs(Hap::One, strand, ANCHOR - 60, 2);
+    }
+    let vcf = call_scenario(&scenario, &[])?;
+    assert_eq!(indel_records(&vcf), [(ANCHOR, "CA", "C", true)], "{vcf}");
+    let vcf = call_scenario(&scenario, &["--indel-recount", "off"])?;
+    assert_eq!(indel_records(&vcf), [], "{vcf}");
+    Ok(())
+}
+
+/// chr12:31795120 (hg38) in miniature: `G` inserted after the `C` of `CCTA`
+/// makes `CCGTA`. Methylated OT reads show `CTGTA`, written as a `T`
+/// inserted one base early and a `C>G` mismatch; methylated OB reads show
+/// `CCATA`, an `A` inserted, which the twin votes cannot tell from an
+/// inserted `G` without an OT read of it.
+#[test]
+fn an_insertion_written_beside_its_converted_cpg_is_called_as_itself() -> Result<()> {
+    const ANCHOR: usize = 312;
+    let scenario = Scenario::new(1000)
+        .reference_at(ANCHOR - 12, b"TCCTGAAGCTGCCTAAGTGGAGGAA")
+        .insertion(ANCHOR, b"G", Hap::One)
+        .methylated(Hap::One)
+        .aligned_on(Hap::One, Strand::Top, ANCHOR, ANCHOR - 1)
+        .balanced(230, 480, 8);
+    let vcf = call_scenario(&scenario, &[])?;
+    assert_eq!(indel_records(&vcf), [(ANCHOR, "C", "CG", true)], "{vcf}");
+    Ok(())
+}
+
 /// The chr14 insertion on one allele, every read methylated: no read spells
 /// it, and its left-normalised anchor lies left of every column a read gives
 /// the sub-segment, so the record needs a column of its own there.

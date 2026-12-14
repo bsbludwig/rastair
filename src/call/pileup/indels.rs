@@ -151,12 +151,104 @@ pub struct InsertionFlanks {
     pub after: Option<Base>,
 }
 
+/// The other indel of `allele`'s length and kind that a read of `strand`
+/// shows as `read` after TAPS ([`taps_reads_as`]), when it cannot show
+/// `allele` itself: the window index of its leftmost anchor, and the allele.
+/// `reference` is a window of the reference, `read` the read's bases aligned
+/// over it, and `allele` the read's CIGAR indel after the window index
+/// `anchor`; inserted bases are taken as read. The window's first and last
+/// bases are context: their CpG partners lie outside it, so they are not
+/// compared, but they complete a CpG inside it. `None` when the read shows
+/// `allele`, no other indel, two indels with different haplotypes, or an
+/// indel without a conversion.
+///
+/// A methylated CpG an indel makes or holds reads as `TG` on OT or `CA` on
+/// OB, and the aligner may place the gap so that the converted base sits
+/// against another reference base: deleting the `A` of `CAG` makes `CG`,
+/// which methylated OT reads show as `TG` and the aligner writes as the `C`
+/// deleted with an `A>T` mismatch. A read whose own CIGAR indel needs such a
+/// mismatch, but which one methylated CpG of another indel explains, is a
+/// reading of that indel.
+#[must_use]
+pub fn taps_reading(
+    reference: &[Base],
+    read: &[Base],
+    strand: Strand,
+    anchor: usize,
+    allele: &IndelAllele,
+) -> Option<(usize, IndelAllele)> {
+    if reference.contains(&Base::Unknown) || read.contains(&Base::Unknown) {
+        return None;
+    }
+    let len = allele.len();
+    // The read with `haplotype`'s context bases.
+    let in_context = |haplotype: &[Base]| -> Option<Vec<Base>> {
+        let (first, last) = (haplotype.first()?, haplotype.last()?);
+        let inner = read.get(1..read.len().checked_sub(1)?)?;
+        Some([std::slice::from_ref(first), inner, std::slice::from_ref(last)].concat())
+    };
+    let shows = |haplotype: &[Base]| {
+        in_context(haplotype).is_some_and(|read| taps_reads_as(haplotype, &read, strand))
+    };
+    let haplotype = |at: usize, allele: &IndelAllele| -> Option<Vec<Base>> {
+        let (head, tail) = (reference.get(..=at)?, reference.get(at + 1..)?);
+        Some(match allele {
+            IndelAllele::Insertion(bases) => [head, bases, tail].concat(),
+            IndelAllele::Deletion(_) => [head, tail.get(len..)?].concat(),
+        })
+    };
+    if shows(&haplotype(anchor, allele)?) {
+        return None;
+    }
+    let mut found: Option<(usize, IndelAllele, Vec<Base>)> = None;
+    // Every placement inside the context bases.
+    for at in 0..reference.len() {
+        let (bases, inside) = match allele {
+            IndelAllele::Insertion(_) => (read.get(at + 1..at + 1 + len), reference.get(at + 1)),
+            IndelAllele::Deletion(_) => {
+                (reference.get(at + 1..at + 1 + len), reference.get(at + 1 + len))
+            }
+        };
+        let (Some(bases), Some(_)) = (bases, inside) else { break };
+        let candidate = match allele {
+            IndelAllele::Insertion(_) => IndelAllele::Insertion(bases.iter().copied().collect()),
+            IndelAllele::Deletion(_) => IndelAllele::Deletion(bases.iter().copied().collect()),
+        };
+        let Some(candidate_haplotype) = haplotype(at, &candidate) else { break };
+        if !shows(&candidate_haplotype) {
+            continue;
+        }
+        // An indel the read shows without a conversion is the aligner's
+        // choice between two spellings, which TAPS does not decide.
+        if in_context(&candidate_haplotype).as_ref() == Some(&candidate_haplotype) {
+            return None;
+        }
+        match &found {
+            None => found = Some((at, candidate, candidate_haplotype)),
+            // The same indel placed elsewhere in a run.
+            Some((.., same)) if *same == candidate_haplotype => {}
+            Some(_) => return None,
+        }
+    }
+    found.map(|(at, candidate, _)| (at, candidate))
+}
+
 /// An indel allele as one fragment's alignment spells it, with the strand
 /// the fragment was read on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IndelObservation {
     pub allele: IndelAllele,
     pub strand: Option<Strand>,
+    /// The indel the fragment's bases show under TAPS where its alignment's
+    /// indel needs a mismatch beside it ([`taps_reading`]).
+    pub reading: Option<TapsReading>,
+}
+
+/// An indel a fragment's bases show under TAPS, at an anchor of its own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TapsReading {
+    pub anchor: Pos0,
+    pub allele: IndelAllele,
 }
 
 /// One spelling group of a column's observations while they are counted.
@@ -213,6 +305,16 @@ impl TwinVotes {
 #[derive(Debug, Clone, Default)]
 pub struct IndelCounts {
     pub alleles: SmallVec<IndelAlleleCounts, 2>,
+    /// The fragments with a [`TapsReading`], by the indel they read as; they
+    /// are not counted in `alleles`.
+    pub readings: SmallVec<ReadingCounts, 1>,
+}
+
+/// The fragments of a column that read as one indel at another anchor.
+#[derive(Debug, Clone)]
+pub struct ReadingCounts {
+    pub anchor: Pos0,
+    pub counts: IndelAlleleCounts,
 }
 
 impl IndelCounts {
@@ -231,10 +333,37 @@ impl IndelCounts {
     /// is, every read's literal base decides, so an insertion only OT reads
     /// carry as TG is spelled as they read it: a `T` before a `G` is far more often a `T` than a methylated `C`,
     /// and the pooling must not invent CpGs. The grouping key and the vote
-    /// sums do not depend on the order of the observations.
+    /// sums do not depend on the order of the observations. An observation
+    /// with a [`TapsReading`] is counted for the reading alone.
     pub(crate) fn aggregate(observations: &[IndelObservation], flanks: InsertionFlanks) -> Self {
         let mut groups: SmallVec<SpellingGroup, 2> = SmallVec::new();
+        let mut readings: SmallVec<ReadingCounts, 1> = SmallVec::new();
         for observed in observations {
+            if let Some(reading) = &observed.reading {
+                let same = |r: &&mut ReadingCounts| {
+                    r.anchor == reading.anchor && r.counts.allele == reading.allele
+                };
+                let counts = match readings.iter_mut().find(same) {
+                    Some(counted) => &mut counted.counts,
+                    None => {
+                        let counts = IndelAlleleCounts {
+                            allele: reading.allele.clone(),
+                            total: 0,
+                            strands: ByStrand::default(),
+                        };
+                        readings.push(ReadingCounts { anchor: reading.anchor, counts });
+                        let Some(pushed) = readings.last_mut() else { continue };
+                        &mut pushed.counts
+                    }
+                };
+                counts.total += 1;
+                match observed.strand {
+                    Some(Strand::OT) => counts.strands.ot += 1,
+                    Some(Strand::OB) => counts.strands.ob += 1,
+                    None => {}
+                }
+                continue;
+            }
             let key = observed.allele.cpg_spelling(flanks);
             let index = match groups.iter().position(|g| g.key == key) {
                 Some(i) => i,
@@ -289,7 +418,7 @@ impl IndelCounts {
                 IndelAlleleCounts { allele, total: group.total, strands: group.strands }
             })
             .collect();
-        Self { alleles }
+        Self { alleles, readings }
     }
 }
 
@@ -338,7 +467,7 @@ mod tests {
     }
 
     fn observed(ascii: &[u8], strand: Option<Strand>) -> IndelObservation {
-        IndelObservation { allele: insertion(ascii), strand }
+        IndelObservation { allele: insertion(ascii), strand, reading: None }
     }
 
     /// An anchor `A` followed by a reference `T`: no CpG across the flanks.
@@ -472,10 +601,12 @@ mod tests {
         let ot = IndelObservation {
             allele: IndelAllele::Insertion(ot_converted(&inserted, flanks)),
             strand: Some(Strand::OT),
+            reading: None,
         };
         let ob = IndelObservation {
             allele: IndelAllele::Insertion(ob_converted(&inserted, flanks)),
             strand: Some(Strand::OB),
+            reading: None,
         };
         let forwards = counted(&[ot.clone(), ob.clone()], flanks);
         assert_eq!(forwards, [(allele, 2)]);
@@ -582,6 +713,123 @@ mod tests {
             .collect();
         *slot = tc.draw(gs::sampled_from(&foreign));
         assert_eq!(strand_merged(&ot, &ob), None);
+    }
+
+    fn seq(ascii: &[u8]) -> Vec<Base> {
+        ascii.iter().map(|&b| Base::from(b)).collect()
+    }
+
+    /// `allele` after the index `anchor` of `reference`.
+    fn applied(reference: &[Base], anchor: usize, allele: &IndelAllele) -> Vec<Base> {
+        let (head, tail) = reference.split_at((anchor + 1).min(reference.len()));
+        match allele {
+            IndelAllele::Insertion(bases) => [head, bases, tail].concat(),
+            IndelAllele::Deletion(bases) => {
+                [head, tail.get(bases.len()..).unwrap_or_default()].concat()
+            }
+        }
+    }
+
+    /// chr12:95001286 (hg38) `CA>C`: deleting the `A` of `GACAGTG` makes
+    /// `GACGTG`. Methylated OT reads show `GATGTG`, which the aligner writes
+    /// as the `C` deleted and an `A>T` mismatch: they read as the `A`
+    /// deleted. Methylated OB reads show `GACATG`, the reference without its
+    /// `G`, which they show as it is.
+    #[test]
+    fn a_deletion_written_beside_its_converted_cpg_reads_as_itself() {
+        let reference = seq(b"GGCGACAGTGAGA");
+        let ot = seq(b"GGTGATGTGAGA");
+        let deleted = |b: &[u8]| IndelAllele::Deletion(bases(b));
+        assert_eq!(
+            taps_reading(&reference, &ot, Strand::OT, 4, &deleted(b"C")),
+            Some((5, deleted(b"A")))
+        );
+        let ob = seq(b"GGCAACATGAGA");
+        assert_eq!(taps_reading(&reference, &ob, Strand::OB, 6, &deleted(b"G")), None);
+        // Unconverted, the OT read has a real `T`.
+        assert_eq!(taps_reading(&reference, &ot, Strand::OB, 4, &deleted(b"C")), None);
+    }
+
+    /// chr12:31795120 (hg38) `C>CG`: `G` inserted after the `C` of `CCTA`
+    /// makes `CCGTA`. A methylated OT read shows `CTGTA`, which the aligner
+    /// writes as a `T` inserted one base early and a `C>G` mismatch.
+    #[test]
+    fn an_insertion_written_beside_its_converted_cpg_reads_as_itself() {
+        let reference = seq(b"TGCCTAAG");
+        let ot = seq(b"TGCTGTAAG");
+        assert_eq!(
+            taps_reading(&reference, &ot, Strand::OT, 2, &insertion(b"T")),
+            Some((3, insertion(b"G")))
+        );
+    }
+
+    /// Two indels that read alike but are different haplotypes leave the
+    /// read as its aligner wrote it, as do an indel the read shows without a
+    /// conversion and a read with an `N`.
+    #[test]
+    fn an_ambiguous_or_unknown_read_has_no_reading() {
+        // `CAG` with its `A` deleted makes `CG`, with its `G` deleted `CA`;
+        // a methylated OB read of either shows `CA`, so one written with the
+        // `C` deleted and a mismatch is either.
+        let reference = seq(b"TTCAGTT");
+        let ob = seq(b"TTCATT");
+        let deleted = |b: &[u8]| IndelAllele::Deletion(bases(b));
+        assert_eq!(taps_reading(&reference, &ob, Strand::OB, 1, &deleted(b"C")), None);
+        // `TTCTT` with its `C` deleted is `TTTT`, which the aligner wrote as
+        // a `T` deleted and a `C>T` mismatch: no conversion, so no reading.
+        let reference = seq(b"GATTCTTAG");
+        let ot = seq(b"GATTTTAG");
+        assert_eq!(taps_reading(&reference, &ot, Strand::OT, 1, &deleted(b"T")), None);
+        let reference = seq(b"GGCGACAGTGAGA");
+        let ot = seq(b"GGTGATGTGANA");
+        assert_eq!(taps_reading(&reference, &ot, Strand::OT, 4, &deleted(b"C")), None);
+    }
+
+    /// A read of any haplotype one indel makes, methylated anywhere, shows
+    /// that indel. Where its aligner writes another indel of that kind and
+    /// length, the reading is that haplotype's indel (inserted bases as
+    /// read) or none at all, when a third indel reads alike.
+    #[hegel::test]
+    fn a_reading_is_the_indel_that_made_the_read(tc: TestCase) {
+        let len = tc.draw(gs::integers::<usize>().min_value(6).max_value(30));
+        let reference = acgt(&tc, len);
+        let indel_len = tc.draw(gs::integers::<usize>().min_value(1).max_value(3));
+        // The last base stays, as context.
+        let last_anchor = len - 2 - indel_len;
+        let anchor = tc.draw(gs::integers::<usize>().min_value(0).max_value(last_anchor));
+        let made = if tc.draw(gs::booleans()) {
+            IndelAllele::Insertion(acgt(&tc, indel_len).into_iter().collect())
+        } else {
+            let deleted = reference.get(anchor + 1..anchor + 1 + indel_len).unwrap_or_default();
+            IndelAllele::Deletion(deleted.iter().copied().collect())
+        };
+        let haplotype = applied(&reference, anchor, &made);
+        let strand = tc.draw(gs::sampled_from(&[Strand::OT, Strand::OB]));
+        let methylated: Vec<bool> = (0..haplotype.len()).map(|_| tc.draw(gs::booleans())).collect();
+        let read = taps_read(&haplotype, strand, &methylated);
+        let as_read = |at: usize| match &made {
+            IndelAllele::Insertion(_) => IndelAllele::Insertion(
+                read.get(at + 1..at + 1 + indel_len).unwrap_or_default().iter().copied().collect(),
+            ),
+            IndelAllele::Deletion(_) => IndelAllele::Deletion(
+                reference
+                    .get(at + 1..at + 1 + indel_len)
+                    .unwrap_or_default()
+                    .iter()
+                    .copied()
+                    .collect(),
+            ),
+        };
+        assert_eq!(taps_reading(&reference, &read, strand, anchor, &as_read(anchor)), None);
+        let written = tc.draw(gs::integers::<usize>().min_value(0).max_value(last_anchor));
+        if let Some((at, allele)) =
+            taps_reading(&reference, &read, strand, written, &as_read(written))
+        {
+            assert_eq!(
+                applied(&reference, at, &allele),
+                applied(&reference, anchor, &as_read(anchor))
+            );
+        }
     }
 
     /// A `T` against a `C` with no `G` after it is no CpG, nor is an OB `T`

@@ -232,7 +232,7 @@ fn indel_column(pos: u32, alleles: &[(IndelAllele, u32)]) -> PileupMetrics {
             strands: default(),
         })
         .collect();
-    let counts = IndelCounts { alleles };
+    let counts = IndelCounts { alleles, ..Default::default() };
     column.indel_data = Some(Box::new(IndelData { counts, scored: None }));
     column
 }

@@ -29,6 +29,14 @@
 //!   CpG-only record, and the phasing depth guard sees depth 0 there. The SNV
 //!   pass's indel context sees the spellings, not the merge. Debug lines `strand-merged candidate` under
 //!   `RASTAIR_LOG=rastair::pair_hmm::verdict=debug` show each merge.
+//! - The merge compares haplotypes of the reference with each spelling's
+//!   indel, so a spelling whose reads also need a mismatch beside the gap
+//!   never merges: deleting the `A` of `CAG` makes `CG`, which methylated OT
+//!   reads show as `TG` and the aligner writes as the `C` deleted beside an
+//!   `A>T`. Such a fragment is counted for the indel its bases show under
+//!   TAPS, at that indel's anchor (`IndelCounts::readings`, read in
+//!   `column.rs`), not for its spelling; the reading is a candidate like any
+//!   other, and merges with the other strand's spelling.
 //! - An allele under a floor of `min_reads`, at its column's depth and at
 //!   the run's ([`IndelRecount::in_run`]; at most 40x deep at the default),
 //!   is recounted ([`IndelRecount`], `--indel-recount`): a true
@@ -41,7 +49,9 @@
 //!   counted, a clip ending there counting in full), on the reference with
 //!   and without the allele; its support is the number that fit the allele
 //!   better by the threshold, its MAPQ / 10 capping it, when that is more
-//!   than its spellings. An allele overlapping one that reached its
+//!   than its spellings and readings. A fragment with a TAPS reading of it
+//!   has a CIGAR indel, so it is scored too, and the pair-HMM explains its
+//!   conversion. An allele overlapping one that reached its
 //!   floor is not recounted, as that allele's clipped fragments fit its
 //!   parts too, and a recounted allele ranks after every allele at its
 //!   floor. The recount runs in the column loop on CPU, so a `--gpu` run
@@ -445,7 +455,7 @@ impl std::str::FromStr for IndelRecount {
 /// An allele under its floor whose support [`cluster_candidates`] asks for.
 pub(crate) struct UnderFloor<'a> {
     pub(crate) event: Event,
-    /// Fragments whose CIGARs spell it.
+    /// Fragments whose CIGARs spell it, or read as it under TAPS.
     pub(crate) spelled: u32,
     pub(crate) floor: u32,
     /// The cluster's alleles at their floors by their spellings: a fragment
@@ -469,21 +479,34 @@ pub(crate) fn cluster_candidates<'a>(
     reference: impl Fn(Pos0) -> Option<Base>,
     mut recount: impl FnMut(&UnderFloor<'_>) -> u32,
 ) -> SmallVec<Event, MAX_EVENTS> {
-    let observed: SmallVec<Candidate, 8> = columns
-        .filter_map(|column| {
-            let floor = floor.at(column.pos_metrics.depth);
-            Some((column.pos, floor, &column.indel_data.as_deref()?.counts))
-        })
-        .flat_map(|(anchor, floor, counts)| {
-            counts.alleles.iter().map(move |counted| Candidate {
-                anchor,
-                allele: counted.allele.clone(),
-                total: counted.total,
-                strands: counted.strands,
-                floor,
-            })
-        })
-        .collect();
+    let mut observed: SmallVec<Candidate, 8> = SmallVec::new();
+    for column in columns {
+        let Some(data) = column.indel_data.as_deref() else { continue };
+        let floor = floor.at(column.pos_metrics.depth);
+        let spelled =
+            data.counts.alleles.iter().map(|counted| (column.pos, counted.allele.clone(), counted));
+        let read = data.counts.readings.iter().map(|reading| {
+            let (anchor, allele) =
+                left_normalised(reading.anchor, &reading.counts.allele, &reference);
+            (anchor, allele, &reading.counts)
+        });
+        for (anchor, allele, counted) in spelled.chain(read) {
+            // A reading may fall where reads spell its allele, or another
+            // column's reads read as it.
+            let same = observed.iter_mut().find(|c| c.anchor == anchor && c.allele == allele);
+            let candidate =
+                Candidate { anchor, allele, total: counted.total, strands: counted.strands, floor };
+            match same {
+                Some(same) => {
+                    same.total += candidate.total;
+                    same.strands.ot += candidate.strands.ot;
+                    same.strands.ob += candidate.strands.ob;
+                    same.floor = same.floor.max(candidate.floor);
+                }
+                None => observed.push(candidate),
+            }
+        }
+    }
     let mut alleles = strand_merged_alleles(observed, &reference);
     let rank = |a: &Candidate, b: &Candidate| {
         (Reverse(a.total), a.anchor, allele_order(&a.allele)).cmp(&(
@@ -789,7 +812,7 @@ fn allele_order(allele: &IndelAllele) -> (u8, SmallVec<u8, 4>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::call::pileup::indels::{IndelAlleleCounts, IndelCounts, IndelData};
+    use crate::call::pileup::indels::{IndelAlleleCounts, IndelCounts, IndelData, ReadingCounts};
     use hegel::{TestCase, generators as gs};
 
     fn bases(ascii: &[u8]) -> SmallVec<Base, 4> {
@@ -813,7 +836,7 @@ mod tests {
     fn stranded_column(at: u32, allele: IndelAllele, ot: u32, ob: u32) -> PileupMetrics {
         let mut column = crate::call::tests::fixtures::column(at, Base::A, &[], None, &[]);
         let counted = IndelAlleleCounts { allele, total: ot + ob, strands: ByStrand { ot, ob } };
-        let counts = IndelCounts { alleles: [counted].into_iter().collect() };
+        let counts = IndelCounts { alleles: [counted].into_iter().collect(), ..Default::default() };
         column.indel_data = Some(Box::new(IndelData { counts, scored: None }));
         column
     }
@@ -848,6 +871,29 @@ mod tests {
                 (1014, IndelAllele::Deletion(bases(b"AC")))
             ]
         );
+    }
+
+    /// chr12:95001286 (hg38), from 1-based 95001276: deleting the `A` of
+    /// `CAG` makes a CpG. The OT read the aligner wrote as the `C` deleted
+    /// beside an `A>T` mismatch reads as the `A` deleted, which merges with
+    /// the OB spelling, the `G` deleted, as its converted reading; the OB
+    /// spelling is too few reads to drop.
+    #[test]
+    fn a_reading_is_a_candidate_that_merges_with_the_other_strand() {
+        const CHR12: &[u8] = b"AGGCGACAGTGAGACC";
+        let deleted = |b: &[u8]| IndelAllele::Deletion(bases(b));
+        let mut read_column = stranded_column(1005, deleted(b"C"), 0, 0);
+        if let Some(data) = read_column.indel_data.as_deref_mut() {
+            data.counts.alleles.clear();
+            let counts = IndelAlleleCounts {
+                allele: deleted(b"A"),
+                total: 1,
+                strands: ByStrand { ot: 1, ob: 0 },
+            };
+            data.counts.readings.push(ReadingCounts { anchor: pos(1006), counts });
+        }
+        let columns = [read_column, stranded_column(1007, deleted(b"G"), 0, 2)];
+        assert_eq!(events(&columns, CHR12, 1000), [(1006, deleted(b"A")), (1007, deleted(b"G"))]);
     }
 
     /// chr3:143429763 (hg38), from 1-based 143429741: `GCG` inserted after
