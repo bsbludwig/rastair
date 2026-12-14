@@ -17,17 +17,19 @@
 //! block a candidate reaches needs no phase, so only its votes weigh the
 //! fragment; otherwise a vote is also capped by its site's phase quality.
 //!
-//! An SNV is revised only from two copies to one. An indel column, whose
-//! record covers the reference and up to two alleles at one anchor, takes the
-//! genotype the linked fragments make tenfold likelier than every other,
-//! where that differs from the first pass and the reads alone do not already
-//! make it so ([`revised_indels`]): an allele the reads left short of its
-//! margin, a het that was stutter, a homozygote that was a het, or two lengths
-//! called as one. In a long run two lengths differ by one slip, which costs a
-//! read under the wrong length little, so read counts cannot tell PCR stutter
-//! from an allele; stutter falls on both chromosomes, an allele on one. A
-//! phased indel is left as it is, as its record carries its phase call, and a
-//! column with a called SNV is left to the SNV.
+//! An SNV is revised only from two copies to one, and not at a column more
+//! than twice the run's depth: there a collapsed duplication is likelier than
+//! a hidden allele, and its paralog's reads would pass as the other copy. An
+//! indel column, whose record covers the reference and up to two alleles at
+//! one anchor, takes the genotype the linked fragments make tenfold likelier
+//! than every other, where that differs from the first pass and the reads
+//! alone do not already make it so ([`revised_indels`]): an allele the reads
+//! left short of its margin, a het that was stutter, a homozygote that was a
+//! het, or two lengths called as one. In a long run two lengths differ by one
+//! slip, which costs a read under the wrong length little, so read counts
+//! cannot tell PCR stutter from an allele; stutter falls on both chromosomes,
+//! an allele on one. A phased indel is left as it is, as its record carries
+//! its phase call, and a column with a called SNV is left to the SNV.
 //!
 //! `RASTAIR_LOG=rastair::phasing::dosage=debug` writes one tab-separated
 //! `dosage` row per scored event of each core column (see [`report`]), and
@@ -614,9 +616,17 @@ pub(super) fn phase(
     (problem, solution)
 }
 
-/// A column whose one called variant is a homozygous SNV.
+/// Depth above this multiple of the run's suggests a collapsed duplication,
+/// whose paralog reads would pass as the other allele.
+const MAX_REVIEW_DEPTH_RATIO: f64 = 2.0;
+
+/// A column whose one called variant is a homozygous SNV, at no more than
+/// [`MAX_REVIEW_DEPTH_RATIO`] times the run's depth where that is known.
 fn snv_reviewable(p: &PileupMetrics) -> bool {
-    single_hom_alt(p)
+    let expected = f64::from(p.pos_metrics.expected_depth);
+    let deep = expected > 0.0 && f64::from(p.pos_metrics.depth) > MAX_REVIEW_DEPTH_RATIO * expected;
+    !deep
+        && single_hom_alt(p)
         && p.pos_metrics
             .genotype
             .as_ref()

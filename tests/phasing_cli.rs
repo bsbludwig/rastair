@@ -536,16 +536,51 @@ fn an_independent_marker_revises_an_imbalanced_homozygote() -> Result<()> {
     Ok(())
 }
 
+/// The revising scenario above, its sites far deeper than the run around them:
+/// at more than twice the run's depth the reference reads may come from a
+/// collapsed paralog, so the homozygote stays. Background reads away from the
+/// sites set the run's depth, to 8 or 32 against the 28 over `SITE_B`.
+#[test]
+fn an_over_deep_homozygote_is_not_revised() -> Result<()> {
+    for (background, expected) in [(1, "1/1"), (4, "1|0")] {
+        let mut scenario = Scenario::new(3000)
+            .reference_at(SITE_B, b"CG")
+            .het(SITE_B, b'A', Hap::Two)
+            .methylated(Hap::One)
+            .snv(SITE_A, Hap::One)
+            .tiled(700, 3000, 100, background);
+        for strand in [Strand::Top, Strand::Bottom] {
+            scenario = scenario
+                .pairs_to(Hap::One, strand, LEFT, RIGHT, 2)
+                .pairs_to(Hap::Two, strand, LEFT, RIGHT, 12)
+                .pairs_to(Hap::One, strand, LEFT, 210, 10);
+        }
+        let text = call_scenario(&scenario, &["--vcf-format-fields=GT"])?;
+        let record = text
+            .lines()
+            .find(|line| {
+                line.split('\t').nth(1).and_then(|pos| pos.parse::<usize>().ok())
+                    == Some(SITE_B + 1)
+                    && line.split('\t').nth(4).is_some_and(|alt| alt != ".")
+            })
+            .ok_or_else(|| eyre!("missing variant, background={background}"))?;
+        assert_eq!(format_field(record, "GT"), Some(expected), "{record}");
+    }
+    Ok(())
+}
+
 /// A homozygous call casts no phase vote, so markers on either side of it,
 /// which no fragment joins, stay two blocks. The fragments linking it to
 /// either one alone do not favour one copy tenfold; both blocks together, each
-/// oriented on its own, do.
+/// oriented on its own, do. Background reads past the sites keep the run's
+/// depth near the candidate's, which is not over-deep.
 #[test]
 fn markers_on_both_sides_combine_their_evidence() -> Result<()> {
     const SITE_C: usize = 720;
     for indel in [false, true] {
         for (left, right) in [(true, false), (false, true), (true, true)] {
-            let mut scenario = Scenario::new(1100).reference_at(SITE_B, b"CG");
+            let mut scenario =
+                Scenario::new(3000).reference_at(SITE_B, b"CG").tiled(1200, 3000, 100, 4);
             scenario = if indel {
                 scenario.insertion(SITE_B, b"ACT", Hap::Two)
             } else {
