@@ -23,25 +23,28 @@ use crate::{
         pair_hmm::{Gap, gap_open_qual},
         variant_calling::{Pairing, ReadFlags},
     },
-    call_reads::{WorkerReaders, for_each_owned_record},
+    call_reads::WorkerReaders,
     runtime::{progress, progress::ProgressTracker, segments, threads},
-    sequence::{ChunkRegion, ReaderParams, Segment, segment_length},
+    sequence::{ChunkRegion, ReaderParams, Readers, Segment, segment_length},
     utils::{MappingQualityExt, cli},
 };
 use clio::ClioPath;
-use color_eyre::{Result, eyre::Context as _};
+use color_eyre::{
+    Result,
+    eyre::{Context as _, ContextCompat as _},
+};
 use rustc_hash::{FxHashMap, FxHashSet};
 use seqair::bam::{RawBamRecord, cigar::CigarOpType};
-use seqair_types::MappingQuality;
+use seqair_types::{MappingQuality, Pos0};
 use std::{collections::BTreeMap, io::Write, thread::available_parallelism};
 use tracing::{info, instrument};
 
-/// Reference fetched past each segment, for reads running over its end.
+/// Reference fetched on each side of a segment, so that a tract over either
+/// end is found whole, and counted only in the segment it starts in.
+/// Overlapping tracts are resolved over the fetched bases, so a chain of
+/// them longer than this could resolve differently in two segments; no
+/// short read spans one.
 const SEGMENT_OVERLAP: u64 = 1_000;
-/// A tract counts in the segment it starts in, once this far past the
-/// segment's start: closer, reads that started in the segment before are
-/// missing from its depth.
-const START_MARGIN: u64 = 1_000;
 /// Indels this close to a tract count as its own.
 const INDEL_WINDOW: u64 = 5;
 const MIN_REPEATS: usize = 3;
@@ -134,34 +137,10 @@ fn collect(params: &StutterParams) -> Result<Loci> {
         &regions,
         || WorkerReaders::open(&params.segments, None),
         |WorkerReaders { bam, .. }, region| {
-            let mut tracts: Option<Vec<Tract>> = None;
-            let mut seen: FxHashSet<(usize, Vec<u8>)> = FxHashSet::default();
-            let mut counts: Vec<FxHashMap<i64, u32>> = Vec::new();
-            let counted_from = region.region.start.saturating_add(START_MARGIN);
-            for_each_owned_record(bam, None, region, SEGMENT_OVERLAP, |record, segment, _| {
-                let tracts = tracts.get_or_insert_with(|| {
-                    let found = Tract::find(segment, counted_from, region.region.end);
-                    counts = vec![FxHashMap::default(); found.len()];
-                    found
-                });
-                if !params.read_flags.filter_flags(record.flags().raw(), Pairing::Paired)
-                    || !record.mapq().at_least(min_mapq)
-                {
-                    return Ok(());
-                }
-                observe(record, tracts, params.flank, &mut seen, &mut counts);
-                Ok(())
+            segment_loci(bam, region, params, min_mapq).or_else(|error| {
+                failed_segments.record(&region.region, error);
+                Ok(Loci::default())
             })
-            .map_or_else(
-                |error| {
-                    failed_segments.record(&region.region, error);
-                    Ok(Loci::default())
-                },
-                |()| {
-                    let contig = params.loci.is_some().then_some(region.region.contig.as_str());
-                    Ok(Loci::of(tracts.unwrap_or_default(), &counts, contig))
-                },
-            )
         },
         |segment| {
             loci.merge(segment);
@@ -172,6 +151,50 @@ fn collect(params: &StutterParams) -> Result<Loci> {
     panics.finish()?;
     failed_segments.check(total_segments)?;
     Ok(loci)
+}
+
+/// The loci of the tracts starting in `region`, from every read over them,
+/// wherever it starts.
+fn segment_loci(
+    readers: &mut Readers,
+    region: &ChunkRegion,
+    params: &StutterParams,
+    min_mapq: MappingQuality,
+) -> Result<Loci> {
+    let mut fetched = region.clone();
+    fetched.region.start = region.region.start.saturating_sub(SEGMENT_OVERLAP);
+    let segment = readers
+        .segment(&fetched, SEGMENT_OVERLAP)
+        .wrap_err("Could not fetch segment from FASTA file")?;
+    let tracts = Tract::find(&segment, region.region.start, region.region.end);
+    let mut counts = vec![FxHashMap::default(); tracts.len()];
+    let pos = |at: u64| u32::try_from(at).ok().and_then(Pos0::new);
+    if let (Some(first), Some(last)) = (
+        tracts.first().and_then(|tract| pos(tract.start)),
+        tracts.last().and_then(|tract| tract.end.checked_sub(1)).and_then(pos),
+    ) {
+        let fetch_error = || format!("Could not fetch region `{}` from BAM file", region.region);
+        let tid = readers
+            .bam
+            .header()
+            .tid(&region.region.contig)
+            .wrap_err("Contig is not in the BAM file")
+            .wrap_err_with(fetch_error)?;
+        // A read that spans a tract with its flanks overlaps the tract.
+        let mut query =
+            readers.bam.query_raw(tid, (first..=last).into()).wrap_err_with(fetch_error)?;
+        let mut seen = FxHashSet::default();
+        let mut record = RawBamRecord::default();
+        while query.read_record(&mut record).wrap_err("Failed to read BAM record")? {
+            if params.read_flags.filter_flags(record.flags().raw(), Pairing::Paired)
+                && record.mapq().at_least(min_mapq)
+            {
+                observe(&record, &tracts, params.flank, &mut seen, &mut counts);
+            }
+        }
+    }
+    let contig = params.loci.is_some().then_some(region.region.contig.as_str());
+    Ok(Loci::of(tracts, &counts, contig))
 }
 
 /// A reference tandem repeat: `start..end` holds `repeats` whole copies of a
@@ -220,12 +243,13 @@ impl Tract {
         found.sort_by_key(|t| (t.start, std::cmp::Reverse(t.end), t.unit));
         let mut kept: Vec<Self> = Vec::new();
         for tract in found {
-            if kept.last().is_none_or(|last| tract.start >= last.end)
-                && (from..to).contains(&tract.start)
-            {
+            if kept.last().is_none_or(|last| tract.start >= last.end) {
                 kept.push(tract);
             }
         }
+        // After resolving, so that a tract the segment before owns still
+        // shadows the ones it overlaps here.
+        kept.retain(|tract| (from..to).contains(&tract.start));
         kept
     }
 }
@@ -520,6 +544,86 @@ mod tests {
         let fit = Fit::of(&loci);
         assert!((fit.slip - 0.3).abs() < 0.02, "{fit:?}");
         assert!((fit.two_allele - 0.1).abs() < 0.01, "{fit:?}");
+    }
+
+    /// Where the test BAM's chr19 reads are.
+    const READS: (u64, u64) = (6_100_000, 6_150_000);
+
+    /// The sorted `--loci` rows over the 1-based `region` in segments of
+    /// `length`.
+    fn loci_rows(region: &str, length: u64) -> Vec<String> {
+        #[derive(clap::Parser)]
+        struct Cli {
+            #[command(flatten)]
+            stutter: StutterParams,
+        }
+        let mut params = <Cli as clap::Parser>::try_parse_from([
+            "stutter",
+            "-r",
+            "tests/data/test.fasta.gz",
+            "tests/data/test.bam",
+            "-@",
+            "1",
+            "--loci",
+            "never-written.tsv",
+            "-l",
+            region,
+        ])
+        .expect("arguments")
+        .stutter;
+        // Below what the command line accepts, so segments end inside reads.
+        params.segment_max_length = length;
+        let mut rows = collect(&params).expect("loci").rows;
+        rows.sort();
+        rows
+    }
+
+    /// Every locus of the test BAM, from one segment.
+    fn all_loci() -> &'static [String] {
+        static LOCI: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+        LOCI.get_or_init(|| loci_rows(&format!("chr19:{}-{}", READS.0, READS.1), 1_000_000))
+    }
+
+    /// A tract counts in the region it starts in, and from every read over
+    /// it, mates once: a region of any length, in segments of any length,
+    /// holds exactly the loci the whole run holds there.
+    #[hegel::test(test_cases = crate::pinned::cases(20))]
+    fn loci_are_the_same_in_segments_of_any_length(tc: hegel::TestCase) {
+        use hegel::generators as gs;
+        let all = all_loci();
+        assert!(all.len() > 100, "{} loci", all.len());
+        let start = tc.draw(gs::integers::<u64>().min_value(READS.0).max_value(READS.1));
+        let end = start + tc.draw(gs::integers::<u64>().max_value(5_000));
+        let length = tc.draw(gs::integers::<u64>().min_value(100).max_value(3_000));
+        let rows = loci_rows(&format!("chr19:{start}-{end}"), length);
+        // 1-based inclusive `start..=end` is 0-based `start - 1..end`.
+        let starts_in = |row: &&String| {
+            let at: Option<u64> = row.split('\t').nth(1).and_then(|at| at.parse().ok());
+            at.is_some_and(|at| (start - 1..end).contains(&at))
+        };
+        let expected: Vec<String> = all.iter().filter(starts_in).cloned().collect();
+        assert_eq!(rows, expected);
+    }
+
+    /// `ACACAC` and the `CCC` it ends in overlap: the first wins, also
+    /// where it starts before the segment and the second in it.
+    #[test]
+    fn a_tract_owned_by_the_segment_before_still_shadows_its_overlaps() {
+        use crate::sequence::{ChunkRegion, Region};
+        let segment = Segment {
+            range: std::sync::Arc::new(ChunkRegion {
+                region: Region { contig: "c".into(), start: 100, end: 200 },
+                last_position: 1000,
+                overlap_start: 0,
+                overlap_end: 0,
+            }),
+            sequence: b"GACACACCCG".to_vec(),
+        };
+        assert_eq!(
+            Tract::find(&segment, 100, 200),
+            [Tract { start: 101, end: 107, unit: 2, repeats: 3 }]
+        );
+        assert_eq!(Tract::find(&segment, 102, 200), []);
     }
 
     #[test]

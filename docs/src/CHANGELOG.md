@@ -138,6 +138,7 @@ Running:
 - `bam --compression-level` sets the output's BGZF level, 0–12; it stays 1 by default.
 - `bam` and `per-read` stop with an error naming the line when the BED calls file has a line that is not Rastair BED (a VCF under a BED's name, say), instead of warning per line and writing output without methylation tags.
 - Crashes and internal errors end with a link to open a pre-filled GitHub issue, with the error, Rastair's version and the region being processed. With `--verbose`, only crashes and internal errors show a backtrace.
+- `stutter` counts the same tracts whatever `--segment-max-length` is: it skipped the first 1,000 bases of every segment and the reads starting before a segment, so 1 kb segments found no tracts, and it counted two overlapping tracts once each where a segment boundary fell between their starts. On chr20 of a TAPS library it finds 1% more tracts; the slip rates move by at most 0.04 Phred in homopolymers.
 
 M-bias and the QC report:
 
