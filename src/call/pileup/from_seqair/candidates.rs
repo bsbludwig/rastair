@@ -36,7 +36,10 @@
 //!   `A>T`. Such a fragment is counted for the indel its bases show under
 //!   TAPS, at that indel's anchor (`IndelCounts::readings`, read in
 //!   `column.rs`), not for its spelling; the reading is a candidate like any
-//!   other, and merges with the other strand's spelling.
+//!   other, and merges with the other strand's spelling. A fragment counts
+//!   once for an allele, as its mates may spell it at two columns, one of
+//!   them as a reading, and a reading's floor is the higher of its column's
+//!   and that at its anchor.
 //! - An allele under a floor of `min_reads`, at its column's depth and at
 //!   the run's ([`IndelRecount::in_run`]; at most 40x deep at the default),
 //!   is recounted ([`IndelRecount`], `--indel-recount`): a true
@@ -73,6 +76,7 @@
 //!   cluster holds cost more.
 
 use super::cluster::{event_footprint, tandem_runs};
+use crate::call::phasing::FragmentId;
 use crate::call::pileup::indels::{IndelAllele, IndelAlleleCounts, strand_merged};
 use crate::sequence::ReferenceWindow;
 use crate::{
@@ -469,44 +473,58 @@ pub(crate) struct UnderFloor<'a> {
 /// go by the allele itself, so neither the choice nor the order depends on
 /// which read the engine yielded first. The alleles include the
 /// [`strand_merged_alleles`] of the columns' alleles, `reference` giving the
-/// reference base at a position. An allele under its floor takes the support
-/// `recount` gives it ([`IndelRecount`]), ranked after every allele at its floor
-/// by its spellings; a recount that returns its spelling fragments changes
-/// nothing.
+/// reference base at a position. A TAPS reading's floor is the higher of
+/// its column's and that at its anchor, `depth` giving the depth at a
+/// position. An allele under its floor takes the support `recount` gives it
+/// ([`IndelRecount`]), ranked after every allele at its floor by its
+/// spellings; a recount that returns its spelling fragments changes nothing.
 pub(crate) fn cluster_candidates<'a>(
     columns: impl Iterator<Item = &'a PileupMetrics>,
     floor: CandidateFloor,
     reference: impl Fn(Pos0) -> Option<Base>,
+    depth: impl Fn(Pos0) -> Option<u32>,
     mut recount: impl FnMut(&UnderFloor<'_>) -> u32,
 ) -> SmallVec<Event, MAX_EVENTS> {
-    let mut observed: SmallVec<Candidate, 8> = SmallVec::new();
-    for column in columns {
+    let columns: SmallVec<&PileupMetrics, 8> = columns.collect();
+    let mut observed = Gathered::default();
+    for column in &columns {
         let Some(data) = column.indel_data.as_deref() else { continue };
         let floor = floor.at(column.pos_metrics.depth);
-        let spelled =
-            data.counts.alleles.iter().map(|counted| (column.pos, counted.allele.clone(), counted));
-        let read = data.counts.readings.iter().map(|reading| {
+        for counted in &data.counts.alleles {
+            let Some((candidate, ids)) = observed.slot(column.pos, &counted.allele, floor) else {
+                continue;
+            };
+            candidate.total += counted.total;
+            candidate.strands.ot += counted.strands.ot;
+            candidate.strands.ob += counted.strands.ob;
+            ids.extend(counted.fragments.iter().copied());
+        }
+    }
+    for column in &columns {
+        let Some(data) = column.indel_data.as_deref() else { continue };
+        for read in &data.counts.readings {
             let (anchor, allele) =
-                left_normalised(reading.anchor, &reading.counts.allele, &reference);
-            (anchor, allele, &reading.counts)
-        });
-        for (anchor, allele, counted) in spelled.chain(read) {
-            // A reading may fall where reads spell its allele, or another
-            // column's reads read as it.
-            let same = observed.iter_mut().find(|c| c.anchor == anchor && c.allele == allele);
-            let candidate =
-                Candidate { anchor, allele, total: counted.total, strands: counted.strands, floor };
-            match same {
-                Some(same) => {
-                    same.total += candidate.total;
-                    same.strands.ot += candidate.strands.ot;
-                    same.strands.ob += candidate.strands.ob;
-                    same.floor = same.floor.max(candidate.floor);
+                left_normalised(read.reading.anchor, &read.reading.allele, &reference);
+            let here = column.pos_metrics.depth;
+            let deepest = depth(anchor).map_or(here, |there| there.max(here));
+            let Some((candidate, ids)) = observed.slot(anchor, &allele, floor.at(deepest)) else {
+                continue;
+            };
+            if let Some(fragment) = read.fragment {
+                if ids.contains(&fragment) {
+                    continue;
                 }
-                None => observed.push(candidate),
+                ids.push(fragment);
+            }
+            candidate.total += 1;
+            match read.strand {
+                Some(Strand::OT) => candidate.strands.ot += 1,
+                Some(Strand::OB) => candidate.strands.ob += 1,
+                None => {}
             }
         }
     }
+    let observed = observed.0.into_iter().map(|(candidate, _)| candidate).collect();
     let mut alleles = strand_merged_alleles(observed, &reference);
     let rank = |a: &Candidate, b: &Candidate| {
         (Reverse(a.total), a.anchor, allele_order(&a.allele)).cmp(&(
@@ -549,6 +567,34 @@ pub(crate) fn cluster_candidates<'a>(
         }
     }
     events
+}
+
+/// A cluster's candidates while its columns are read, with the fragments
+/// counted for each: a TAPS reading may fall where reads spell its allele,
+/// or where another column's reads read as it, and the mates of one fragment
+/// are often counted at both.
+#[derive(Default)]
+struct Gathered(SmallVec<(Candidate, SmallVec<FragmentId, 2>), 8>);
+
+impl Gathered {
+    /// The candidate of `allele` at `anchor`, its floor raised to `floor`.
+    fn slot(
+        &mut self,
+        anchor: Pos0,
+        allele: &IndelAllele,
+        floor: u32,
+    ) -> Option<(&mut Candidate, &mut SmallVec<FragmentId, 2>)> {
+        let found = self.0.iter().position(|(c, _)| c.anchor == anchor && c.allele == *allele);
+        let index = found.unwrap_or_else(|| {
+            let strands = ByStrand::default();
+            let candidate = Candidate { anchor, allele: allele.clone(), total: 0, strands, floor };
+            self.0.push((candidate, SmallVec::new()));
+            self.0.len() - 1
+        });
+        let (candidate, ids) = self.0.get_mut(index)?;
+        candidate.floor = candidate.floor.max(floor);
+        Some((candidate, ids))
+    }
 }
 
 /// The indel alleles of `column` with the reads [`CandidateFloor`] asks for.
@@ -812,7 +858,9 @@ fn allele_order(allele: &IndelAllele) -> (u8, SmallVec<u8, 4>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::call::pileup::indels::{IndelAlleleCounts, IndelCounts, IndelData, ReadingCounts};
+    use crate::call::pileup::indels::{
+        FragmentReading, IndelAlleleCounts, IndelCounts, IndelData, TapsReading,
+    };
     use hegel::{TestCase, generators as gs};
 
     fn bases(ascii: &[u8]) -> SmallVec<Base, 4> {
@@ -835,10 +883,21 @@ mod tests {
     /// on OB.
     fn stranded_column(at: u32, allele: IndelAllele, ot: u32, ob: u32) -> PileupMetrics {
         let mut column = crate::call::tests::fixtures::column(at, Base::A, &[], None, &[]);
-        let counted = IndelAlleleCounts { allele, total: ot + ob, strands: ByStrand { ot, ob } };
+        let strands = ByStrand { ot, ob };
+        let counted =
+            IndelAlleleCounts { allele, total: ot + ob, strands, fragments: SmallVec::new() };
         let counts = IndelCounts { alleles: [counted].into_iter().collect(), ..Default::default() };
         column.indel_data = Some(Box::new(IndelData { counts, scored: None }));
         column
+    }
+
+    /// One OT fragment, `id` (`0` for none), that reads as `allele` at `at`.
+    fn reading_of(at: u32, allele: IndelAllele, id: u64) -> FragmentReading {
+        FragmentReading {
+            reading: TapsReading { anchor: pos(at), allele },
+            strand: Some(Strand::OT),
+            fragment: FragmentId::new(id),
+        }
     }
 
     fn events(columns: &[PileupMetrics], reference: &[u8], start: u32) -> Vec<(u32, IndelAllele)> {
@@ -846,6 +905,7 @@ mod tests {
             columns.iter(),
             CandidateFloor { min_reads: 2 },
             reference_of(reference, start),
+            |_| None,
             |under| under.spelled,
         )
         .into_iter()
@@ -885,15 +945,65 @@ mod tests {
         let mut read_column = stranded_column(1005, deleted(b"C"), 0, 0);
         if let Some(data) = read_column.indel_data.as_deref_mut() {
             data.counts.alleles.clear();
-            let counts = IndelAlleleCounts {
-                allele: deleted(b"A"),
-                total: 1,
-                strands: ByStrand { ot: 1, ob: 0 },
-            };
-            data.counts.readings.push(ReadingCounts { anchor: pos(1006), counts });
+            data.counts.readings.push(reading_of(1006, deleted(b"A"), 1));
         }
         let columns = [read_column, stranded_column(1007, deleted(b"G"), 0, 2)];
         assert_eq!(events(&columns, CHR12, 1000), [(1006, deleted(b"A")), (1007, deleted(b"G"))]);
+    }
+
+    /// The `A` of `CAG` deleted, as in the test above, by one fragment
+    /// whose mates the aligner wrote differently: one as the `A` deleted, at
+    /// its own column, one as the `C` deleted beside an `A>T`, which reads as
+    /// the `A` deleted. The fragment counts once, so the allele is under its
+    /// floor of two; another fragment's reading lifts it.
+    #[test]
+    fn a_fragment_counts_once_for_an_allele_its_mates_spell_twice() {
+        const CHR12: &[u8] = b"AGGCGACAGTGAGACC";
+        let deleted = |b: &[u8]| IndelAllele::Deletion(bases(b));
+        let with_reading_of = |id: u64| {
+            let mut read_column = stranded_column(1005, deleted(b"C"), 0, 0);
+            if let Some(data) = read_column.indel_data.as_deref_mut() {
+                data.counts.alleles.clear();
+                data.counts.readings.push(reading_of(1006, deleted(b"A"), id));
+            }
+            let mut spelled_column = stranded_column(1006, deleted(b"A"), 1, 0);
+            if let Some(data) = spelled_column.indel_data.as_deref_mut()
+                && let Some(counted) = data.counts.alleles.first_mut()
+            {
+                counted.fragments.extend(FragmentId::new(7));
+            }
+            events(&[read_column, spelled_column], CHR12, 1000)
+        };
+        assert_eq!(with_reading_of(7), []);
+        assert_eq!(with_reading_of(8), [(1006, deleted(b"A"))]);
+        // A read without a qname is its own fragment.
+        assert_eq!(with_reading_of(0), [(1006, deleted(b"A"))]);
+    }
+
+    /// Two fragments read as the `A` of `CAG` deleted from a column 40 deep,
+    /// whose floor is two; at the deletion's anchor 60 are, a floor of three.
+    #[test]
+    fn a_reading_takes_the_floor_at_its_anchor_where_that_is_higher() {
+        const CHR12: &[u8] = b"AGGCGACAGTGAGACC";
+        let deleted = |b: &[u8]| IndelAllele::Deletion(bases(b));
+        let mut read_column = stranded_column(1005, deleted(b"C"), 0, 0);
+        read_column.pos_metrics.depth = 40;
+        if let Some(data) = read_column.indel_data.as_deref_mut() {
+            data.counts.alleles.clear();
+            for id in [1, 2] {
+                data.counts.readings.push(reading_of(1006, deleted(b"A"), id));
+            }
+        }
+        let columns = [read_column];
+        let floor = CandidateFloor { min_reads: 2 };
+        let reference = reference_of(CHR12, 1000);
+        let at = |depth: Option<u32>| {
+            let depth = |p: Pos0| depth.filter(|_| p == pos(1006));
+            cluster_candidates(columns.iter(), floor, &reference, depth, |u| u.spelled).len()
+        };
+        assert_eq!(at(None), 1);
+        assert_eq!(at(Some(20)), 1);
+        assert_eq!(at(Some(60)), 0);
     }
 
     /// chr3:143429763 (hg38), from 1-based 143429741: `GCG` inserted after
@@ -1145,6 +1255,7 @@ mod tests {
             columns.iter(),
             floor,
             |_| None,
+            |_| None,
             |under| {
                 assert_eq!(spelled(&under.event), Some(under.spelled));
                 assert!(under.spelled < under.floor && under.floor <= floor.min_reads);
@@ -1159,11 +1270,13 @@ mod tests {
             let column = columns.iter().find(|c| c.pos == event.anchor).expect("its column");
             assert!(support >= floor.at(column.pos_metrics.depth));
         }
-        let plain = cluster_candidates(columns.iter(), floor, |_| None, |under| under.spelled);
+        let plain =
+            cluster_candidates(columns.iter(), floor, |_| None, |_| None, |under| under.spelled);
         assert_eq!(events.get(..plain.len()), Some(&plain[..]), "a recount displaced an allele");
         let unlifted = cluster_candidates(
             columns.iter(),
             floor,
+            |_| None,
             |_| None,
             |under| spelled(&under.event).unwrap_or(0),
         );
@@ -1200,6 +1313,7 @@ mod tests {
         let events = cluster_candidates(
             columns.iter(),
             CandidateFloor { min_reads: 2 },
+            |_| None,
             |_| None,
             |_| unreachable!("recounted"),
         );

@@ -1,5 +1,56 @@
 use super::*;
+use crate::call::pileup::indels::TapsReading;
 use seqair_types::BaseQuality;
+
+/// Deleting the `A` of `CAG` makes a CpG, which a methylated OT read shows
+/// as `TG`; the aligner wrote it as the `C` deleted beside an `A>T`. The
+/// read is a reading of the `A` deleted, with its fragment.
+#[test]
+fn a_reading_keeps_its_fragment() {
+    // Offsets 20.. are `GACAGTG`; no CpG anywhere.
+    let seq = b"TTAGGATCATTGACTTAGAGGACAGTGAGACCTATTAGGTCATTGATTCAGT";
+    let seg = segment(seq);
+    let mut bases: Vec<Base> = seq.iter().map(|&b| Base::from(b)).collect();
+    bases.splice(22..24, [Base::T]);
+    let read = TestRead {
+        qname: b"converted".to_vec(),
+        pos: 0,
+        flags: 0,
+        quals: vec![40; bases.len()],
+        cigar: vec![
+            CigarOp::new(CigarOpType::Match, 22),
+            CigarOp::new(CigarOpType::Deletion, 1),
+            CigarOp::new(CigarOpType::Match, u32::try_from(bases.len() - 22).unwrap()),
+        ],
+        bases,
+        mapq: 60,
+        mate_pos: -1,
+        mate_tid: 0,
+    };
+    let readings_at_anchor = |params: &PileupMappingParams| {
+        let reads = [read.clone()];
+        let store = store_of(&reads, params);
+        let last = u32::try_from(seq.len() - 1).unwrap();
+        let mut engine = PileupEngine::new(store.prepare_for_pileup().input, span(0, last));
+        let mut scratch = ColumnScratch::default();
+        let mut out = Vec::new();
+        while let Some(col) = engine.pileups() {
+            if col.pos().as_u64() != 21 {
+                continue;
+            }
+            let pm = PileupMetrics::from_seqair(&col, seg.clone(), params, &mut scratch).unwrap();
+            let data = pm.indel_data.expect("an indel column");
+            out = data.counts.readings.iter().map(|r| (r.reading.clone(), r.fragment)).collect();
+        }
+        out
+    };
+    let params = PileupMappingParams { engine: Engine::PairHmm, ..default() };
+    let deleted_a = TapsReading {
+        anchor: Pos0::new(22).unwrap(),
+        allele: IndelAllele::Deletion([Base::A].into_iter().collect()),
+    };
+    assert_eq!(readings_at_anchor(&params), [(deleted_a, fragment_of(b"converted"))]);
+}
 
 /// Overlap dedup keeps one read per fragment, and the rule can keep the
 /// mate that does *not* span the indel. The fragment's indel evidence must

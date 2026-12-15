@@ -37,6 +37,7 @@ use crate::{
     call::{
         ColumnEvidence,
         pair_hmm::HaplotypeScratch,
+        phasing::FragmentId,
         pileup::indels::{
             IndelAllele, IndelCounts, IndelData, IndelObservation, InsertionFlanks, TapsReading,
             taps_reading,
@@ -277,7 +278,9 @@ impl ColumnDraft {
                     let segment = draft.segment.as_ref();
                     let allele = build_indel_observation(view, idx, segment)?;
                     let reading = taps_reading_of(view, pos, idx, segment, &allele);
-                    Some(IndelObservation { allele, strand: view.extra().strand, reading })
+                    let fragment = view.qname_hash().map(FragmentId::of);
+                    let strand = view.extra().strand;
+                    Some(IndelObservation { allele, strand, reading, fragment })
                 };
                 let evidence = observe(&view).or_else(|| observe(mate.as_ref()?));
                 if let Some(obs) = evidence {

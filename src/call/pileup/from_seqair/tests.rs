@@ -489,6 +489,7 @@ impl PileupMetrics {
             column.iter(),
             params.indel_floor,
             |pos| segment.base_at(pos),
+            |_| None,
             recount,
         );
         score_cluster(column, &[0], events, ClusterPass::Indels, spanning, &context, scratch);

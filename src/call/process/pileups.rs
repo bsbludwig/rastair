@@ -452,7 +452,9 @@ pub fn get_pileups_held(
         let mut chains: Vec<(Vec<Pos0>, SmallVec<Event, MAX_EVENTS>)> = Vec::new();
         for chain in cluster_chains(&columns.kept, &pending_indels, reach) {
             let chain = || chain.iter().filter_map(|&i| columns.kept.get(i));
-            let events = cluster_candidates(chain(), params.indel_floor, base_at, &mut recount);
+            let depth = |pos| depth_at(columns.kept.get(sub_segment_start..), pos);
+            let events =
+                cluster_candidates(chain(), params.indel_floor, base_at, depth, &mut recount);
             chains.push((chain().map(|column| column.pos).collect(), events));
         }
         let pending_positions: Vec<Pos0> =
@@ -504,10 +506,14 @@ pub fn get_pileups_held(
                 let columns = chain.iter().filter_map(|&i| pileup_metrics.get(i));
                 // Unrecounted: the engine forests were trained on contexts
                 // of the alleles their CIGARs spell.
-                let events =
-                    cluster_candidates(columns.clone(), params.indel_floor, base_at, |under| {
-                        under.spelled
-                    });
+                let depth = |pos| depth_at(pileup_metrics.get(sub_segment_start..), pos);
+                let events = cluster_candidates(
+                    columns.clone(),
+                    params.indel_floor,
+                    base_at,
+                    depth,
+                    |under| under.spelled,
+                );
                 let positions = columns.map(|p| p.pos).collect();
                 indel_chains.push(IndelChain { positions, events });
             }
@@ -539,6 +545,14 @@ pub fn get_pileups_held(
     count_mapq0(&mut kept, &mapq0);
     placements::rescore(readers, &segment, &mut kept, &held, params)?;
     Ok((segment, kept, held))
+}
+
+/// The depth of the column at `pos` among `columns`, in position order, if
+/// it was kept.
+fn depth_at(columns: Option<&[PileupMetrics]>, pos: Pos0) -> Option<u32> {
+    let columns = columns?;
+    let index = columns.binary_search_by_key(&pos, |column| column.pos).ok()?;
+    columns.get(index).map(|column| column.pos_metrics.depth)
 }
 
 /// Set every column's [`PositionMetrics::expected_depth`] to the run's

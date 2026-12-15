@@ -230,6 +230,7 @@ fn indel_column(pos: u32, alleles: &[(IndelAllele, u32)]) -> PileupMetrics {
             allele: allele.clone(),
             total: *total,
             strands: default(),
+            fragments: default(),
         })
         .collect();
     let counts = IndelCounts { alleles, ..Default::default() };
@@ -241,6 +242,7 @@ fn events_of(columns: &[PileupMetrics]) -> Vec<(u32, IndelAllele)> {
     cluster_candidates(
         columns.iter(),
         CandidateFloor { min_reads: 2 },
+        |_| None,
         |_| None,
         |under| under.spelled,
     )
@@ -457,6 +459,7 @@ fn snvs_join_a_nearby_indel_chain_or_chain_on_their_own() {
         events: cluster_candidates(
             columns.get(1).into_iter(),
             CandidateFloor { min_reads: 2 },
+            |_| None,
             |_| None,
             |under| under.spelled,
         ),

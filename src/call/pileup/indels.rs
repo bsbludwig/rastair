@@ -1,6 +1,7 @@
 use crate::{
     call::{
         pair_hmm::HaplotypeScores,
+        phasing::FragmentId,
         variant_calling::indel_calling::{IndelRecords, call_on_pair_hmm},
     },
     utils::{Base, ByStrand},
@@ -242,6 +243,8 @@ pub struct IndelObservation {
     /// The indel the fragment's bases show under TAPS where its alignment's
     /// indel needs a mismatch beside it ([`taps_reading`]).
     pub reading: Option<TapsReading>,
+    /// `None` for a read without a qname.
+    pub fragment: Option<FragmentId>,
 }
 
 /// An indel a fragment's bases show under TAPS, at an anchor of its own.
@@ -256,6 +259,7 @@ struct SpellingGroup {
     key: IndelAllele,
     total: u32,
     strands: ByStrand<u32>,
+    fragments: SmallVec<FragmentId, 2>,
     votes: SmallVec<TwinVotes, 4>,
 }
 
@@ -305,16 +309,18 @@ impl TwinVotes {
 #[derive(Debug, Clone, Default)]
 pub struct IndelCounts {
     pub alleles: SmallVec<IndelAlleleCounts, 2>,
-    /// The fragments with a [`TapsReading`], by the indel they read as; they
-    /// are not counted in `alleles`.
-    pub readings: SmallVec<ReadingCounts, 1>,
+    /// The fragments with a [`TapsReading`]; they are not counted in
+    /// `alleles`. One each, as the mates of one are often counted at two
+    /// columns, one as a reading and one as the allele it reads as.
+    pub readings: SmallVec<FragmentReading, 1>,
 }
 
-/// The fragments of a column that read as one indel at another anchor.
+/// A fragment of a column that reads as an indel at another anchor.
 #[derive(Debug, Clone)]
-pub struct ReadingCounts {
-    pub anchor: Pos0,
-    pub counts: IndelAlleleCounts,
+pub struct FragmentReading {
+    pub reading: TapsReading,
+    pub strand: Option<Strand>,
+    pub fragment: Option<FragmentId>,
 }
 
 impl IndelCounts {
@@ -337,31 +343,14 @@ impl IndelCounts {
     /// with a [`TapsReading`] is counted for the reading alone.
     pub(crate) fn aggregate(observations: &[IndelObservation], flanks: InsertionFlanks) -> Self {
         let mut groups: SmallVec<SpellingGroup, 2> = SmallVec::new();
-        let mut readings: SmallVec<ReadingCounts, 1> = SmallVec::new();
+        let mut readings: SmallVec<FragmentReading, 1> = SmallVec::new();
         for observed in observations {
             if let Some(reading) = &observed.reading {
-                let same = |r: &&mut ReadingCounts| {
-                    r.anchor == reading.anchor && r.counts.allele == reading.allele
-                };
-                let counts = match readings.iter_mut().find(same) {
-                    Some(counted) => &mut counted.counts,
-                    None => {
-                        let counts = IndelAlleleCounts {
-                            allele: reading.allele.clone(),
-                            total: 0,
-                            strands: ByStrand::default(),
-                        };
-                        readings.push(ReadingCounts { anchor: reading.anchor, counts });
-                        let Some(pushed) = readings.last_mut() else { continue };
-                        &mut pushed.counts
-                    }
-                };
-                counts.total += 1;
-                match observed.strand {
-                    Some(Strand::OT) => counts.strands.ot += 1,
-                    Some(Strand::OB) => counts.strands.ob += 1,
-                    None => {}
-                }
+                readings.push(FragmentReading {
+                    reading: reading.clone(),
+                    strand: observed.strand,
+                    fragment: observed.fragment,
+                });
                 continue;
             }
             let key = observed.allele.cpg_spelling(flanks);
@@ -374,6 +363,7 @@ impl IndelCounts {
                         key,
                         total: 0,
                         strands: ByStrand::default(),
+                        fragments: SmallVec::new(),
                         votes,
                     });
                     groups.len() - 1
@@ -381,6 +371,7 @@ impl IndelCounts {
             };
             let Some(group) = groups.get_mut(index) else { continue };
             group.total += 1;
+            group.fragments.extend(observed.fragment);
             match observed.strand {
                 Some(Strand::OT) => group.strands.ot += 1,
                 Some(Strand::OB) => group.strands.ob += 1,
@@ -415,7 +406,12 @@ impl IndelCounts {
                     }
                     deletion @ IndelAllele::Deletion(_) => deletion,
                 };
-                IndelAlleleCounts { allele, total: group.total, strands: group.strands }
+                IndelAlleleCounts {
+                    allele,
+                    total: group.total,
+                    strands: group.strands,
+                    fragments: group.fragments,
+                }
             })
             .collect();
         Self { alleles, readings }
@@ -428,6 +424,8 @@ pub struct IndelAlleleCounts {
     pub total: u32,
     /// Of `total`, the fragments read on each strand.
     pub strands: ByStrand<u32>,
+    /// Of `total`, the fragments with a qname.
+    pub fragments: SmallVec<FragmentId, 2>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -467,7 +465,7 @@ mod tests {
     }
 
     fn observed(ascii: &[u8], strand: Option<Strand>) -> IndelObservation {
-        IndelObservation { allele: insertion(ascii), strand, reading: None }
+        IndelObservation { allele: insertion(ascii), strand, reading: None, fragment: None }
     }
 
     /// An anchor `A` followed by a reference `T`: no CpG across the flanks.
@@ -602,11 +600,13 @@ mod tests {
             allele: IndelAllele::Insertion(ot_converted(&inserted, flanks)),
             strand: Some(Strand::OT),
             reading: None,
+            fragment: None,
         };
         let ob = IndelObservation {
             allele: IndelAllele::Insertion(ob_converted(&inserted, flanks)),
             strand: Some(Strand::OB),
             reading: None,
+            fragment: None,
         };
         let forwards = counted(&[ot.clone(), ob.clone()], flanks);
         assert_eq!(forwards, [(allele, 2)]);
