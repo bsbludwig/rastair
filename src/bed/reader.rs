@@ -305,18 +305,9 @@ fn settle_partners(calls: &mut FxHashMap<u32, RastairCall>) {
 /// Whether the converted read named `name` at a shared side at `pos` is the
 /// CpG's: with probability `β/(1 + β)` ([`ConvertedReads::Shared`]), the
 /// same for a read's mates and on every run, whatever the threads or
-/// batches. FNV-1a, whose output is fixed (unlike std's and Fx's hashers),
-/// then the splitmix64 finaliser, as FNV's low bits mix poorly.
+/// batches ([`stable_hash`](crate::utils::stable_hash)).
 pub(crate) fn drawn(name: &[u8], pos: u32, BetaHundredths(beta): BetaHundredths) -> bool {
-    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
-    for &byte in name.iter().chain(&pos.to_le_bytes()) {
-        hash = (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
-    }
-    hash ^= hash >> 30;
-    hash = hash.wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    hash ^= hash >> 27;
-    hash = hash.wrapping_mul(0x94d0_49bb_1331_11eb);
-    hash ^= hash >> 31;
+    let hash = crate::utils::stable_hash(name.iter().chain(&pos.to_le_bytes()));
     // `hash / 2⁶⁴ < β/(1 + β)`, in hundredths.
     let beta = u128::from(beta);
     u128::from(hash) * (100 + beta) < beta << 64

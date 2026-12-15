@@ -6,12 +6,14 @@ mod inference;
 #[cfg(test)]
 mod pileup_metrics;
 mod pileups;
+mod run_depth;
 mod set_alt_calls;
 
 #[cfg(test)]
 pub use pileups::get_pileups;
 pub use pileups::{ColumnKeep, Engine, PileupMappingParams, UncoveredCpgs};
-pub use pileups::{HeldReads, get_pileups_held};
+pub use pileups::{DepthHistogram, HeldReads, get_pileups_held, set_expected_depth};
+pub use run_depth::RunDepth;
 
 #[cfg(test)]
 pub use pileup_metrics::calculate_pileup_metrics;

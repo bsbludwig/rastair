@@ -216,9 +216,12 @@ impl PileupMetrics {
         TapsContext::of(self).in_cpg()
     }
 
-    /// A read reaches this column.
+    /// A read reaches this column, or the pair-HMM scored reads for an indel
+    /// anchored here (a strand-merged allele's column has no pileup of its
+    /// own).
     pub fn covered(&self) -> bool {
         self.pos_metrics.depth > 0
+            || self.indel_data.as_ref().is_some_and(|data| data.scored.is_some())
     }
 
     /// The CpG side `base` takes here: beside its reference neighbours, or
@@ -298,6 +301,10 @@ pub struct PositionMetrics {
     pub mapq: RootMeanSquare,
     /// Number of reads with mapping quality 0
     pub mapq0: u32,
+    /// The run's depth (`process::RunDepth`), which the model's read counts
+    /// are taken relative to; 0 when no read passed the filters where it is
+    /// measured.
+    pub expected_depth: f32,
     /// Entropy of the surrounding region
     pub region_entropy: f64,
     /// Estimated genotype, set once the alts are called
@@ -319,6 +326,7 @@ impl PositionMetrics {
             baseq,
             mapq,
             mapq0,
+            expected_depth: 0.0,
             region_entropy,
             genotype: None,
             methylated: Methylated::default(),
@@ -345,7 +353,8 @@ pub struct AlleleMetrics {
     pub num_aligned_bases: RootMeanSquare,
     /// number of indels in read
     pub num_indels: RootMeanSquare,
-    /// relative position in read
+    /// RMS of the position in the read relative to its length, from its 5′
+    /// end as sequenced
     pub position_in_read: RootMeanSquare,
     /// Allele frequency
     pub allele_frequency: Probability,
@@ -379,8 +388,19 @@ pub(crate) struct ReadFields {
     pub strand: Option<Strand>,
     pub matching_bases: u32,
     pub indels: u32,
+    /// From the read's 5′ end as sequenced.
     pub pos_in_read: u32,
     pub read_length: u32,
+}
+
+/// `pos` over `length`, rounded down to a multiple of 2⁻¹⁶. Their squares
+/// then sum exactly, in any order: a strand mirror reverses the order the
+/// reads come in, and the RMS must not move in its last bit.
+fn read_fraction(pos: u32, length: u32) -> f64 {
+    const STEPS: u32 = 1 << 16;
+    let steps = (u64::from(pos) * u64::from(STEPS)).checked_div(u64::from(length)).unwrap_or(0);
+    u32::try_from(steps.min(u64::from(STEPS)))
+        .map_or(1.0, |steps| f64::from(steps) / f64::from(STEPS))
 }
 
 /// The `[OT, OB]` slot a strand accumulates into.
@@ -420,7 +440,7 @@ impl AlleleAccumulator {
         }
         self.aligned.add(f64::from(matching_bases));
         self.indels.add(f64::from(indels));
-        self.pos_in_read.add(f64::from(pos_in_read) / f64::from(read_length));
+        self.pos_in_read.add(read_fraction(pos_in_read, read_length));
     }
 
     pub(crate) fn finish(
@@ -520,7 +540,7 @@ mod size_tests {
     fn pileup_metrics_stays_small() {
         let size = std::mem::size_of::<PileupMetrics>();
         assert_eq!(
-            size, 616,
+            size, 624,
             "PileupMetrics is {size} bytes. If that is deliberate, measure what it costs \
              (chr12:20–30 Mb, `--gpu -@ 8`, user CPU and peak RSS) and update this number."
         );

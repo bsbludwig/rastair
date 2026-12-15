@@ -77,6 +77,13 @@ enum Subcommand {
     /// the read ends where methylation is biased, measured from each read's
     /// own ends as `call` applies them. `--table` writes the measurements.
     Mbias(MBiasParams),
+    /// Measure PCR stutter at reference tandem repeats
+    ///
+    /// Prints, by repeat unit and repetitions, how often a fragment shows a
+    /// tract one unit longer or shorter than its locus, next to the chance
+    /// the pair-HMM's gap-open model gives it. Needs no truth set.
+    #[command(hide = true)]
+    Stutter(StutterParams),
     /// Generate a QC report
     ///
     /// This will produce a `qc_report.html` file with M-bias, V-bias, GC/CpG
@@ -216,6 +223,13 @@ fn main() -> Result<()> {
             rastair::mbias(&params)?;
             let duration = start.elapsed();
             info!(?duration, "M-bias finished");
+        }
+        Subcommand::Stutter(params) => {
+            let start = std::time::Instant::now();
+            debug!(?params, "Running stutter command");
+            rastair::stutter(&params)?;
+            let duration = start.elapsed();
+            info!(?duration, "Stutter finished");
         }
         Subcommand::Qc(params) => {
             debug!(?params, "Running qc command");

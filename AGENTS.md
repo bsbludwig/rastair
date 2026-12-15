@@ -34,10 +34,12 @@ Area-specific knowledge lives in module doc comments; read the one for the code 
 | CpGs beside variants, β, read counts           | `src/call/process/denovo.rs`, `src/metrics/methylation.rs`      |
 | phasing                                        | `src/call/phasing.rs`, its `problem` and `solver` modules       |
 | measuring accuracy, comparing binaries         | `docs/measuring-accuracy.md`                                    |
+| indel accuracy experiments, what not to retry  | `docs/indel-accuracy-2026-12.md`                                |
 | readers, strand assignment                     | `src/sequence/readers.rs`, `docs/src/calling/strand-guesser.md` |
 | BAM rewriting, XM vs MM/ML, haplotype tags     | `src/bam.rs`, `src/bam/haplotag.rs`                             |
 | external tool tests                            | `tests/bam_external_tools.rs`, `Dockerfile.ci`                  |
 | ML feature layout                              | `src/metrics/ml/features.rs`                                    |
+| the run depth read counts are relative to      | `src/call/process/run_depth.rs`                                 |
 | training a model                               | `src/train.rs`                                                  |
 | VCF version and field cardinality              | `src/vcf/schema.rs`                                             |
 | FILTER codes                                   | `src/vcf/filter.rs`                                             |
@@ -92,6 +94,11 @@ Update all user-facing version strings together; the release workflow refuses a 
 - tag references in `README.md` (e.g. `version-X.Y.Z`)
 - `##rastairVersion=...` in the VCF snapshots under `tests/snapshots/` (`cargo xtask insta`)
 - the `Unreleased` heading of `docs/src/CHANGELOG.md` becomes `Version X.Y.Z (date)`
+
+# Logging
+
+The log filter is `RASTAIR_LOG` (not `RUST_LOG`), e.g. `RASTAIR_LOG=rastair::pair_hmm::verdict=debug`; `-v` sets `rastair=debug`.
+`trace!` is compiled out of release builds (`release_max_level_debug`), so a diagnostic that must run at speed is a `debug!` with its own target.
 
 # Keep this updated
 

@@ -22,6 +22,12 @@
 //! - Overlap dedup keeps one read per fragment and can keep the mate that does
 //!   not span the indel, so the dropped mate stands in:
 //!   `build_indel_observation(view).or_else(mate)`.
+//! - A fragment whose CIGAR indel needs a mismatch within `READING_FLANK`
+//!   bases, which one methylated CpG of another indel of its kind and
+//!   length explains instead, observes that indel (`taps_reading_of`). Only
+//!   a conversion makes a reading: bases that spell another indel exactly
+//!   are the aligner's choice, which TAPS does not decide, and a run at
+//!   `--conversion-efficiency 0` makes none.
 //! - The CIGAR counts only pick candidates: `IndelCounts` holds, per allele,
 //!   the fragments whose alignment carries it, and nothing reads it for a
 //!   call. There are no read-level indel filters; the pair-HMM weighs each
@@ -32,7 +38,11 @@ use crate::{
     call::{
         ColumnEvidence,
         pair_hmm::HaplotypeScratch,
-        pileup::indels::{IndelAllele, IndelCounts, IndelData},
+        phasing::FragmentId,
+        pileup::indels::{
+            IndelAllele, IndelCounts, IndelData, IndelObservation, InsertionFlanks, TapsReading,
+            taps_reading,
+        },
         process::{ColumnKeep, Engine, PileupMappingParams},
     },
     metrics::{
@@ -49,11 +59,19 @@ use seqair::bam::{
     RecordIdx,
     pileup::{AlignmentView, Indel, PileupColumn, PileupOp},
 };
-use seqair_types::{Base, Offset, Pos0, QPos, SmallVec, Strand, SumOfSquares};
+use seqair_types::{Base, Offset, Pos0, Probability, QPos, SmallVec, Strand, SumOfSquares};
+
+/// The offset of `qpos` from the 5′ end of the read as sequenced: the stored
+/// sequence of a reverse read starts at its 3′ end. A read and its strand
+/// mirror agree on it. Hard-clipped bases are not in `length`, so a
+/// hard-clipped record counts from the end of what it stores.
+fn from_five_prime(qpos: QPos, length: u32, reverse: bool) -> u32 {
+    if reverse { length.saturating_sub(1).saturating_sub(qpos.get()) } else { qpos.get() }
+}
 
 /// The distance from a column to its neighbour.
 const ONE_BASE: Offset = Offset::new(1);
-use std::rc::Rc;
+use std::{cmp::Ordering, rc::Rc};
 use tracing::{instrument, warn};
 
 /// One column's reads, accumulated but not yet reduced to a [`PileupMetrics`].
@@ -76,7 +94,7 @@ pub(crate) struct ColumnDraft {
     mapq0: u32,
     total_depth: usize,
     alt_bases: SmallVec<Base, 4>,
-    indel_observations: SmallVec<IndelAllele, 3>,
+    indel_observations: SmallVec<IndelObservation, 3>,
     before_counts: PairedCounts,
     after_counts: PairedCounts,
 }
@@ -183,7 +201,7 @@ impl ColumnDraft {
                 drops_overlapping_mate(
                     column,
                     &view,
-                    base,
+                    baseq,
                     params,
                     reference_base,
                     &draft.context,
@@ -207,7 +225,7 @@ impl ColumnDraft {
                     strand,
                     matching_bases: view.matching_bases,
                     indels: view.indel_bases,
-                    pos_in_read: qpos.get(),
+                    pos_in_read: from_five_prime(qpos, view.seq_len, view.flags.is_reverse()),
                     read_length: view.seq_len,
                 },
             );
@@ -254,13 +272,22 @@ impl ColumnDraft {
                     .flatten();
                 // A deduplicated column keeps one read per fragment, and that
                 // read is not necessarily the one carrying the fragment's
-                // indel: when the mates disagree the rule can drop exactly the
-                // mate that spans it, and the fragment's only indel observation
-                // would go with it. The mate then speaks for the fragment.
-                let evidence =
-                    build_indel_observation(&view, idx, draft.segment.as_ref()).or_else(|| {
-                        build_indel_observation(mate.as_ref()?, idx, draft.segment.as_ref())
-                    });
+                // indel: the rule can drop exactly the mate that spans it, and
+                // the fragment's only indel observation would go with it. The
+                // mate then speaks for the fragment.
+                // Where nothing converts, no conversion explains a read.
+                let converts = params.variant_calling.conversion_efficiency > Probability::ZERO;
+                let observe = |view: &AlignmentView<'_, '_, RastairReadExtras>| {
+                    let segment = draft.segment.as_ref();
+                    let allele = build_indel_observation(view, idx, segment)?;
+                    let reading = converts
+                        .then(|| taps_reading_of(view, pos, idx, segment, &allele))
+                        .flatten();
+                    let fragment = view.qname_hash().map(FragmentId::of);
+                    let strand = view.extra().strand;
+                    Some(IndelObservation { allele, strand, reading, fragment })
+                };
+                let evidence = observe(&view).or_else(|| observe(mate.as_ref()?));
                 if let Some(obs) = evidence {
                     draft.indel_observations.push(obs);
                 }
@@ -291,6 +318,22 @@ impl ColumnDraft {
         let context =
             SequenceContext::new(idx, segment).wrap_err("failed to get sequence context")?;
         Ok(Some(Self::empty(segment.clone(), pos, idx, reference_base, context)))
+    }
+
+    /// The draft of a position without reads of its own, for the record of
+    /// an indel anchored there that no read's alignment spells (a
+    /// strand-merged allele, see `candidates`): its pair-HMM scores hold
+    /// every field such a record writes.
+    pub(crate) fn indel_anchor(pos: Pos0, segment: &Rc<Segment>) -> Result<ColumnDraft> {
+        let idx = segment.pos_to_idx(pos)?;
+        let reference_base = segment
+            .sequence
+            .get(idx)
+            .map(|&b| Base::from(b))
+            .wrap_err("failed to get reference base")?;
+        let context =
+            SequenceContext::new(idx, segment).wrap_err("failed to get sequence context")?;
+        Ok(Self::empty(segment.clone(), pos, idx, reference_base, context))
     }
 
     fn empty(
@@ -327,8 +370,19 @@ impl ColumnDraft {
         self.idx
     }
 
+    /// The reference bases around an insertion after this column.
+    fn insertion_flanks(&self) -> InsertionFlanks {
+        InsertionFlanks { anchor: self.reference_base, after: self.context.after_1 }
+    }
+
     pub(crate) fn denovo_neighbour(&self) -> DenovoNeighbour {
-        let inserted = self.indel_observations.iter().filter_map(IndelAllele::last_inserted);
+        // The CpG spelling: a converted `T` an OT read inserted last, before
+        // a reference `G`, still makes a CpG of that `G`.
+        let flanks = self.insertion_flanks();
+        let inserted = self
+            .indel_observations
+            .iter()
+            .filter_map(|obs| obs.allele.cpg_spelling(flanks).last_inserted());
         let bases = self.alt_bases.iter().copied().chain(inserted);
         DenovoNeighbour { pos: self.pos, alt_sides: bases.filter_map(CpgSide::of_base).collect() }
     }
@@ -419,7 +473,8 @@ impl ColumnDraft {
         let indel_data = if indel_observations.is_empty() {
             None
         } else {
-            let counts = IndelCounts::aggregate(&indel_observations);
+            let flanks = InsertionFlanks { anchor: reference_base, after: context.after_1 };
+            let counts = IndelCounts::aggregate(&indel_observations, flanks);
             Some(Box::new(IndelData { counts, scored: None }))
         };
 
@@ -456,14 +511,15 @@ enum Overlap {
 /// Called once per read inside an overlap, in column order. The left mate
 /// (lower record index) is always seen first, so it is the one that decides:
 /// it looks its mate up in the column, applies the overlap rule — drop the
-/// second-in-template read, or the later one when both show the same base —
+/// read of lower base quality, the second-in-template one when the
+/// qualities are equal, whether or not the bases agree —
 /// and, when it wins, records the mate for the `mate_drops` check the right
 /// mate then hits. Deciding at the left mate keeps every kept read
 /// accumulating in column order.
 fn drops_overlapping_mate(
     column: &PileupColumn<'_, RastairReadExtras>,
     view: &AlignmentView<'_, '_, RastairReadExtras>,
-    base: Base,
+    baseq: u8,
     params: &PileupMappingParams,
     reference_base: Base,
     context: &SequenceContext,
@@ -489,14 +545,20 @@ fn drops_overlapping_mate(
     let Some(mate) = scratch.mates.resolve(column, slot, params, reference_base, context) else {
         return Overlap::Keep;
     };
-    let Some(Observed { base: mate_base, .. }) = mate.observed else {
+    let Some(Observed { baseq: mate_baseq, .. }) = mate.observed else {
         return Overlap::Keep;
     };
 
-    // A pair counts once: by read 1's base when the bases disagree, by the
-    // earlier read when they agree.
-    let disagree = base != mate_base;
-    if disagree && !mate.second_in_template {
+    // A pair counts once, by the read of higher quality: of two different
+    // bases the likelier one. Neither which read is left nor the bases decide
+    // between two agreeing mates, since the strand mirror swaps left and
+    // right but keeps qualities and read numbers; read 1 breaks a tie.
+    let mate_wins = match mate_baseq.cmp(&baseq) {
+        Ordering::Greater => true,
+        Ordering::Less => false,
+        Ordering::Equal => !mate.second_in_template,
+    };
+    if mate_wins {
         return Overlap::Drop;
     }
     if let Err(slot) = scratch.mate_drops.binary_search(&mate_idx) {
@@ -555,6 +617,8 @@ pub(crate) struct ColumnScratch {
     /// `None` until the first cluster, and after it when the pair-HMM is
     /// scored on the CPU.
     pub(super) gpu: Option<super::gpu::Batch>,
+    /// The cluster pairs' outcomes since the last flush.
+    pub(super) pairs: super::cluster::PairCounts,
 }
 
 impl ColumnScratch {
@@ -723,4 +787,66 @@ fn build_indel_observation(
             (!bases.is_empty()).then_some(IndelAllele::Deletion(bases))
         }
     }
+}
+
+/// Reference bases on each side of a read's indel that [`taps_reading_of`]
+/// compares: room for the conversion that moved the gap. Of 1,237 HG001
+/// indels on chr12 and chr20 that a read's CIGAR spelled another way and no
+/// candidate held, 5 and 8 bp read the truth from reads at 181 alike.
+const READING_FLANK: u32 = 8;
+
+/// The [`taps_reading`] of the read in `view`, whose CIGAR puts `allele`
+/// after the column at `pos` (sequence index `idx`); `None` unless the read
+/// is stranded and aligned without another indel or clip over
+/// [`READING_FLANK`] reference bases on each side.
+fn taps_reading_of(
+    view: &AlignmentView<'_, '_, RastairReadExtras>,
+    pos: Pos0,
+    idx: usize,
+    segment: &Segment,
+    allele: &IndelAllele,
+) -> Option<TapsReading> {
+    let strand = view.extra().strand?;
+    let (inserted, deleted) = match allele {
+        IndelAllele::Insertion(bases) => (bases.len(), 0),
+        IndelAllele::Deletion(bases) => (0, bases.len()),
+    };
+    let anchor = pos.as_u32();
+    let gap_end = anchor.checked_add(u32::try_from(deleted).ok()?)?;
+    let left = anchor.checked_sub(READING_FLANK)?;
+    let right = gap_end.checked_add(1 + READING_FLANK)?;
+    let first = idx.checked_sub(usize::try_from(READING_FLANK).ok()?)?;
+    let span = usize::try_from(right - left).ok()?;
+    let reference: Vec<Base> =
+        segment.sequence.get(first..=first + span)?.iter().map(|&b| Base::from(b)).collect();
+    let record = view.record();
+    let mut pairs = record
+        .slim()
+        .aligned_pairs(record.store())
+        .inspect_err(|error| warn!(?error, "Could not read the CIGAR around an indel"))
+        .ok()?
+        .matches_only()
+        .skip_while(|pair| pair.rpos.as_u32() < left);
+    let start = pairs.next()?;
+    if start.rpos.as_u32() != left {
+        return None;
+    }
+    let q = start.qpos.as_usize();
+    // Each reference base of the window but the deleted ones, at the read
+    // offset the one indel puts it.
+    for r in (left + 1..=right).filter(|&r| r <= anchor || r > gap_end) {
+        let pair = pairs.next()?;
+        let offset = usize::try_from(r - left).ok()?;
+        let expected =
+            if r > anchor { (q + offset + inserted).checked_sub(deleted)? } else { q + offset };
+        if pair.rpos.as_u32() != r || pair.qpos.as_usize() != expected {
+            return None;
+        }
+    }
+    let end = (q + span + inserted).checked_sub(deleted)?;
+    let read: Vec<Base> = view.seq().get(q..=end)?.iter().map(|b| b.to_base()).collect();
+    let window_anchor = usize::try_from(READING_FLANK).ok()?;
+    let (at, allele) = taps_reading(&reference, &read, strand, window_anchor, allele)?;
+    let anchor = Pos0::new(left.checked_add(u32::try_from(at).ok()?)?)?;
+    Some(TapsReading { anchor, allele })
 }

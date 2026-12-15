@@ -30,7 +30,8 @@ use tracing::{debug, instrument, trace};
 #[cfg(test)]
 pub(crate) use seqair_readers::RastairRecordFilter;
 pub use seqair_readers::{
-    IndexDepth, RastairReadExtras, ReferenceWindow, SeqairReaders, StrandSource,
+    Downsample, IndexDepth, Mapq0Coverage, RastairReadExtras, ReferenceWindow, SeqairReaders,
+    StrandSource,
 };
 
 mod seqair_readers {
@@ -47,8 +48,9 @@ mod seqair_readers {
         utils::{CliRegionInput, RegionString},
     };
     use color_eyre::eyre::{ContextCompat as _, Result, WrapErr as _, ensure};
-    use seqair::bam::record_store::{
-        CustomizeRecordStore, FilterRawFields, RecordStore, SlimRecord,
+    use seqair::bam::{
+        cigar::ref_len,
+        record_store::{CustomizeRecordStore, FilterRawFields, RecordStore, SlimRecord},
     };
     use seqair_types::{Base, MappingQuality, Pos0, Strand};
     use std::{ops::Range, sync::Arc};
@@ -119,7 +121,93 @@ mod seqair_readers {
         Motifs,
     }
 
+    /// The reference spans of reads left out for a MAPQ of 0.
+    #[derive(Debug, Clone, Default)]
+    pub struct Mapq0Spans {
+        starts: Vec<u64>,
+        lasts: Vec<u64>,
+    }
+
+    impl Mapq0Spans {
+        fn push(&mut self, fields: &FilterRawFields<'_>) {
+            let start = fields.pos.as_u64();
+            let last = match fields.end_pos {
+                Some(last) => last.as_u64(),
+                None => match ref_len(fields.cigar).checked_sub(1) {
+                    Some(len) => start.saturating_add(len),
+                    None => return,
+                },
+            };
+            self.starts.push(start);
+            self.lasts.push(last);
+        }
+
+        pub fn clear(&mut self) {
+            self.starts.clear();
+            self.lasts.clear();
+        }
+
+        /// The spans as a coverage, leaving this empty.
+        pub fn take(&mut self) -> Mapq0Coverage {
+            let mut coverage = Mapq0Coverage {
+                starts: std::mem::take(&mut self.starts),
+                lasts: std::mem::take(&mut self.lasts),
+            };
+            coverage.starts.sort_unstable();
+            coverage.lasts.sort_unstable();
+            coverage
+        }
+    }
+
+    /// How many MAPQ 0 reads lie on each position of one load.
+    #[derive(Debug, Clone, Default)]
+    pub struct Mapq0Coverage {
+        starts: Vec<u64>,
+        lasts: Vec<u64>,
+    }
+
+    impl Mapq0Coverage {
+        /// The reads starting at or before `pos`, less those ending before it.
+        #[must_use]
+        pub fn at(&self, pos: Pos0) -> u32 {
+            let pos = pos.as_u64();
+            let started = self.starts.partition_point(|&start| start <= pos);
+            let ended = self.lasts.partition_point(|&last| last < pos);
+            u32::try_from(started.saturating_sub(ended)).unwrap_or(u32::MAX)
+        }
+    }
+
     /// Push-time record filter + per-record extras provider for seqair.
+    /// Keeps a share of the read pairs, as a library sequenced shallower
+    /// would have: chosen by name, so both mates go together and a seed
+    /// repeats the choice. Training reads its library at several depths
+    /// through it; `call` keeps every read.
+    #[derive(Debug, Clone, Copy, PartialEq, better_default::Default)]
+    pub struct Downsample {
+        seed: u64,
+        #[default(1.0)]
+        keep: f64,
+    }
+
+    impl Downsample {
+        /// Keep about `keep` of the pairs, those `seed` draws.
+        pub const fn new(seed: u64, keep: f64) -> Self {
+            Self { seed, keep }
+        }
+
+        /// The share of the pairs kept.
+        pub const fn share(&self) -> f64 {
+            self.keep
+        }
+
+        pub fn keeps(&self, name: &[u8]) -> bool {
+            self.keep >= 1.0 || {
+                let hash = crate::utils::stable_hash(self.seed.to_le_bytes().iter().chain(name));
+                crate::utils::hash_below(hash, self.keep)
+            }
+        }
+    }
+
     #[derive(Clone, better_default::Default)]
     pub struct RastairRecordFilter {
         pub read_flags: ReadFlags,
@@ -130,6 +218,11 @@ mod seqair_readers {
         pub strand_source: StrandSource,
         pub read_masking: ReadMaskParams,
         pub reference: Option<ReferenceWindow>,
+        pub downsample: Downsample,
+        /// The reads of the current load that only their MAPQ of 0 kept out,
+        /// for the columns' `mapq0`. The pileup driver empties it before each
+        /// load and takes it after.
+        pub mapq0: Mapq0Spans,
     }
 
     impl CustomizeRecordStore for RastairRecordFilter {
@@ -137,11 +230,26 @@ mod seqair_readers {
 
         /// Every per-read filter runs here, before the depth cap counts the
         /// read, so a deep pile of MAPQ 0 reads cannot fill the cap and evict
-        /// the usable ones.
+        /// the usable ones. Those reads are still counted, by span: how many
+        /// reads an aligner could not place tells a column's forest how unique
+        /// its sequence is.
         fn filter_raw(&mut self, fields: &FilterRawFields<'_>) -> bool {
-            self.read_flags.filter_flags(fields.flags.raw(), self.pairing)
-                && fields.mapq.at_least(self.min_mapq)
-                && self.tag_requirement.allows(Some(fields.aux))
+            // First, so that a shallower library has fewer MAPQ 0 reads too.
+            if !self.downsample.keeps(fields.qname) {
+                return false;
+            }
+            if !self.read_flags.filter_flags(fields.flags.raw(), self.pairing)
+                || !self.tag_requirement.allows(Some(fields.aux))
+            {
+                return false;
+            }
+            if fields.mapq.at_least(self.min_mapq) {
+                return true;
+            }
+            if fields.mapq.get() == Some(0) {
+                self.mapq0.push(fields);
+            }
+            false
         }
 
         /// The mask needs the strand, which `compute` resolves, so this read
@@ -372,6 +480,39 @@ mod seqair_readers {
         pub fn mapped_reads_per_base(&self) -> Option<f64> {
             let stats = self.inner.alignment().reference_stats()?;
             reads_per_covered_base(stats, self.header().targets().map(|target| target.length))
+        }
+
+        /// Windows of `len` bases tiling every contig the FASTA has too, in
+        /// header order, that the index places records in. A record spanning
+        /// a coarser bin's boundary is placed in that bin, so a window without
+        /// reads of its own can be among them.
+        pub fn windows_with_reads(&self, len: u64) -> Vec<ChunkRegion> {
+            let fasta: std::collections::HashSet<seqair_types::SmolStr> =
+                self.inner.fasta().index().sequence_names().into_iter().collect();
+            let alignment = self.inner.alignment();
+            let len = len.max(1);
+            let mut windows = Vec::new();
+            for target in self.header().targets().filter(|target| fasta.contains(&target.name)) {
+                let mut start = 0;
+                while start < target.length {
+                    let end = start.saturating_add(len).min(target.length);
+                    let (Ok(first), Ok(last)) =
+                        (Pos0::try_from(start), Pos0::try_from(end.saturating_sub(1)))
+                    else {
+                        break;
+                    };
+                    if alignment.estimate_region_bytes(target.tid, (first..=last).into()) > 0 {
+                        windows.push(ChunkRegion {
+                            region: Region { contig: target.name.clone(), start, end },
+                            last_position: target.length,
+                            overlap_start: 0,
+                            overlap_end: 0,
+                        });
+                    }
+                    start = end;
+                }
+            }
+            windows
         }
 
         /// Bases one finest index bin spans, the unit
@@ -728,6 +869,129 @@ mod tests {
 
     /// The read-end masks are per strand, so a read whose strand is unknown
     /// is kept whole even where a mask would empty a read of either strand.
+    /// A read is loaded when its flags and MAPQ pass; one kept out by a MAPQ
+    /// of 0 alone counts on every base of its span, and nothing else does.
+    #[hegel::test]
+    fn a_lower_share_keeps_a_subset_of_the_reads_a_higher_one_keeps(tc: hegel::TestCase) {
+        use hegel::generators as gs;
+        let seed = tc.draw(gs::integers::<u64>());
+        let low = tc.draw(gs::floats::<f64>().min_value(0.0).max_value(1.0));
+        let high = tc.draw(gs::floats::<f64>().min_value(low).max_value(1.0));
+        let name = tc.draw(gs::binary().max_size(40));
+        let (low, high) = (Downsample::new(seed, low), Downsample::new(seed, high));
+        assert!(!low.keeps(&name) || high.keeps(&name));
+        assert!(Downsample::new(seed, 1.0).keeps(&name));
+        assert!(!Downsample::new(seed, 0.0).keeps(&name));
+    }
+
+    #[test]
+    fn a_share_keeps_about_that_share_of_the_reads() {
+        let kept = (0..20_000)
+            .filter(|i| Downsample::new(7, 0.25).keeps(format!("A00123:8:H7:1:{i}").as_bytes()))
+            .count();
+        assert!((4_600..5_400).contains(&kept), "kept {kept} of 20,000");
+    }
+
+    #[test]
+    fn a_read_left_out_by_the_downsample_is_no_mapq0_read() {
+        use crate::utils::MappingQuality;
+        use seqair::bam::cigar::{CigarOp, CigarOpType};
+        use seqair::bam::{BamHeader, MateFields, record_store::RecordStore};
+        use seqair::reader::ResolveTid as _;
+        use seqair_types::{BamFlags, Base, Pos0};
+
+        let mut filter = RastairRecordFilter {
+            min_mapq: MappingQuality::from_byte(1),
+            downsample: Downsample::new(3, 0.0),
+            ..Default::default()
+        };
+        let tid = 0u32.resolve_tid(&BamHeader::synthetic(1, 1_000)).unwrap();
+        let mut store = RecordStore::<RastairReadExtras>::new();
+        for (index, mapq) in [0u8, 60].into_iter().enumerate() {
+            store
+                .push_fields(
+                    Pos0::new(10).unwrap(),
+                    Pos0::new(19).unwrap(),
+                    BamFlags::from(99),
+                    MappingQuality::from_byte(mapq),
+                    10,
+                    0,
+                    format!("read{index}").as_bytes(),
+                    &[CigarOp::new(CigarOpType::Match, 10)],
+                    &iupac(&[Base::A; 10]),
+                    &[40u8; 10],
+                    &[],
+                    Some(tid),
+                    MateFields { tid: Some(tid), pos: Pos0::new(500), template_len: None },
+                    &mut filter,
+                )
+                .unwrap();
+        }
+        assert_eq!(store.len(), 0);
+        assert_eq!(filter.mapq0.take().at(Pos0::new(15).unwrap()), 0);
+    }
+
+    #[hegel::test]
+    fn mapq0_coverage_counts_the_reads_only_their_mapq_kept_out(tc: hegel::TestCase) {
+        use crate::utils::MappingQuality;
+        use hegel::generators as gs;
+        use seqair::bam::cigar::{CigarOp, CigarOpType};
+        use seqair::bam::{BamHeader, MateFields, record_store::RecordStore};
+        use seqair::reader::ResolveTid as _;
+        use seqair_types::{BamFlags, Base, Pos0};
+
+        const DUPLICATE: u16 = 0x400;
+        let min_mapq = tc.draw(gs::sampled_from(vec![0u8, 1, 20]));
+        let mut filter = RastairRecordFilter {
+            min_mapq: MappingQuality::from_byte(min_mapq),
+            ..Default::default()
+        };
+        let tid = 0u32.resolve_tid(&BamHeader::synthetic(1, 1_000)).unwrap();
+        let mut store = RecordStore::<RastairReadExtras>::new();
+        let n = tc.draw(gs::integers::<usize>().max_value(12));
+        let mut reads = Vec::with_capacity(n);
+        for index in 0..n {
+            let start = tc.draw(gs::integers::<u32>().max_value(150));
+            let len = tc.draw(gs::integers::<u32>().min_value(1).max_value(40));
+            let mapq = tc.draw(gs::sampled_from(vec![0u8, 1, 60]));
+            let duplicate = tc.draw(gs::booleans());
+            let flags = if duplicate { 99 | DUPLICATE } else { 99 };
+            let bases = vec![Base::A; len as usize];
+            store
+                .push_fields(
+                    Pos0::new(start).unwrap(),
+                    Pos0::new(start + len - 1).unwrap(),
+                    BamFlags::from(flags),
+                    MappingQuality::from_byte(mapq),
+                    len,
+                    0,
+                    format!("read{index}").as_bytes(),
+                    &[CigarOp::new(CigarOpType::Match, len)],
+                    &iupac(&bases),
+                    &vec![40u8; bases.len()],
+                    &[],
+                    Some(tid),
+                    MateFields { tid: Some(tid), pos: Pos0::new(500), template_len: None },
+                    &mut filter,
+                )
+                .unwrap();
+            reads.push((start, start + len - 1, mapq, duplicate));
+        }
+        let loaded = reads.iter().filter(|&&(_, _, mapq, dup)| !dup && mapq >= min_mapq).count();
+        assert_eq!(store.len(), loaded);
+        let coverage = filter.mapq0.take();
+        for pos in 0..200 {
+            let expected = reads
+                .iter()
+                .filter(|&&(start, last, mapq, dup)| {
+                    !dup && mapq == 0 && min_mapq > 0 && start <= pos && pos <= last
+                })
+                .count();
+            assert_eq!(coverage.at(Pos0::new(pos).unwrap()) as usize, expected, "at {pos}");
+        }
+        assert_eq!(filter.mapq0.take().at(Pos0::new(0).unwrap()), 0, "take leaves it empty");
+    }
+
     #[test]
     fn a_read_of_unknown_strand_is_never_masked() {
         use crate::call::variant_calling::ReadMaskParams;

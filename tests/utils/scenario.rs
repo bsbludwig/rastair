@@ -57,6 +57,19 @@ struct Template {
     /// Whether this molecule's CpGs are methylated, where the test set it
     /// apart from its haplotype's.
     methylated: Option<bool>,
+    /// The aligner soft-clipped the left read from the first base at or past
+    /// this reference position (an inserted base included) to its end.
+    clipped_from: Option<usize>,
+}
+
+/// Reads of `hap` on `strand` aligned with the indel after `from` placed after
+/// `to` instead: the same bases, the CIGAR's gap moved.
+#[derive(Debug, Clone, Copy)]
+struct Respelling {
+    hap: Hap,
+    strand: Strand,
+    from: usize,
+    to: usize,
 }
 
 /// An indel after the base at its position.
@@ -76,7 +89,11 @@ pub struct Scenario {
     /// Per anchor position, the indel each haplotype carries there.
     indels: BTreeMap<usize, [Option<Indel>; 2]>,
     methylated: [bool; 2],
+    /// The MAPQ of each haplotype's reads.
+    mapq: [u8; 2],
     templates: Vec<Template>,
+    /// Indels the reads of one strand are aligned with elsewhere.
+    respellings: Vec<Respelling>,
     /// Read names are this followed by the template's index.
     read_name_prefix: String,
 }
@@ -110,7 +127,9 @@ impl Scenario {
             variants: BTreeMap::new(),
             indels: BTreeMap::new(),
             methylated: [false; 2],
+            mapq: [60; 2],
             templates: Vec::new(),
+            respellings: Vec::new(),
             read_name_prefix: "pair_".to_owned(),
         }
     }
@@ -179,6 +198,35 @@ impl Scenario {
         self
     }
 
+    /// Methylated reads of `hap` on `strand` keep their bases but have the CIGAR gap of
+    /// the indel after `from` placed after `to`, as an aligner places a
+    /// methylated read of an indel that makes a CpG: deleting `AT` from
+    /// `GACATG` makes `GACGTG`, which methylated OT reads show as `GATGTG`,
+    /// the reference without its `AC`. Bases the moved gap leaves against
+    /// other reference bases are mismatches, as in the aligner's record; the
+    /// truth stays the indel after `from`.
+    pub fn aligned_on(mut self, hap: Hap, strand: Strand, from: usize, to: usize) -> Self {
+        self.respellings.push(Respelling { hap, strand, from, to });
+        self
+    }
+
+    /// `aligned_on` for both haplotypes: methylated reads on `strand` have the
+    /// CIGAR gap of the indel after `anchor` placed after `anchor + shift`.
+    pub fn shift_gap(self, anchor: usize, strand: Strand, shift: isize) -> Self {
+        let to = anchor.saturating_add_signed(shift);
+        Hap::BOTH
+            .into_iter()
+            .fold(self, |scenario, hap| scenario.aligned_on(hap, strand, anchor, to))
+    }
+
+    /// The reads of `hap` are mapped with `mapq`.
+    pub fn mapq(mut self, hap: Hap, mapq: u8) -> Self {
+        if let Some(slot) = self.mapq.get_mut(hap.index()) {
+            *slot = mapq;
+        }
+        self
+    }
+
     /// Every CpG on `hap`, including any its variants create, is methylated.
     pub fn methylated(mut self, hap: Hap) -> Self {
         if let Some(slot) = self.methylated.get_mut(hap.index()) {
@@ -201,8 +249,24 @@ impl Scenario {
         right: usize,
         copies: usize,
     ) -> Self {
-        let template = Template { hap, strand, left, right, methylated: None };
+        let template = Template { hap, strand, left, right, methylated: None, clipped_from: None };
         self.templates.extend(std::iter::repeat_n(template, copies));
+        self
+    }
+
+    /// One read pair from `hap` on `strand` like [`Self::pairs`], its left
+    /// read soft-clipped from reference position `from` on, as an aligner
+    /// clips a read that ends shortly past an indel it does not place.
+    pub fn clipped_pair(mut self, hap: Hap, strand: Strand, left: usize, from: usize) -> Self {
+        let right = left + INSERT;
+        self.templates.push(Template {
+            hap,
+            strand,
+            left,
+            right,
+            methylated: None,
+            clipped_from: Some(from),
+        });
         self
     }
 
@@ -266,6 +330,10 @@ impl Scenario {
     /// strand at the mirrored place. Position `p` becomes `len - 1 - p`.
     pub fn mirrored(&self) -> Result<Self> {
         ensure!(self.indels.is_empty(), "a mirrored indel would need a new anchor");
+        ensure!(
+            self.templates.iter().all(|t| t.clipped_from.is_none()),
+            "a mirrored clip would need a new position"
+        );
         let len = self.reference.len();
         let mirror = |pos: usize| len - 1 - pos;
         let templates = self
@@ -295,7 +363,9 @@ impl Scenario {
                 .collect(),
             indels: BTreeMap::new(),
             methylated: self.methylated,
+            mapq: self.mapq,
             templates,
+            respellings: Vec::new(),
             read_name_prefix: self.read_name_prefix.clone(),
         })
     }
@@ -391,6 +461,29 @@ impl Scenario {
                 _ => cigar.push(op),
             }
         }
+        if let Some(from) = template.clipped_from.filter(|_| start == template.left) {
+            let aligned = haplotype
+                .iter()
+                .skip(first)
+                .take(seq.len())
+                .take_while(|&&(pos, _)| pos.is_some_and(|pos| pos < from))
+                .count();
+            ensure!(
+                cigar
+                    .first()
+                    .is_some_and(|op| matches!(op, Cigar::Match(n) if *n as usize >= aligned)),
+                "a clipped read has an indel before its clip"
+            );
+            let clipped = u32::try_from(seq.len() - aligned)?;
+            cigar = vec![Cigar::Match(u32::try_from(aligned)?), Cigar::SoftClip(clipped)];
+        }
+        // An unconverted read spells the allele as the reference does, and the
+        // aligner places it as it places the allele.
+        let respellings =
+            self.respellings.iter().filter(|r| methylated && r.hap == hap && r.strand == strand);
+        for respelling in respellings {
+            move_gap(&mut cigar, start, respelling)?;
+        }
         Ok((seq, CigarString(cigar.into())))
     }
 
@@ -445,7 +538,7 @@ impl Scenario {
                 record.set(name.as_bytes(), Some(&cigar), &seq, &vec![40u8; seq.len()]);
                 record.set_tid(0);
                 record.set_pos(i64::try_from(start)?);
-                record.set_mapq(60);
+                record.set_mapq(self.mapq.get(template.hap.index()).copied().unwrap_or(60));
                 record.set_flags(flags);
                 record.set_mtid(0);
                 record.set_mpos(i64::try_from(mate)?);
@@ -570,6 +663,34 @@ impl Scenario {
     fn indel_at(&self, pos: usize, hap: Hap) -> Option<&Indel> {
         self.indels.get(&pos)?.get(hap.index())?.as_ref()
     }
+}
+
+/// Move the gap of a read starting at `start` that follows reference
+/// position `respelling.from` to follow `respelling.to`, by lengthening the
+/// match on one side and shortening it on the other. A read without that gap,
+/// or with too little match beside it, keeps its CIGAR.
+fn move_gap(cigar: &mut [Cigar], start: usize, respelling: &Respelling) -> Result<()> {
+    let shift = i64::try_from(respelling.to)? - i64::try_from(respelling.from)?;
+    let mut pos = start;
+    for i in 0..cigar.len() {
+        let op = *cigar.get(i).ok_or_eyre("a CIGAR operation")?;
+        if pos == respelling.from + 1 && matches!(op, Cigar::Del(_) | Cigar::Ins(_)) {
+            let around = i.checked_sub(1).and_then(|before| cigar.get_mut(before..=i + 1));
+            if let Some([Cigar::Match(before), _, Cigar::Match(after)]) = around {
+                let moved_before = i64::from(*before) + shift;
+                let moved_after = i64::from(*after) - shift;
+                if moved_before > 0 && moved_after > 0 {
+                    *before = u32::try_from(moved_before)?;
+                    *after = u32::try_from(moved_after)?;
+                }
+            }
+            return Ok(());
+        }
+        if matches!(op, Cigar::Match(_) | Cigar::Del(_)) {
+            pos += usize::try_from(op.len())?;
+        }
+    }
+    Ok(())
 }
 
 /// How a VCF phased a scenario's heterozygous sites, all consistent with the

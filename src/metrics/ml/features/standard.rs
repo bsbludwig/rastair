@@ -10,11 +10,16 @@ pub use others::OthersFeatures;
 mod tests {
     use super::{CpgFeatures, DenovoCpgFeatures};
     use crate::{
-        call::tests::{
-            pileup::{SimpleRead, SimpleReads},
-            utils::{ReadLine, create_pileups},
+        call::{
+            process::{Unscored, ml_row},
+            tests::{
+                pileup::{PositionInRead, SimpleRead, SimpleReads},
+                utils::{ReadLine, create_pileups},
+            },
+            variant_calling::ReadDirection,
         },
-        metrics::PileupMetrics,
+        metrics::{PileupMetrics, ml::types::MlModel},
+        utils::MappingQuality,
     };
     use hegel::{TestCase, generators as gs};
     use seqair_types::{Base, Base::*, Strand};
@@ -85,6 +90,129 @@ mod tests {
     #[track_caller]
     fn assert_close(name: &str, one: f32, other: f32, reads: &Reads) {
         assert!((one - other).abs() < 1e-5, "{name}: {one} against {other}, {reads:?}");
+    }
+
+    /// One read over five reference positions, the scored column in the middle.
+    #[derive(Debug, Clone)]
+    struct FullRead {
+        bases: [Base; 5],
+        strand: Strand,
+        direction: ReadDirection,
+        /// The middle base's offset in the stored sequence.
+        qpos: u32,
+        length: u32,
+        qual: u8,
+        mapq: u8,
+    }
+
+    impl FullRead {
+        /// The read from the other strand: reverse-complemented, its stored
+        /// sequence reversed, so the base keeps its distance from the 5′ end.
+        fn mirrored(&self) -> Self {
+            let mut bases = self.bases.map(complement);
+            bases.reverse();
+            Self {
+                bases,
+                strand: match self.strand {
+                    Strand::OT => Strand::OB,
+                    Strand::OB => Strand::OT,
+                },
+                direction: match self.direction {
+                    ReadDirection::Forward => ReadDirection::Reverse,
+                    ReadDirection::Reverse => ReadDirection::Forward,
+                },
+                qpos: self.length - 1 - self.qpos,
+                ..self.clone()
+            }
+        }
+    }
+
+    #[hegel::composite]
+    fn full_reads(tc: &TestCase, reference: [Base; 5]) -> Vec<FullRead> {
+        let n = tc.draw(gs::integers::<usize>().min_value(2).max_value(16));
+        let base = || gs::sampled_from(BASES.as_slice());
+        (0..n)
+            .map(|_| {
+                let length = tc.draw(gs::integers::<u32>().min_value(5).max_value(151));
+                let qpos = tc.draw(gs::integers::<u32>().min_value(2).max_value(length - 3));
+                // Mostly the reference, so that columns look like columns.
+                let bases = reference.map(|reference| {
+                    if tc.draw(gs::integers::<u8>().max_value(3)) == 0 {
+                        tc.draw(base())
+                    } else {
+                        reference
+                    }
+                });
+                FullRead {
+                    bases,
+                    strand: tc.draw(gs::sampled_from([Strand::OT, Strand::OB].as_slice())),
+                    direction: tc.draw(gs::sampled_from(
+                        [ReadDirection::Forward, ReadDirection::Reverse].as_slice(),
+                    )),
+                    qpos,
+                    length,
+                    qual: tc.draw(gs::integers::<u8>().min_value(2).max_value(41)),
+                    mapq: tc.draw(gs::integers::<u8>().min_value(0).max_value(60)),
+                }
+            })
+            .collect()
+    }
+
+    /// Columns 1, 2 and 3 of `reference` under `reads`.
+    fn full_columns(reference: [Base; 5], reads: &[FullRead]) -> [PileupMetrics; 3] {
+        let (segment, mut pileups) = create_pileups(reference.to_vec(), Vec::new());
+        [1u32, 2, 3].map(|offset| {
+            let column = offset as usize;
+            let pileup = pileups.get_mut(column).expect("a column");
+            pileup.reads = SimpleReads(
+                reads
+                    .iter()
+                    .map(|read| SimpleRead {
+                        base: read.bases[column],
+                        qual: read.qual,
+                        mapq: MappingQuality::from_byte(read.mapq),
+                        strand: read.strand,
+                        direction: read.direction,
+                        position: PositionInRead {
+                            pos: read.qpos + offset - 2,
+                            read_length: read.length,
+                        },
+                        before_base: Some(read.bases[column - 1]),
+                        after_base: Some(read.bases[column + 1]),
+                        ..SimpleRead::default()
+                    })
+                    .collect(),
+            );
+            pileup.metrics(&segment).expect("metrics")
+        })
+    }
+
+    /// The forests see a site and its strand mirror as one: every alt's row,
+    /// and the forest that scores it, are the mirrored alt's, bit for bit.
+    #[hegel::test]
+    fn canonical_rows_are_mirror_invariant(tc: TestCase) {
+        let reference: [Base; 5] =
+            std::array::from_fn(|_| tc.draw(gs::sampled_from(BASES.as_slice())));
+        let reads = tc.draw(full_reads(reference));
+        let mut mirrored_reference = reference.map(complement);
+        mirrored_reference.reverse();
+        let mirrored: Vec<FullRead> = reads.iter().map(FullRead::mirrored).collect();
+
+        let [before, at, after] = full_columns(reference, &reads);
+        let [m_before, m_at, m_after] = full_columns(mirrored_reference, &mirrored);
+        let bits = |row: Result<(MlModel, ndarray::Array2<f32>), Unscored>| {
+            row.map(|(model, row)| (model, row.iter().map(|v| v.to_bits()).collect::<Vec<_>>()))
+        };
+        for alt in &at.alts {
+            let here = at.alt_metrics(alt.base).expect("the alt");
+            let there = m_at.alt_metrics(complement(alt.base)).expect("the mirrored alt");
+            assert_eq!(
+                bits(ml_row(&here, Some(&before), Some(&after))),
+                bits(ml_row(&there, Some(&m_before), Some(&m_after))),
+                "alt {} over {reference:?}, {reads:?}",
+                alt.base,
+            );
+        }
     }
 
     /// TAPS reads a methylated CpG as a `T` at its `C` on OT and as an `A` at

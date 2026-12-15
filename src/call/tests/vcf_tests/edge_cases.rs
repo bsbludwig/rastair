@@ -394,8 +394,11 @@ fn methylated_cph_without_cpg_context_is_not_emitted_under_all() -> Result<()> {
     expected_vcf.matches(vcf_records)?;
 
     // Under the default filter, the non-PASSing T and the reference-only
-    // position together produce nothing at all.
-    let records = test_call(segment, pileups, RecordFilters::variants())?;
+    // position together produce nothing at all. The T is failed by hand
+    // again, since a model may well call two `T` reads of three a SNV.
+    let mut records = test_call(segment, pileups, RecordFilters::variants())?;
+    set_fail(&mut records[0], T);
+    let records = reprocess(records)?;
     let vcf_records = metrics_to_vcf(&records, RecordFilters::variants())?;
     assert!(
         vcf_records.is_empty(),

@@ -95,7 +95,7 @@ const AS_SS_MQ_OB_DEF: InfoFieldDef<Arr<f32>> = InfoFieldDef::with_number(
 const PIR_DEF: InfoFieldDef<Arr<f32>> = InfoFieldDef::with_number(
     "PIR",
     Number::ReferenceAlternateBases,
-    "RMS of relative position in read",
+    "RMS of relative position in read, from its 5' end as sequenced",
 );
 const ENT100_DEF: InfoFieldDef<Scalar<f32>> = InfoFieldDef::new(
     "ENT100",
