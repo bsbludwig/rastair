@@ -1,12 +1,13 @@
 use super::*;
 use crate::call::pileup::indels::TapsReading;
-use seqair_types::BaseQuality;
+use seqair_types::{BaseQuality, Probability};
 
 /// Deleting the `A` of `CAG` makes a CpG, which a methylated OT read shows
 /// as `TG`; the aligner wrote it as the `C` deleted beside an `A>T`. The
-/// read is a reading of the `A` deleted, with its fragment.
+/// read is a reading of the `A` deleted, with its fragment, unless the run
+/// says nothing converts.
 #[test]
-fn a_reading_keeps_its_fragment() {
+fn a_reading_needs_conversion_and_keeps_its_fragment() {
     // Offsets 20.. are `GACAGTG`; no CpG anywhere.
     let seq = b"TTAGGATCATTGACTTAGAGGACAGTGAGACCTATTAGGTCATTGATTCAGT";
     let seg = segment(seq);
@@ -50,6 +51,9 @@ fn a_reading_keeps_its_fragment() {
         allele: IndelAllele::Deletion([Base::A].into_iter().collect()),
     };
     assert_eq!(readings_at_anchor(&params), [(deleted_a, fragment_of(b"converted"))]);
+    let mut unconverted = PileupMappingParams { engine: Engine::PairHmm, ..default() };
+    unconverted.variant_calling.conversion_efficiency = Probability::ZERO;
+    assert_eq!(readings_at_anchor(&unconverted), []);
 }
 
 /// Overlap dedup keeps one read per fragment, and the rule can keep the

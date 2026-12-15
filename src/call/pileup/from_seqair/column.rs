@@ -26,7 +26,8 @@
 //!   bases, which one methylated CpG of another indel of its kind and
 //!   length explains instead, observes that indel (`taps_reading_of`). Only
 //!   a conversion makes a reading: bases that spell another indel exactly
-//!   are the aligner's choice, which TAPS does not decide.
+//!   are the aligner's choice, which TAPS does not decide, and a run at
+//!   `--conversion-efficiency 0` makes none.
 //! - The CIGAR counts only pick candidates: `IndelCounts` holds, per allele,
 //!   the fragments whose alignment carries it, and nothing reads it for a
 //!   call. There are no read-level indel filters; the pair-HMM weighs each
@@ -58,7 +59,7 @@ use seqair::bam::{
     RecordIdx,
     pileup::{AlignmentView, Indel, PileupColumn, PileupOp},
 };
-use seqair_types::{Base, Offset, Pos0, QPos, SmallVec, Strand, SumOfSquares};
+use seqair_types::{Base, Offset, Pos0, Probability, QPos, SmallVec, Strand, SumOfSquares};
 
 /// The offset of `qpos` from the 5′ end of the read as sequenced: the stored
 /// sequence of a reverse read starts at its 3′ end. A read and its strand
@@ -274,10 +275,14 @@ impl ColumnDraft {
                 // indel: the rule can drop exactly the mate that spans it, and
                 // the fragment's only indel observation would go with it. The
                 // mate then speaks for the fragment.
+                // Where nothing converts, no conversion explains a read.
+                let converts = params.variant_calling.conversion_efficiency > Probability::ZERO;
                 let observe = |view: &AlignmentView<'_, '_, RastairReadExtras>| {
                     let segment = draft.segment.as_ref();
                     let allele = build_indel_observation(view, idx, segment)?;
-                    let reading = taps_reading_of(view, pos, idx, segment, &allele);
+                    let reading = converts
+                        .then(|| taps_reading_of(view, pos, idx, segment, &allele))
+                        .flatten();
                     let fragment = view.qname_hash().map(FragmentId::of);
                     let strand = view.extra().strand;
                     Some(IndelObservation { allele, strand, reading, fragment })
